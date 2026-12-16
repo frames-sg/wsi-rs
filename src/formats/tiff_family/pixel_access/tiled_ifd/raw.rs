@@ -260,7 +260,11 @@ impl TiffPixelReader {
 pub(in super::super) fn is_lossless_tiff_codec(compression: Compression) -> bool {
     matches!(
         compression,
-        Compression::None | Compression::Lzw | Compression::Deflate | Compression::Zstd
+        Compression::None
+            | Compression::Lzw
+            | Compression::Deflate
+            | Compression::Zstd
+            | Compression::PackBits
     )
 }
 

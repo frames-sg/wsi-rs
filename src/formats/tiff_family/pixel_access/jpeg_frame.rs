@@ -8,7 +8,7 @@ pub(super) use crate::decode::jpeg::frame::{
 };
 
 pub(super) fn j2k_decode_options(color_transform: J2kColorTransform) -> J2kDecodeOptions {
-    J2kDecodeOptions::default().with_color_transform(color_transform)
+    crate::decode::jpeg::slide_jpeg_decode_options(color_transform)
 }
 
 pub(super) fn tiff_jpeg_color_transform(

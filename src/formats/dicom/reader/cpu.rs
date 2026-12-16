@@ -33,6 +33,7 @@ impl DicomReader {
         let mut jpeg_metas = Vec::new();
         let mut jp2k_metas = Vec::new();
         let mut rle_metas = Vec::new();
+        let mut jpegls_metas = Vec::new();
         let mut first_frame_slots = HashMap::new();
         let mut duplicate_frame_slots = Vec::new();
         let deduplicate_frames = reqs.len() > 1;
@@ -64,6 +65,7 @@ impl DicomReader {
                         DicomTransferSyntax::Jpeg(_) => jpeg_metas.push(meta),
                         DicomTransferSyntax::Jp2k { .. } => jp2k_metas.push(meta),
                         DicomTransferSyntax::Rle => rle_metas.push(meta),
+                        DicomTransferSyntax::JpegLs { .. } => jpegls_metas.push(meta),
                         DicomTransferSyntax::Native { .. } => {
                             results[slot] = Some(self.read_tile_with_backend(req, backend)?);
                         }
@@ -124,6 +126,31 @@ impl DicomReader {
         for (meta, bytes) in rle_jobs {
             check_cancelled_opt(control)?;
             let decoded = meta.image.decode_rle(bytes.as_slice());
+            store_decoded(meta, decoded, &mut results)?;
+        }
+
+        let jpegls_jobs = attach_encapsulated_frame_bytes(
+            jpegls_metas,
+            false,
+            control,
+            DicomFrameBatchKind::Cpu,
+        )?;
+        check_cancelled_opt(control)?;
+        // Most batches hold no JPEG-LS frame; entering the codec pool for
+        // none costs every other batch a dispatch.
+        let jpegls_decoded = if jpegls_jobs.is_empty() {
+            Vec::new()
+        } else {
+            crate::core::batch::install_codec_cpu(|| {
+                use rayon::prelude::*;
+                jpegls_jobs
+                    .par_iter()
+                    .map(|(meta, bytes)| meta.image.decode_jpegls(bytes.as_slice()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        check_cancelled_opt(control)?;
+        for ((meta, _), decoded) in jpegls_jobs.into_iter().zip(jpegls_decoded) {
             store_decoded(meta, decoded, &mut results)?;
         }
 

@@ -582,6 +582,220 @@ fn converts_sixteen_bit_jpeg2000_ybr_to_rgb16_once() {
     }
 }
 
+/// A 3x2 frame of `samples`, native little-endian and interleaved, RLE-coded
+/// by j2k-tilecodec's encoder, which codes runs as pydicom does.
+fn rle_encoded(samples: &[u8], samples_per_pixel: u16, bits_allocated: u16) -> Vec<u8> {
+    use j2k_tilecodec::{DicomRleCodec, DicomRleLayout, DicomRlePlanarConfiguration};
+    let layout = DicomRleLayout::new(
+        2,
+        3,
+        samples_per_pixel,
+        bits_allocated,
+        DicomRlePlanarConfiguration::Interleaved,
+    )
+    .unwrap();
+    let mut frame = Vec::new();
+    DicomRleCodec::encode_frame(samples, layout, &mut frame).unwrap();
+    frame
+}
+
+#[test]
+fn decodes_rle_monochrome_frames_to_gray_rgb() {
+    let gray8 = [7, 7, 7, 200, 0, 9];
+    let tile = decode_rle_lossless_frame(
+        &rle_encoded(&gray8, 1, 8),
+        3,
+        2,
+        1,
+        "MONOCHROME2",
+        DicomBitDepth::Eight,
+    )
+    .unwrap();
+    let expected: Vec<u8> = gray8.iter().flat_map(|&gray| [gray; 3]).collect();
+    assert_eq!(tile.data.as_u8().unwrap(), expected.as_slice());
+
+    // Twelve significant bits of 16: the stored high bits are masked off.
+    let gray16 = [0xF123_u16, 0x0FFF, 0x0000, 0xA001, 0x0800, 0x0800];
+    let native: Vec<u8> = gray16.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let tile = decode_rle_lossless_frame(
+        &rle_encoded(&native, 1, 16),
+        3,
+        2,
+        1,
+        "MONOCHROME1",
+        DicomBitDepth::Uint16 { bits_stored: 12 },
+    )
+    .unwrap();
+    let expected: Vec<u16> = gray16.iter().flat_map(|&word| [word & 0x0FFF; 3]).collect();
+    assert_eq!(tile.data.as_u16().unwrap(), expected.as_slice());
+}
+
+#[test]
+fn rle_frames_are_read_as_pydicom_reads_them() {
+    let rgb: Vec<u8> = (0..18).map(|value| value * 13).collect();
+    let frame = rle_encoded(&rgb, 3, 8);
+    let decode = |frame: &[u8]| {
+        decode_rle_lossless_frame(frame, 3, 2, 3, "RGB", DicomBitDepth::Eight)
+            .map(|tile| tile.data.as_u8().unwrap().to_vec())
+    };
+    assert_eq!(decode(&frame).unwrap(), rgb);
+
+    // A last segment that runs on past its rows, as some encoders write it:
+    // the extra samples are discarded.
+    let mut overlong = frame.clone();
+    overlong.extend_from_slice(&[0xFE, 0x55]);
+    assert_eq!(decode(&overlong).unwrap(), rgb);
+
+    // A header naming more segments than the frame's samples is an error,
+    // not a frame read from its first segments.
+    let mut extra_segment = frame.clone();
+    extra_segment[0..4].copy_from_slice(&4u32.to_le_bytes());
+    let end = extra_segment.len() as u32;
+    extra_segment[16..20].copy_from_slice(&end.to_le_bytes());
+    extra_segment.extend_from_slice(&[0xFB, 0x00]);
+    assert!(matches!(
+        decode(&extra_segment),
+        Err(WsiError::Codec {
+            codec: "DICOM RLE",
+            ..
+        })
+    ));
+
+    // A segment that ends before its rows do is an error.
+    assert!(matches!(
+        decode(&frame[..frame.len() - 2]),
+        Err(WsiError::Codec {
+            codec: "DICOM RLE",
+            ..
+        })
+    ));
+}
+
+/// A JPEG-LS codestream of `samples`, interleaved, as j2k-jpegls encodes it.
+fn jpegls_encoded(samples: j2k_jpegls::JpegLsSamples<'_>, bit_depth: u8, near: u8) -> Vec<u8> {
+    let mut options = j2k_jpegls::JpegLsEncodeOptions::new(bit_depth);
+    options.near = near;
+    j2k_jpegls::encode_jpegls(samples, &options).unwrap().data
+}
+
+const RGB8_2X2: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+
+#[test]
+fn decodes_jpegls_lossless_rgb_frame_and_passes_its_codestream_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jpegls.dcm");
+    let codestream = jpegls_encoded(
+        j2k_jpegls::JpegLsSamples::U8 {
+            data: &RGB8_2X2,
+            width: 2,
+            height: 2,
+            components: 3,
+        },
+        8,
+        0,
+    );
+    assert_eq!(
+        codestream.len() % 2,
+        1,
+        "the stored frame carries a padding byte"
+    );
+    write_test_dicom(
+        &path,
+        TestDicomOptions::encapsulated(uids::JPEGLS_LOSSLESS, codestream.clone()),
+    );
+
+    assert_eq!(rgb_bytes(&read_first_tile(&path)), RGB8_2X2);
+    let raw = read_first_raw_compressed_tile(&path);
+    assert_eq!(raw.compression(), Compression::JpegLs);
+    assert_eq!(
+        raw.data(),
+        codestream.as_slice(),
+        "without the DICOM padding"
+    );
+}
+
+#[test]
+fn decodes_jpegls_gray_and_near_lossless_frames() {
+    // Twelve-bit gray words, as DICOM stores them in 16 bits.
+    let gray12 = [0x0FFF_u16, 0x0123, 0x0800, 0x0000, 0x0ABC, 0x0007];
+    let codestream = jpegls_encoded(
+        j2k_jpegls::JpegLsSamples::U16 {
+            data: &gray12,
+            width: 3,
+            height: 2,
+            components: 1,
+        },
+        12,
+        0,
+    );
+    let tile = decode_jpegls_frame(
+        &codestream,
+        3,
+        2,
+        1,
+        "MONOCHROME2",
+        DicomBitDepth::Uint16 { bits_stored: 12 },
+    )
+    .unwrap();
+    let expected: Vec<u16> = gray12.iter().flat_map(|&word| [word; 3]).collect();
+    assert_eq!(tile.data.as_u16().unwrap(), expected.as_slice());
+
+    // A near-lossless stream decodes within its NEAR of the source.
+    let rgb: Vec<u8> = (0..48u8).map(|value| value.wrapping_mul(37)).collect();
+    let near = jpegls_encoded(
+        j2k_jpegls::JpegLsSamples::U8 {
+            data: &rgb,
+            width: 4,
+            height: 4,
+            components: 3,
+        },
+        8,
+        2,
+    );
+    let tile = decode_jpegls_frame(&near, 4, 4, 3, "RGB", DicomBitDepth::Eight).unwrap();
+    for (decoded, source) in tile.data.as_u8().unwrap().iter().zip(&rgb) {
+        assert!(decoded.abs_diff(*source) <= 2, "{decoded} vs {source}");
+    }
+}
+
+#[test]
+fn jpegls_frames_must_match_the_image_they_belong_to() {
+    let codestream = jpegls_encoded(
+        j2k_jpegls::JpegLsSamples::U8 {
+            data: &RGB8_2X2,
+            width: 2,
+            height: 2,
+            components: 3,
+        },
+        8,
+        0,
+    );
+    for (width, samples, photometric, bit_depth) in [
+        (4, 3, "RGB", DicomBitDepth::Eight),
+        (2, 1, "MONOCHROME2", DicomBitDepth::Eight),
+        (2, 3, "RGB", DicomBitDepth::Uint16 { bits_stored: 12 }),
+    ] {
+        assert!(
+            matches!(
+                decode_jpegls_frame(&codestream, width, 2, samples, photometric, bit_depth),
+                Err(WsiError::Unsupported { .. })
+            ),
+            "{width} {samples} {bit_depth:?}"
+        );
+    }
+    assert!(matches!(
+        decode_jpegls_frame(&codestream[..20], 2, 2, 3, "RGB", DicomBitDepth::Eight),
+        Err(WsiError::Codec {
+            codec: "JPEG-LS",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_jpegls_frame(&codestream, 2, 2, 3, "YBR_FULL", DicomBitDepth::Eight),
+        Err(WsiError::DisplayConversion(_))
+    ));
+}
+
 #[test]
 fn rejects_rle_working_set_above_decoded_image_budget() {
     let mut frame = vec![0; 64];
@@ -782,6 +996,13 @@ fn transfer_syntax_classification_covers_every_supported_uid() {
         ),
         (HTJ2K_TRANSFER_SYNTAX, Compression::Jp2kRgb, None, true),
         (uids::RLE_LOSSLESS, Compression::Rle, Some(false), true),
+        (
+            uids::JPEGLS_LOSSLESS,
+            Compression::JpegLs,
+            Some(false),
+            true,
+        ),
+        (uids::JPEGLS_NEAR_LOSSLESS, Compression::JpegLs, None, true),
     ];
     for (uid, compression, lossy, encapsulated) in cases {
         let transfer_syntax = DicomTransferSyntax::from_uid(uid).expect(uid);
@@ -805,11 +1026,7 @@ fn transfer_syntax_classification_covers_every_supported_uid() {
             .source_compression("YBR_FULL_422"),
         Compression::Jpeg
     );
-    for unsupported in [
-        uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN,
-        uids::JPEGLS_LOSSLESS,
-        "",
-    ] {
+    for unsupported in [uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN, ""] {
         assert_eq!(
             DicomTransferSyntax::from_uid(unsupported),
             None,

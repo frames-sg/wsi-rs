@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::core::limits::MAX_COMPRESSED_INPUT_BYTES;
 use crate::error::WsiError;
@@ -16,6 +17,55 @@ use super::{DecodedJpegRgb, ScaledJpegDecode, JPEG_MAX_DIMENSION, MAX_JPEG_DECOD
 thread_local! {
     static JPEG_TILE_SCRATCH: RefCell<j2k_jpeg::ScratchPool> =
         RefCell::new(j2k_jpeg::ScratchPool::new());
+    static JPEG_TILE_CONTEXT: RefCell<j2k_jpeg::DecoderContext> =
+        RefCell::new(j2k_jpeg::DecoderContext::new());
+}
+
+/// Whether a recovered JPEG decode has been logged at warn level yet.
+static JPEG_RECOVERY_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Options for decoding slide JPEG pixels: lenient, as libjpeg-turbo and so
+/// OpenSlide read them ([`j2k_jpeg::DecodeOptions::with_strict`]). Where
+/// strict decoding would refuse an image, this decodes one with data or a
+/// marker between its last MCU and EOI, one whose Adobe APP14 transform byte
+/// leaves the color space to the libjpeg-turbo default (YCbCr), and a
+/// progressive JPEG cut off before its last scans, from the scans present.
+/// Truncated or corrupt entropy data and malformed headers or tables stay
+/// errors. Every recovered decode is logged by [`log_recovered_jpeg`].
+/// Lossless JPEG crops are not pixel decodes and stay strict.
+pub(crate) fn slide_jpeg_decode_options(color_transform: J2kColorTransform) -> J2kDecodeOptions {
+    J2kDecodeOptions::default()
+        .with_color_transform(color_transform)
+        .with_strict(false)
+}
+
+/// Logs a decode that [`slide_jpeg_decode_options`]' leniency recovered,
+/// with what it accepted: at warn level for the first in the process, then
+/// at debug level, so a slide damaged the same way in every tile is reported
+/// without a line per tile.
+pub(crate) fn log_recovered_jpeg(outcome: &j2k_jpeg::DecodeOutcome) {
+    log_recovered_jpeg_warnings(outcome.recovered, &outcome.warnings);
+}
+
+/// [`log_recovered_jpeg`] for a decode that reports `recovered` and its
+/// `warnings` separately, as a prepared batch tile does.
+pub(super) fn log_recovered_jpeg_warnings(recovered: bool, warnings: &[j2k_jpeg::Warning]) {
+    if !recovered {
+        return;
+    }
+    let warnings = warnings
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if JPEG_RECOVERY_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::debug!(%warnings, "decoded a damaged JPEG leniently");
+    } else {
+        tracing::warn!(
+            %warnings,
+            "decoded a damaged JPEG leniently; further recovered JPEGs are logged at debug level"
+        );
+    }
 }
 
 pub(super) fn checked_jpeg_preparation_len(
@@ -231,13 +281,16 @@ pub(crate) fn decode_jpeg_rgb_region(
     let view = parse_jpeg_view(input.as_ref(), J2kColorTransform::Auto)?;
     let decoder = J2kJpegDecoder::from_view(view).map_err(|err| WsiError::Jpeg(err.to_string()))?;
     match decoder.decode_request(J2kJpegDecodeRequest::region(J2kPixelFormat::Rgb8, region)) {
-        Ok((pixels, outcome)) if outcome.decoded == region => crate::CpuTile::from_u8_interleaved(
-            region.w,
-            region.h,
-            3,
-            crate::ColorSpace::Rgb,
-            pixels,
-        ),
+        Ok((pixels, outcome)) if outcome.decoded == region => {
+            log_recovered_jpeg(&outcome);
+            crate::CpuTile::from_u8_interleaved(
+                region.w,
+                region.h,
+                3,
+                crate::ColorSpace::Rgb,
+                pixels,
+            )
+        }
         Ok((_, outcome)) => Err(WsiError::Jpeg(format!(
             "JPEG region decode returned {:?}, expected {region:?}",
             outcome.decoded
@@ -258,7 +311,9 @@ fn parse_jpeg_view(
     data: &[u8],
     color_transform: J2kColorTransform,
 ) -> Result<JpegView<'_>, WsiError> {
-    let view = JpegView::parse(data).map_err(|err| WsiError::Jpeg(err.to_string()))?;
+    let view =
+        JpegView::parse_with_options(data, slide_jpeg_decode_options(J2kColorTransform::Auto))
+            .map_err(|err| WsiError::Jpeg(err.to_string()))?;
     // Redundant overrides disable the codec's bounded prepared-plan cache.
     // Keep the default plan when its interpretation already matches the caller.
     let color_transform = effective_jpeg_color_transform(
@@ -270,11 +325,8 @@ fn parse_jpeg_view(
         return Ok(view);
     }
     drop(view);
-    JpegView::parse_with_options(
-        data,
-        J2kDecodeOptions::default().with_color_transform(color_transform),
-    )
-    .map_err(|err| WsiError::Jpeg(err.to_string()))
+    JpegView::parse_with_options(data, slide_jpeg_decode_options(color_transform))
+        .map_err(|err| WsiError::Jpeg(err.to_string()))
 }
 
 pub(super) fn effective_jpeg_color_transform(
@@ -343,6 +395,7 @@ pub(super) fn decode_jpeg_rgb_with_color_transform_and_patch(
             J2kPixelFormat::Rgb8
         }))
         .map_err(|err| WsiError::Jpeg(err.to_string()))?;
+    log_recovered_jpeg(&outcome);
     let pixels = if grayscale {
         expand_grayscale_to_rgb(pixels)?
     } else {
@@ -377,17 +430,22 @@ fn try_decode_known_jpeg_tile(
         }));
     }
     pixels.resize(len, 0);
-    let outcome = JPEG_TILE_SCRATCH.with(|scratch| {
-        j2k_jpeg::decode_tile_into(
-            input,
-            &mut scratch.borrow_mut(),
-            &mut pixels,
-            width as usize * 3,
-            J2kPixelFormat::Rgb8,
-        )
+    let outcome = JPEG_TILE_CONTEXT.with(|context| {
+        JPEG_TILE_SCRATCH.with(|scratch| {
+            j2k_jpeg::decode_tile_into_in_context_with_options(
+                input,
+                &mut context.borrow_mut(),
+                &mut scratch.borrow_mut(),
+                &mut pixels,
+                width as usize * 3,
+                J2kPixelFormat::Rgb8,
+                slide_jpeg_decode_options(J2kColorTransform::Auto),
+            )
+        })
     });
     match outcome {
         Ok(outcome) if (outcome.decoded.w, outcome.decoded.h) == (width, height) => {
+            log_recovered_jpeg(&outcome);
             Some(Ok(DecodedJpegRgb {
                 width,
                 height,
@@ -419,6 +477,7 @@ pub(super) fn decode_jpeg_rgb16_with_color_transform(
     let (bytes, outcome) = decoder
         .decode_request(J2kJpegDecodeRequest::full(J2kPixelFormat::Rgb16))
         .map_err(|err| WsiError::Jpeg(err.to_string()))?;
+    log_recovered_jpeg(&outcome);
     let decoded_samples = u64::from(outcome.decoded.w) * u64::from(outcome.decoded.h) * 3;
     if bytes.len() as u64 != decoded_samples * 2 || decoded_samples > sample_count as u64 {
         return Err(WsiError::Jpeg(format!(
@@ -466,9 +525,10 @@ pub(crate) fn decode_jpeg_rgb_downscaled_with_size_override(
     } else {
         J2kPixelFormat::Rgb8
     };
-    let (pixels, _outcome) = decoder
+    let (pixels, outcome) = decoder
         .decode_request(J2kJpegDecodeRequest::scaled(pixel_format, scale))
         .map_err(|err| WsiError::Jpeg(err.to_string()))?;
+    log_recovered_jpeg(&outcome);
     let pixels = if grayscale {
         expand_grayscale_to_rgb(pixels)?
     } else {
@@ -566,6 +626,7 @@ pub(super) fn try_decode_jpeg_rgb_scaled(
         ) => return Ok(None),
         Err(err) => return Err(WsiError::Jpeg(err.to_string())),
     };
+    log_recovered_jpeg(&outcome);
     let pixels = if grayscale {
         expand_grayscale_to_rgb(pixels)?
     } else {

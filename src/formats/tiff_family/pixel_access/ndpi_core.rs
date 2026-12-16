@@ -246,9 +246,10 @@ impl TiffPixelReader {
             J2kJpegDecoder::from_view(view).map_err(|err| WsiError::Jpeg(err.to_string()))?;
         let (source_w, source_h) = decoder.info().dimensions;
         let scale_denom = scale.denominator();
-        let (pixels, _outcome) = decoder
+        let (pixels, outcome) = decoder
             .decode_request(J2kJpegDecodeRequest::scaled(J2kPixelFormat::Rgb8, scale))
             .map_err(|err| WsiError::Jpeg(err.to_string()))?;
+        crate::decode::jpeg::log_recovered_jpeg(&outcome);
         let decoded = cpu_tile_from_rgb_pixels(
             source_w.div_ceil(scale_denom),
             source_h.div_ceil(scale_denom),

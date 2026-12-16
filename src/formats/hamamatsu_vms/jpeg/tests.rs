@@ -193,6 +193,31 @@ fn jpeg_header_requires_compatible_restart_geometry() {
 }
 
 #[test]
+fn jpeg_header_tiles_a_lone_component_on_the_decoders_mcu_grid() {
+    let dri = 8u16.to_be_bytes();
+    let sos: [u8; 0] = [];
+    // j2k-jpeg decodes a lone component in 8x8 MCUs whatever it declares, so
+    // eight restart MCUs span 64 columns of one 8-row tile.
+    let mut gray = sof_payload(128, 16, 8, 0x22);
+    gray.truncate(9);
+    gray[5] = 1;
+    let header = parse_header_segments(&[(0xC0, &gray), (0xDD, &dri), (0xDA, &sos)]).unwrap();
+    assert_eq!(header.components, 1);
+    assert_eq!(
+        (header.geometry.tile_width, header.geometry.tile_height),
+        (64, 8)
+    );
+
+    // Three components sampled 2x2 keep 16x16 MCUs.
+    let color = sof_payload(256, 16, 8, 0x22);
+    let header = parse_header_segments(&[(0xC0, &color), (0xDD, &dri), (0xDA, &sos)]).unwrap();
+    assert_eq!(
+        (header.geometry.tile_width, header.geometry.tile_height),
+        (128, 16)
+    );
+}
+
+#[test]
 fn jpeg_header_keeps_first_comment_and_accepts_fill_markers() {
     let sof = sof_payload(128, 16, 8, 0x11);
     let dri = 8u16.to_be_bytes();

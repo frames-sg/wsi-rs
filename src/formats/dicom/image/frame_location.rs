@@ -40,7 +40,9 @@ impl DicomImage {
                     .map_err(|reason| self.invalid_location(frame_index, reason))?],
                 StoredFraming::BarePayload,
             ),
-            DicomTransferSyntax::Jpeg(_) | DicomTransferSyntax::Jp2k { .. } => (
+            DicomTransferSyntax::Jpeg(_)
+            | DicomTransferSyntax::Jp2k { .. }
+            | DicomTransferSyntax::JpegLs { .. } => (
                 self.fragment_segments(frame_index)?,
                 StoredFraming::Standalone,
             ),

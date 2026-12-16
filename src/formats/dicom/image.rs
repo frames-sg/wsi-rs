@@ -219,7 +219,7 @@ impl DicomImage {
 
     /// The tile's stored frame, without decoding it.
     ///
-    /// JPEG and JPEG 2000 frames come back as their codestreams, without
+    /// JPEG, JPEG 2000 and JPEG-LS frames come back as their codestreams, without
     /// the DICOM padding byte after an odd-length stream, and RLE frames as
     /// stored, header included; both equal the bytes `tile_location` names.
     /// Native frames come back as uncompressed samples: interleaved,
@@ -252,7 +252,9 @@ impl DicomImage {
             DicomTransferSyntax::Native { .. } => {
                 self.read_native_raw_frame(frame_index, level, col, row)?
             }
-            DicomTransferSyntax::Jpeg(_) | DicomTransferSyntax::Jp2k { .. } => {
+            DicomTransferSyntax::Jpeg(_)
+            | DicomTransferSyntax::Jp2k { .. }
+            | DicomTransferSyntax::JpegLs { .. } => {
                 let bytes = self.extract_encapsulated_frame(frame_index, level, col, row, true)?;
                 let mut data = bytes.as_ref().clone();
                 trim_encapsulated_frame_padding(&mut data);

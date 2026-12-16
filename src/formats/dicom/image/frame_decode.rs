@@ -10,7 +10,7 @@ use crate::error::WsiError;
 
 use super::DicomImage;
 use crate::formats::dicom::decode::{
-    decode_dicom_jp2k_u16, decode_dicom_jpeg_batch, decode_rle_lossless_frame,
+    decode_dicom_jp2k_u16, decode_dicom_jpeg_batch, decode_jpegls_frame, decode_rle_lossless_frame,
     dicom_jpeg_color_transform, interleaved_rgb_samples, jp2k_photometric_is_ycbcr,
     validate_jpeg_transfer_syntax_frame,
 };
@@ -239,6 +239,18 @@ impl DicomImage {
         )
     }
 
+    /// Decode one of this image's JPEG-LS frames.
+    pub(in super::super) fn decode_jpegls(&self, bytes: &[u8]) -> Result<CpuTile, WsiError> {
+        decode_jpegls_frame(
+            bytes,
+            self.tile_width,
+            self.tile_height,
+            self.samples_per_pixel,
+            &self.photometric_interpretation,
+            self.bit_depth,
+        )
+    }
+
     pub(in super::super) fn decode_frame_sample_buffer(
         &self,
         frame_index: u32,
@@ -290,6 +302,9 @@ impl DicomImage {
             DicomTransferSyntax::Rle => {
                 self.decode_rle(extract()?.as_slice()).map_err(tile_read)?
             }
+            DicomTransferSyntax::JpegLs { .. } => self
+                .decode_jpegls(extract()?.as_slice())
+                .map_err(tile_read)?,
             DicomTransferSyntax::Native { .. } => {
                 self.decode_uncompressed_frame_sample_buffer(frame_index, level, col, row)?
             }

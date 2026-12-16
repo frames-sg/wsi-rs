@@ -347,6 +347,156 @@ impl ManagedSlideReader for RegionBatchSource {
     }
 }
 
+/// A source that knows its tiles' stored sizes only once an index is loaded,
+/// as a DICOM level does. Until then every tile reserves the whole unit.
+struct LazilyIndexedSource {
+    tiles: RegionBatchSource,
+    prepared: RecordedTileBatches,
+    indexed: std::sync::atomic::AtomicBool,
+}
+
+impl LazilyIndexedSource {
+    const UNIT_BYTES: u64 = 1024;
+
+    fn new(id: DatasetId, calls: &RecordedTileBatches, prepared: &RecordedTileBatches) -> Self {
+        Self {
+            tiles: RegionBatchSource {
+                dataset: regular_rgb_dataset_for_test(
+                    id,
+                    "scene",
+                    "series",
+                    RegularLevelForTest {
+                        dimensions: (8, 8),
+                        tile_width: 4,
+                        tile_height: 4,
+                        tiles_across: 2,
+                        tiles_down: 2,
+                    },
+                ),
+                calls: calls.clone(),
+            },
+            prepared: prepared.clone(),
+            indexed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl SlideReader for LazilyIndexedSource {
+    fn dataset(&self) -> &Dataset {
+        self.tiles.dataset()
+    }
+    fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
+        self.tiles.read_tile_cpu(req)
+    }
+    fn read_tiles_cpu(&self, reqs: &[TileRequest]) -> Result<Vec<CpuTile>, WsiError> {
+        self.tiles.read_tiles_cpu(reqs)
+    }
+}
+
+impl ManagedSlideReader for LazilyIndexedSource {
+    fn prepare_tile_encoded_bounds(
+        &self,
+        reqs: &[TileRequest],
+        _: Option<&crate::ReadControl>,
+    ) -> Result<(), WsiError> {
+        self.prepared
+            .lock()
+            .unwrap()
+            .push(reqs.iter().map(|r| (r.col, r.row)).collect());
+        self.indexed
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    fn tile_encoded_upper_bound(&self, _: &TileRequest) -> Result<u64, WsiError> {
+        let indexed = self.indexed.load(std::sync::atomic::Ordering::Acquire);
+        Ok(if indexed { 0 } else { Self::UNIT_BYTES })
+    }
+    fn tile_batch_encoded_upper_bound(&self, _: &[TileRequest]) -> Result<u64, WsiError> {
+        Ok(0)
+    }
+    fn region_fastpath_encoded_upper_bound(&self, _: &RegionRequest) -> Result<u64, WsiError> {
+        Ok(Self::UNIT_BYTES)
+    }
+    fn display_tile_encoded_upper_bound(&self, _: &TileViewRequest) -> Result<u64, WsiError> {
+        Ok(Self::UNIT_BYTES)
+    }
+    fn associated_encoded_upper_bound(&self, _: &str) -> Result<u64, WsiError> {
+        Ok(0)
+    }
+}
+
+#[test]
+fn a_first_region_read_loads_the_index_its_tile_bounds_need() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let source = LazilyIndexedSource::new(DatasetId::new(98), &calls, &prepared);
+    let req = RegionRequest::new(0, 0, 0, (0, 0), (8, 8));
+    let expected = composite_region_from_source(&source.tiles, None, &req, 1024).unwrap();
+    calls.lock().unwrap().clear();
+    let slide = cpu_only_slide(
+        Box::new(source),
+        CacheConfig::deterministic().with_shared_tile_bytes(0),
+        SlideLimits::default(),
+    );
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+
+    let actual = pool
+        .install(|| crate::core::test_hooks::with_idle_cores(0, || slide.read_region(&req)))
+        .unwrap();
+
+    assert_eq!(actual.as_u8(), expected.as_u8());
+    // Unindexed, each of the four tiles would reserve the whole unit, exceed
+    // the region's encoded allowance together, and be read alone.
+    assert_eq!(batch_lengths(&calls), [4]);
+    let mut prepared = prepared.lock().unwrap().clone();
+    assert_eq!(prepared.len(), 1, "one preparation covers the whole plan");
+    prepared[0].sort_unstable();
+    assert_eq!(prepared[0], [(0, 0), (0, 1), (1, 0), (1, 1)]);
+}
+
+#[test]
+fn a_region_already_in_the_tile_cache_loads_no_index() {
+    let req = RegionRequest::new(0, 0, 0, (0, 0), (8, 8));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = |prepared: &RecordedTileBatches| {
+        cpu_only_slide(
+            Box::new(LazilyIndexedSource::new(
+                DatasetId::new(99),
+                &calls,
+                prepared,
+            )),
+            CacheConfig::deterministic(),
+            SlideLimits::default(),
+        )
+    };
+    let first_prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let first = open(&first_prepared);
+    let expected = first.read_region(&req).unwrap();
+    assert_eq!(first_prepared.lock().unwrap().len(), 1);
+
+    // A second reader of the same dataset starts unindexed but shares the
+    // first one's decoded tiles.
+    let second_prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let second = open(&second_prepared);
+    second.replace_shared_tile_cache(first.shared_tile_cache());
+    calls.lock().unwrap().clear();
+
+    let actual = second.read_region(&req).unwrap();
+
+    assert_eq!(actual.as_u8(), expected.as_u8());
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "every tile came from the shared cache"
+    );
+    assert!(
+        second_prepared.lock().unwrap().is_empty(),
+        "tiles that are not read need no index"
+    );
+}
+
 #[test]
 fn streamed_batches_do_not_repurpose_encoded_allowance_as_decoded_staging() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -514,9 +514,9 @@ pub(super) fn validate_supported_pixel_format(
                 photometric_interpretation,
                 "YBR_FULL" | "YBR_FULL_422" | "YBR_ICT" | "YBR_RCT" | "RGB"
             ),
-            DicomTransferSyntax::Native { .. } | DicomTransferSyntax::Rle => {
-                photometric_interpretation == "RGB"
-            }
+            DicomTransferSyntax::Native { .. }
+            | DicomTransferSyntax::Rle
+            | DicomTransferSyntax::JpegLs { .. } => photometric_interpretation == "RGB",
         }
     };
     if supported {

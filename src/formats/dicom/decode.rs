@@ -3,6 +3,11 @@ use super::*;
 use crate::core::types::ycbcr::ycbcr_to_rgb_u16;
 use crate::decode::jpeg::{decode_batch_jpeg, decode_batch_jpeg_rgb16, JpegDecodeJob};
 use j2k::CpuDecodeParallelism;
+use j2k_jpegls::{
+    DecodeOptions as JpegLsDecodeOptions, DecodedSamples as JpegLsSamples,
+    Decoder as JpegLsDecoder, JpegLsError,
+};
+use j2k_tilecodec::{DicomRleCodec, DicomRleLayout, DicomRlePlanarConfiguration, TileCodecError};
 
 /// Checks that a frame's coding process matches its JPEG transfer syntax
 /// and its precision matches BitsStored. Frames of other syntaxes never match.
@@ -17,7 +22,8 @@ pub(super) fn validate_jpeg_transfer_syntax_frame(
         DicomTransferSyntax::Jpeg(process) => process.accepts(sof, lossless_predictor),
         DicomTransferSyntax::Native { .. }
         | DicomTransferSyntax::Jp2k { .. }
-        | DicomTransferSyntax::Rle => false,
+        | DicomTransferSyntax::Rle
+        | DicomTransferSyntax::JpegLs { .. } => false,
     };
     if !valid {
         return Err(WsiError::Unsupported {
@@ -267,6 +273,13 @@ fn checked_sample_len(
     Ok(bytes / bytes_per_sample)
 }
 
+/// Decodes one RLE Lossless frame (PS3.5 Annex G) to interleaved RGB.
+///
+/// j2k-tilecodec decodes the segments. Its lenient mode accepts what
+/// pydicom accepts beyond the standard, segments that run on past their rows
+/// and nonzero unused header offsets, discarding the extra data; anything
+/// else, including a segment count other than the frame's samples times
+/// their bytes, is an error.
 pub(super) fn decode_rle_lossless_frame(
     frame_bytes: &[u8],
     width: u32,
@@ -275,37 +288,21 @@ pub(super) fn decode_rle_lossless_frame(
     photometric_interpretation: &str,
     bit_depth: DicomBitDepth,
 ) -> Result<CpuTile, WsiError> {
-    if frame_bytes.len() < 64 {
-        return Err(WsiError::DisplayConversion(
-            "DICOM RLE frame is shorter than its 64-byte header".into(),
-        ));
-    }
-    let segment_count = u32::from_le_bytes(frame_bytes[0..4].try_into().unwrap()) as usize;
-    if segment_count == 0 || segment_count > 15 {
-        return Err(WsiError::DisplayConversion(format!(
-            "DICOM RLE segment count {segment_count} is invalid"
-        )));
-    }
-    let stored_components = match (samples_per_pixel, photometric_interpretation) {
-        (3, "RGB") => 3usize,
-        (1, "MONOCHROME1" | "MONOCHROME2") => 1usize,
+    let monochrome = match (samples_per_pixel, photometric_interpretation) {
+        (3, "RGB") => false,
+        (1, "MONOCHROME1" | "MONOCHROME2") => true,
         _ => {
             return Err(WsiError::DisplayConversion(format!(
                 "unsupported DICOM RLE pixel format: samples_per_pixel={samples_per_pixel}, photometric={photometric_interpretation}"
             )));
         }
     };
-    let bytes_per_sample = usize::from(bit_depth.bytes_per_sample());
-    let expected_segments = stored_components * bytes_per_sample;
-    if segment_count < expected_segments {
-        return Err(WsiError::DisplayConversion(format!(
-            "DICOM RLE has {segment_count} segments, expected at least {expected_segments}"
-        )));
-    }
-    let pixel_count_u64 = u64::from(width) * u64::from(height);
-    let working_set_bytes = pixel_count_u64
+    let bytes_per_sample = u64::from(bit_depth.bytes_per_sample());
+    let pixel_count = u64::from(width) * u64::from(height);
+    // The native frame and the RGB output it expands to.
+    let working_set_bytes = pixel_count
         .saturating_mul(u64::from(samples_per_pixel) + 3)
-        .saturating_mul(bytes_per_sample as u64);
+        .saturating_mul(bytes_per_sample);
     if working_set_bytes > crate::core::limits::MAX_DECODED_IMAGE_BYTES {
         return Err(WsiError::ResourceLimit {
             resource: "DICOM RLE decoded working set",
@@ -313,96 +310,60 @@ pub(super) fn decode_rle_lossless_frame(
             limit: crate::core::limits::MAX_DECODED_IMAGE_BYTES,
         });
     }
-    let pixel_count = usize::try_from(pixel_count_u64).map_err(|_| WsiError::ResourceLimit {
-        resource: "DICOM RLE pixel count",
-        requested: pixel_count_u64,
-        limit: usize::MAX as u64,
-    })?;
-    let mut planes = Vec::with_capacity(expected_segments);
-    for segment in 0..expected_segments {
-        let offset_start = 4 + segment * 4;
-        let segment_start = u32::from_le_bytes(
-            frame_bytes[offset_start..offset_start + 4]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        let segment_end = if segment + 1 < segment_count {
-            let next_offset_start = 4 + (segment + 1) * 4;
-            u32::from_le_bytes(
-                frame_bytes[next_offset_start..next_offset_start + 4]
-                    .try_into()
-                    .unwrap(),
-            ) as usize
-        } else {
-            frame_bytes.len()
-        };
-        if segment_start < 64 || segment_start > segment_end || segment_end > frame_bytes.len() {
-            return Err(WsiError::DisplayConversion(format!(
-                "DICOM RLE segment {segment} has invalid byte range {segment_start}..{segment_end}"
-            )));
-        }
-        planes.push(decode_rle_segment(
-            &frame_bytes[segment_start..segment_end],
-            pixel_count,
-        )?);
+    let (Ok(rows), Ok(columns)) = (u16::try_from(height), u16::try_from(width)) else {
+        return Err(WsiError::DisplayConversion(format!(
+            "DICOM RLE frame of {width}x{height} exceeds the 65535 rows and columns DICOM allows"
+        )));
+    };
+    let codec_error = |source: TileCodecError| WsiError::Codec {
+        codec: "DICOM RLE",
+        source: Box::new(source),
+    };
+    let layout = DicomRleLayout::new(
+        rows,
+        columns,
+        samples_per_pixel,
+        bit_depth.bits_allocated(),
+        DicomRlePlanarConfiguration::Interleaved,
+    )
+    .map_err(codec_error)?;
+    let mut native = try_zeroed_rle_buffer(layout.frame_len())?;
+    let report = DicomRleCodec::decode_frame_lenient(frame_bytes, layout, &mut native)
+        .map_err(codec_error)?;
+    if !report.is_conformant() {
+        tracing::debug!(
+            overlong_segments = report.overlong_segments(),
+            nonzero_unused_offsets = report.has_nonzero_unused_offsets(),
+            "decoded a non-conformant DICOM RLE frame leniently"
+        );
     }
 
-    let data = match (bit_depth, samples_per_pixel, photometric_interpretation) {
-        (DicomBitDepth::Eight, 3, "RGB") => {
-            let rgb_len = pixel_count
-                .checked_mul(3)
-                .ok_or_else(|| WsiError::DisplayConversion("DICOM RLE RGB size overflow".into()))?;
-            let mut rgb = try_zeroed_rle_buffer(rgb_len)?;
-            for (idx, ((&red, &green), &blue)) in
-                planes[0].iter().zip(&planes[1]).zip(&planes[2]).enumerate()
-            {
-                let offset = idx * 3;
-                rgb[offset] = red;
-                rgb[offset + 1] = green;
-                rgb[offset + 2] = blue;
-            }
-            CpuTileData::u8(rgb)
-        }
-        (DicomBitDepth::Eight, 1, "MONOCHROME1" | "MONOCHROME2") => {
-            let rgb_len = pixel_count
-                .checked_mul(3)
-                .ok_or_else(|| WsiError::DisplayConversion("DICOM RLE RGB size overflow".into()))?;
-            let mut rgb = try_rle_buffer_with_capacity(rgb_len)?;
-            for &gray in &planes[0] {
-                rgb.extend_from_slice(&[gray, gray, gray]);
-            }
-            CpuTileData::u8(rgb)
-        }
-        (DicomBitDepth::Uint16 { .. }, _, _) => {
+    let data = match bit_depth {
+        DicomBitDepth::Eight if monochrome => CpuTileData::u8(gray_to_rgb(&native)?),
+        DicomBitDepth::Eight => CpuTileData::u8(native),
+        DicomBitDepth::Uint16 { .. } => {
             let mask = bit_depth.unsigned_sample_mask();
-            let rgb_len = pixel_count.checked_mul(3).ok_or_else(|| {
-                WsiError::DisplayConversion("DICOM RLE RGB16 size overflow".into())
-            })?;
+            let samples = native
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| u16::from_le_bytes(*bytes) & mask);
+            let rgb_len = native.len() / 2 * if monochrome { 3 } else { 1 };
             let mut rgb = Vec::new();
             rgb.try_reserve_exact(rgb_len).map_err(|_| {
                 WsiError::DisplayConversion(format!(
                     "unable to allocate {rgb_len} samples for DICOM RLE16 decode"
                 ))
             })?;
-            match (samples_per_pixel, photometric_interpretation) {
-                (3, "RGB") => {
-                    for (idx, &red_high) in planes[0].iter().enumerate() {
-                        rgb.push(u16::from_be_bytes([red_high, planes[1][idx]]) & mask);
-                        rgb.push(u16::from_be_bytes([planes[2][idx], planes[3][idx]]) & mask);
-                        rgb.push(u16::from_be_bytes([planes[4][idx], planes[5][idx]]) & mask);
-                    }
+            if monochrome {
+                for gray in samples {
+                    rgb.extend_from_slice(&[gray; 3]);
                 }
-                (1, "MONOCHROME1" | "MONOCHROME2") => {
-                    for (&high, &low) in planes[0].iter().zip(&planes[1]) {
-                        let gray = u16::from_be_bytes([high, low]) & mask;
-                        rgb.extend_from_slice(&[gray, gray, gray]);
-                    }
-                }
-                _ => unreachable!("DICOM RLE pixel format was validated before allocation"),
+            } else {
+                rgb.extend(samples);
             }
             CpuTileData::u16(rgb)
         }
-        _ => unreachable!("DICOM RLE pixel format was validated before allocation"),
     };
 
     CpuTile::new(
@@ -415,62 +376,128 @@ pub(super) fn decode_rle_lossless_frame(
     )
 }
 
-pub(super) fn decode_rle_segment(segment: &[u8], expected_len: usize) -> Result<Vec<u8>, WsiError> {
-    let mut output = try_rle_buffer_with_capacity(expected_len)?;
-    let mut i = 0;
-    while i < segment.len() && output.len() < expected_len {
-        let n = segment[i] as i8;
-        i += 1;
-        match n {
-            0..=127 => {
-                let count = n as usize + 1;
-                let end = i.checked_add(count).ok_or_else(|| {
-                    WsiError::DisplayConversion("DICOM RLE literal run overflow".into())
-                })?;
-                if end > segment.len() {
-                    return Err(WsiError::DisplayConversion(
-                        "DICOM RLE literal run exceeds segment length".into(),
-                    ));
-                }
-                output.extend_from_slice(&segment[i..end]);
-                i = end;
-            }
-            -127..=-1 => {
-                if i >= segment.len() {
-                    return Err(WsiError::DisplayConversion(
-                        "DICOM RLE repeat run missing value".into(),
-                    ));
-                }
-                let count = 1usize + (-n as usize);
-                output.extend(std::iter::repeat_n(segment[i], count));
-                i += 1;
-            }
-            -128 => {}
-        }
-    }
-    if output.len() != expected_len {
-        return Err(WsiError::DisplayConversion(format!(
-            "DICOM RLE segment decoded to {} bytes, expected {expected_len}",
-            output.len()
-        )));
-    }
-    Ok(output)
-}
-
-fn try_rle_buffer_with_capacity(capacity: usize) -> Result<Vec<u8>, WsiError> {
+fn try_zeroed_rle_buffer(len: usize) -> Result<Vec<u8>, WsiError> {
     let mut output = Vec::new();
-    output.try_reserve_exact(capacity).map_err(|_| {
+    output.try_reserve_exact(len).map_err(|_| {
         WsiError::DisplayConversion(format!(
-            "unable to allocate {capacity} bytes for DICOM RLE decode"
+            "unable to allocate {len} bytes for DICOM RLE decode"
         ))
     })?;
+    output.resize(len, 0);
     Ok(output)
 }
 
-fn try_zeroed_rle_buffer(len: usize) -> Result<Vec<u8>, WsiError> {
-    let mut output = try_rle_buffer_with_capacity(len)?;
-    output.resize(len, 0);
-    Ok(output)
+/// Each gray sample of `gray` repeated as an RGB pixel.
+fn gray_to_rgb<T: Copy>(gray: &[T]) -> Result<Vec<T>, WsiError> {
+    let len = gray
+        .len()
+        .checked_mul(3)
+        .ok_or_else(|| WsiError::DisplayConversion("DICOM gray-to-RGB size overflow".into()))?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(len).map_err(|_| {
+        WsiError::DisplayConversion(format!(
+            "unable to allocate {len} samples for a DICOM gray frame's RGB"
+        ))
+    })?;
+    for &sample in gray {
+        rgb.extend_from_slice(&[sample; 3]);
+    }
+    Ok(rgb)
+}
+
+/// Decodes one JPEG-LS frame (PS3.5 A.4.3) to interleaved RGB.
+///
+/// The codestream must state the frame's size, its samples per pixel and
+/// `BitsStored` as its sample precision. A near-lossless stream decodes the
+/// same way; each of its samples is within the stream's `NEAR` of the
+/// original.
+pub(super) fn decode_jpegls_frame(
+    frame_bytes: &[u8],
+    width: u32,
+    height: u32,
+    samples_per_pixel: u16,
+    photometric_interpretation: &str,
+    bit_depth: DicomBitDepth,
+) -> Result<CpuTile, WsiError> {
+    let monochrome = match (samples_per_pixel, photometric_interpretation) {
+        (3, "RGB") => false,
+        (1, "MONOCHROME1" | "MONOCHROME2") => true,
+        _ => {
+            return Err(WsiError::DisplayConversion(format!(
+                "unsupported DICOM JPEG-LS pixel format: samples_per_pixel={samples_per_pixel}, photometric={photometric_interpretation}"
+            )));
+        }
+    };
+    let working_set_bytes = (u64::from(width) * u64::from(height))
+        .saturating_mul(u64::from(samples_per_pixel) + 3)
+        .saturating_mul(u64::from(bit_depth.bytes_per_sample()));
+    if working_set_bytes > crate::core::limits::MAX_DECODED_IMAGE_BYTES {
+        return Err(WsiError::ResourceLimit {
+            resource: "DICOM JPEG-LS decoded working set",
+            requested: working_set_bytes,
+            limit: crate::core::limits::MAX_DECODED_IMAGE_BYTES,
+        });
+    }
+    let codec_error = |source: JpegLsError| WsiError::Codec {
+        codec: "JPEG-LS",
+        source: Box::new(source),
+    };
+    let options = JpegLsDecodeOptions::default().with_max_output_bytes(
+        usize::try_from(crate::core::limits::MAX_DECODED_IMAGE_BYTES).unwrap_or(usize::MAX),
+    );
+    let decoder =
+        JpegLsDecoder::with_options(encapsulated_frame_without_padding(frame_bytes), options)
+            .map_err(codec_error)?;
+    let info = decoder.info();
+    if info.dimensions != (width, height)
+        || u16::from(info.components) != samples_per_pixel
+        || info.bit_depth != bit_depth.bits_stored()
+    {
+        return Err(WsiError::Unsupported {
+            reason: format!(
+                "DICOM JPEG-LS frame codes {}x{} pixels of {} {}-bit samples, not the frame's {width}x{height} of {samples_per_pixel} {}-bit samples",
+                info.dimensions.0,
+                info.dimensions.1,
+                info.components,
+                info.bit_depth,
+                bit_depth.bits_stored()
+            ),
+        });
+    }
+    let image = decoder.decode().map_err(codec_error)?;
+    let unexpected = || {
+        WsiError::DisplayConversion(format!(
+            "DICOM JPEG-LS decoded samples do not fit the image's {}-bit samples",
+            bit_depth.bits_allocated()
+        ))
+    };
+    let data = match (bit_depth, image.samples) {
+        (DicomBitDepth::Eight, JpegLsSamples::U8(samples)) if monochrome => {
+            CpuTileData::u8(gray_to_rgb(&samples)?)
+        }
+        (DicomBitDepth::Eight, JpegLsSamples::U8(samples)) => CpuTileData::u8(samples),
+        (DicomBitDepth::Uint16 { .. }, samples) => {
+            let words = match samples {
+                JpegLsSamples::U16(words) => words,
+                JpegLsSamples::U8(bytes) => bytes.into_iter().map(u16::from).collect(),
+                _ => return Err(unexpected()),
+            };
+            CpuTileData::u16(if monochrome {
+                gray_to_rgb(&words)?
+            } else {
+                words
+            })
+        }
+        (DicomBitDepth::Eight, _) => return Err(unexpected()),
+    };
+    CpuTile::new(
+        width,
+        height,
+        3,
+        ColorSpace::Rgb,
+        CpuTileLayout::Interleaved,
+        data,
+    )
 }
 
 pub(super) fn checked_dicom_tile_coordinates(
@@ -565,11 +592,15 @@ pub(super) fn raw_photometric_interpretation(
 }
 
 pub(super) fn trim_encapsulated_frame_padding(data: &mut Vec<u8>) {
-    if data.len() >= 3
-        && data.last() == Some(&0)
-        && data[data.len() - 3..data.len() - 1] == [0xFF, 0xD9]
-    {
-        data.pop();
+    let len = encapsulated_frame_without_padding(data).len();
+    data.truncate(len);
+}
+
+/// `data` without the DICOM padding byte after a codestream's EOI marker.
+pub(super) fn encapsulated_frame_without_padding(data: &[u8]) -> &[u8] {
+    match data {
+        [stream @ .., 0xFF, 0xD9, 0] => &data[..stream.len() + 2],
+        _ => data,
     }
 }
 

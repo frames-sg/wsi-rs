@@ -11,7 +11,10 @@ use crate::core::registry::OpenBudget;
 use super::super::error::{optional_tag, IfdId, TiffParseError};
 use super::access::{read_u16, read_u32, read_u64};
 use super::model::{tags, Endian, Ifd, TagEntry, TiffContainer, TiffType};
-use super::ndpi_offsets::{fix_offset_ndpi, is_ndpi_extension, repair_ndpi_first_ifd_offset};
+use super::ndpi_offsets::{
+    fix_offset_ndpi, is_ndpi_extension, ndpi_extended_byte_count, ndpi_value_high_word_offset,
+    repair_ndpi_first_ifd_offset,
+};
 
 /// Maximum number of entries allowed in a single IFD. Prevents DoS from crafted
 /// BigTIFF files with huge entry counts.
@@ -348,7 +351,9 @@ impl TiffContainer {
             .try_reserve(usize::try_from(entry_count).unwrap_or(usize::MAX))
             .map_err(|_| self.index_allocation_failed("TIFF tag index", tags_index_bytes))?;
 
-        for _ in 0..entry_count {
+        // Entry index and low word of a single LONG strip byte count.
+        let mut strip_byte_count_low = None;
+        for index in 0..entry_count {
             let tag_id = reader.read_u16()?;
             let type_id = reader.read_u16()?;
 
@@ -419,6 +424,9 @@ impl TiffContainer {
 
             let entry = if total_bytes <= slot_size {
                 // Inline
+                if tag_id == tags::STRIP_BYTE_COUNTS && tiff_type == TiffType::Long && count == 1 {
+                    strip_byte_count_low = Some((index, read_u32(self.endian, &slot_bytes)));
+                }
                 TagEntry::new_inline(tiff_type, count, &slot_bytes[..total_bytes as usize])
             } else {
                 // Out-of-line: interpret slot as offset
@@ -447,6 +455,24 @@ impl TiffContainer {
             reader.read_u32()? as u64
         };
 
+        // The marker tag covers the first directory of a file that is not
+        // named `.ndpi`, which is parsed before the container knows its kind.
+        if !self.bigtiff && (self.ndpi || tags_map.contains_key(&tags::NDPI_MARKER)) {
+            if let Some((index, low)) = strip_byte_count_low {
+                let high_word = ndpi_value_high_word_offset(offset, entry_count, index);
+                if let Some(count) = self.ndpi_long_strip_byte_count(reader, high_word, low)? {
+                    let bytes = match self.endian {
+                        Endian::Little => count.to_le_bytes(),
+                        Endian::Big => count.to_be_bytes(),
+                    };
+                    tags_map.insert(
+                        tags::STRIP_BYTE_COUNTS,
+                        TagEntry::new_inline(TiffType::Long8, 1, &bytes),
+                    );
+                }
+            }
+        }
+
         let ifd = Ifd {
             id: IfdId(offset),
             offset,
@@ -454,6 +480,25 @@ impl TiffContainer {
         };
 
         Ok((ifd, next_offset))
+    }
+
+    /// The byte count of an NDPI strip longer than 4 GiB. NDPI follows each
+    /// directory with one 32-bit word per entry, the high half of that
+    /// entry's value, so the entry itself holds only the `low` half of such a
+    /// count. `None` when the directory has no word at `high_word`, the word
+    /// is zero, or the count it makes does not fit in the file.
+    fn ndpi_long_strip_byte_count(
+        &self,
+        reader: &mut ParseReader,
+        high_word: Option<u64>,
+        low: u32,
+    ) -> Result<Option<u64>, TiffParseError> {
+        let Some(high_word) = high_word.filter(|&at| at.saturating_add(4) <= self.file_len) else {
+            return Ok(None);
+        };
+        reader.seek(high_word)?;
+        let high = reader.read_u32()?;
+        Ok(ndpi_extended_byte_count(low, high, self.file_len))
     }
 }
 

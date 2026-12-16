@@ -99,6 +99,34 @@ fn zero_sof_header() -> (Vec<u8>, usize) {
 }
 
 #[test]
+fn lenient_probe_reads_a_lone_component_on_the_decoders_mcu_grid() {
+    // A one-component frame declaring 2x2: j2k-jpeg decodes it in 8x8 MCUs,
+    // whatever it declares, and a restart interval counts those MCUs.
+    let mut header = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xDD, 0x00, 0x04, 0x00, 0x0A, // DRI = 10 MCUs
+        0xFF, 0xC0, 0x00, 0x0B, // SOF0
+        0x08, // precision
+        0x00, 0x80, // height = 128
+        0x01, 0x00, // width = 256
+        0x01, // components
+        0x01, 0x22, 0x00, // Y: H=2, V=2
+        0xFF, 0xDA, 0x00, 0x08, // SOS
+        0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+    ];
+    let inspected = probe_jpeg_geometry_bytes_via_j2k(header.clone()).unwrap();
+    assert_eq!((inspected.mcu_w, inspected.mcu_h), (8, 8));
+
+    // With NDPI's zero frame size only the lenient probe reads it, and it
+    // must agree with the decoder.
+    header[13..17].fill(0);
+    let probe = probe_jpeg_geometry_bytes_lenient(&header).unwrap();
+    assert_eq!(probe.dimensions, (0, 0));
+    assert_eq!((probe.mcu_w, probe.mcu_h), (8, 8));
+    assert_eq!(probe.restart_interval, 10);
+}
+
+#[test]
 fn lenient_probe_reads_the_header_through_its_scan_header() {
     let (mut header, _) = zero_sof_header();
     let through_sos = header.len();

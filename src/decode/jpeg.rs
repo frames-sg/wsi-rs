@@ -14,7 +14,8 @@ use input::{
 };
 pub(crate) use input::{
     decode_jpeg_rgb_downscaled_with_size_override, decode_jpeg_rgb_region,
-    decode_jpeg_rgb_with_color_transform, jpeg_dimensions, set_sof_dimensions,
+    decode_jpeg_rgb_with_color_transform, jpeg_dimensions, log_recovered_jpeg, set_sof_dimensions,
+    slide_jpeg_decode_options,
 };
 
 use std::borrow::Cow;
@@ -27,10 +28,10 @@ use crate::error::WsiError;
 pub(crate) use j2k_jpeg::is_sof_marker;
 use j2k_jpeg::{
     decode_prepared_jpeg_tiles_rgb8, decode_tiles_scaled_into_with_options,
-    ColorSpace as J2kColorSpace, ColorTransform as J2kColorTransform,
-    DecodeOptions as J2kDecodeOptions, Decoder as J2kJpegDecoder, Downscale as J2kDownscale,
-    JpegView as J2kJpegView, PixelFormat as J2kPixelFormat, PreparedJpeg, PreparedJpegTileJob,
-    TileBatchOptions as J2kTileBatchOptions, TileScaledDecodeJob as J2kTileScaledDecodeJob,
+    ColorSpace as J2kColorSpace, ColorTransform as J2kColorTransform, Decoder as J2kJpegDecoder,
+    Downscale as J2kDownscale, JpegView as J2kJpegView, PixelFormat as J2kPixelFormat,
+    PreparedJpeg, PreparedJpegTileJob, TileBatchOptions as J2kTileBatchOptions,
+    TileScaledDecodeJob as J2kTileScaledDecodeJob,
 };
 use rayon::prelude::*;
 
@@ -260,7 +261,7 @@ fn try_decode_batch_jpeg_with_j2k<'a>(
         J2kPixelFormat::Rgb8
     };
 
-    let decode_options = jpeg_decode_options(effective_color_transform);
+    let decode_options = slide_jpeg_decode_options(effective_color_transform);
     let mut outputs = prepared
         .iter()
         .map(|job| vec![0u8; job.output_len])
@@ -277,13 +278,14 @@ fn try_decode_batch_jpeg_with_j2k<'a>(
             scale: job.scale,
         })
         .collect::<Vec<_>>();
-    decode_tiles_scaled_into_with_options(
+    let outcomes = decode_tiles_scaled_into_with_options(
         &mut batch_jobs,
         pixel_format,
         decode_options,
         batch_options,
     )
     .ok()?;
+    outcomes.iter().for_each(log_recovered_jpeg);
 
     Some(
         prepared
@@ -326,7 +328,7 @@ fn try_decode_prepared_full_size_batch(
             input: PreparedJpeg::Borrowed(job.input.as_ref()),
             out: output.as_mut_slice(),
             stride: job.output_width as usize * 3,
-            options: jpeg_decode_options(job.effective_color_transform),
+            options: slide_jpeg_decode_options(job.effective_color_transform),
         })
         .collect::<Vec<_>>();
     let results = decode_prepared_jpeg_tiles_rgb8(&mut batch_jobs).ok()?;
@@ -342,6 +344,7 @@ fn try_decode_prepared_full_size_batch(
                     codec: "jpeg",
                     source: Box::new(source),
                 })?;
+                input::log_recovered_jpeg_warnings(decoded.recovered, &decoded.warnings);
                 if decoded.dimensions != (job.output_width, job.output_height)
                     || (decoded.decoded.w, decoded.decoded.h)
                         != (job.output_width, job.output_height)
@@ -364,10 +367,6 @@ fn try_decode_prepared_full_size_batch(
             })
             .collect(),
     )
-}
-
-fn jpeg_decode_options(color_transform: J2kColorTransform) -> J2kDecodeOptions {
-    J2kDecodeOptions::default().with_color_transform(color_transform)
 }
 
 fn prepare_j2k_batch_jpeg_job<'j, 'a>(job: &'j JpegDecodeJob<'a>) -> Option<PreparedBatchJpeg<'j>> {

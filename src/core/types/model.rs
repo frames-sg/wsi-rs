@@ -704,6 +704,8 @@ pub enum Compression {
     Lzw,
     Deflate,
     Zstd,
+    /// TIFF PackBits run-length coding (compression 32773).
+    PackBits,
     Jpeg,
     Jp2kYcbcr,
     Jp2kRgb,

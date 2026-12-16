@@ -4,7 +4,8 @@
 //! does not report JFIF/Adobe signalling, which is read here.
 
 use j2k_jpeg::{
-    is_sof_marker, iter_segments, parse_sof_info, JpegError, JpegSegment, JpegSofInfo, SofKind,
+    is_sof_marker, iter_segments, parse_sof_info, JpegError, JpegSegment, JpegSofInfo,
+    SamplingFactors, SofKind,
 };
 
 use super::{check_blocks_per_mcu, CropFailure};
@@ -56,9 +57,17 @@ impl SourceFrame {
                 _ => {}
             }
         }
-        let sof = sof.ok_or_else(|| {
+        let mut sof = sof.ok_or_else(|| {
             WsiError::Jpeg("lossless JPEG crop input has no frame before its first scan".into())
         })?;
+        // `parse_sof_info` reports the factors as declared, but j2k-jpeg
+        // decodes and extracts a lone component on the one-block MCU grid
+        // whatever they are (see `jpeg_mcu_dimensions`). The stack's MCU
+        // geometry, block counts and part matching follow that grid.
+        if sof.component_ids.len() == 1 {
+            sof.sampling = SamplingFactors::from_components(&[(1, 1)])
+                .map_err(|err| WsiError::Jpeg(err.to_string()))?;
+        }
         if !matches!(sof.sof_kind, SofKind::Baseline8 | SofKind::Progressive8)
             || !matches!(sof.component_ids.len(), 1 | 3)
         {

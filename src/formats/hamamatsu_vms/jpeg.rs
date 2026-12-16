@@ -1,8 +1,10 @@
 use super::model::VmsJpeg;
 use super::*;
 use crate::decode::jpeg::frame::{
-    disable_jpeg_restart_interval, jpeg_segment_color_hint, JpegBitstreamColorHint,
+    disable_jpeg_restart_interval, jpeg_mcu_dimensions, jpeg_segment_color_hint,
+    JpegBitstreamColorHint,
 };
+use crate::decode::jpeg::{log_recovered_jpeg, slide_jpeg_decode_options};
 use memchr::memchr;
 
 const JPEG_HEADER_MAX_BYTES: usize = 1 << 20;
@@ -160,20 +162,27 @@ impl VmsJpeg {
             tile_index as u32 / self.tiles_across,
         );
         let data = self.tile_jpeg_bytes(tile_index, width, height)?;
-        let decoder = J2kJpegDecoder::new(&data).map_err(|err| WsiError::Jpeg(err.to_string()))?;
+        let view = j2k_jpeg::JpegView::parse_with_options(
+            &data,
+            slide_jpeg_decode_options(j2k_jpeg::ColorTransform::Auto),
+        )
+        .map_err(|err| WsiError::Jpeg(err.to_string()))?;
+        let decoder =
+            J2kJpegDecoder::from_view(view).map_err(|err| WsiError::Jpeg(err.to_string()))?;
         let roi = J2kRect {
             x: 0,
             y: 0,
             w: width,
             h: height,
         };
-        let (pixels, _outcome) = decoder
+        let (pixels, outcome) = decoder
             .decode_request(J2kJpegDecodeRequest::region_scaled(
                 J2kPixelFormat::Rgb8,
                 roi,
                 scale,
             ))
             .map_err(|err| WsiError::Jpeg(err.to_string()))?;
+        log_recovered_jpeg(&outcome);
         let scale_denom = scale.denominator();
         let width = width.div_ceil(scale_denom);
         let height = height.div_ceil(scale_denom);
@@ -441,8 +450,7 @@ pub(super) fn read_vms_jpeg_header(path: &Path) -> Result<VmsJpegHeader, WsiErro
     let mut dimensions = None;
     let mut components = 0u8;
     let mut sof_dimensions_offset = None;
-    let mut max_h = 0u8;
-    let mut max_v = 0u8;
+    let mut mcu_dimensions = None;
     let mut restart_interval = None;
     let mut comment = None;
 
@@ -484,14 +492,14 @@ pub(super) fn read_vms_jpeg_header(path: &Path) -> Result<VmsJpegHeader, WsiErro
                 if component_count == 0 || payload.len() < 6 + component_count * 3 {
                     return Err(WsiError::Jpeg("truncated VMS JPEG component list".into()));
                 }
-                max_h = 0;
-                max_v = 0;
-                for idx in 0..component_count {
-                    let sampling = payload[6 + idx * 3 + 1];
-                    max_h = max_h.max(sampling >> 4);
-                    max_v = max_v.max(sampling & 0x0F);
-                }
-                if width == 0 || height == 0 || max_h == 0 || max_v == 0 {
+                let sampling: Vec<(u8, u8)> = payload[6..6 + component_count * 3]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|component| (component[1] >> 4, component[1] & 0x0F))
+                    .collect();
+                mcu_dimensions = jpeg_mcu_dimensions(&sampling);
+                if width == 0 || height == 0 || mcu_dimensions.is_none() {
                     return Err(WsiError::Jpeg(
                         "invalid VMS JPEG dimensions or sampling".into(),
                     ));
@@ -524,8 +532,8 @@ pub(super) fn read_vms_jpeg_header(path: &Path) -> Result<VmsJpegHeader, WsiErro
                         "VMS JPEG missing restart interval required for tile geometry".into(),
                     )
                 })?;
-                let mcu_width = u32::from(max_h) * 8;
-                let mcu_height = u32::from(max_v) * 8;
+                let (mcu_width, mcu_height) =
+                    mcu_dimensions.expect("SOF dimensions and MCU geometry are recorded together");
                 let mcus_per_row = width.div_ceil(mcu_width);
                 let restart = u32::from(restart_interval);
                 if restart > mcus_per_row {

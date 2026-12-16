@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::core::types::*;
-use crate::decode::jpeg::frame::jpeg_sof_dimensions;
+use crate::decode::jpeg::frame::{jpeg_mcu_dimensions, jpeg_sof_dimensions};
 use crate::decode::jpeg::is_sof_marker;
 use crate::formats::tiff_family::container::tags;
 use crate::formats::tiff_family::container::TiffContainer;
@@ -120,16 +120,18 @@ fn sof_geometry(payload: &[u8]) -> Result<((u32, u32), u32, u32), TiffParseError
     let components = payload[6..]
         .get(..usize::from(component_count) * 3)
         .ok_or_else(|| structure("NDPI JPEG SOF component table too short".into()))?;
-    let (mut max_h, mut max_v) = (1u8, 1u8);
-    for component in components.as_chunks::<3>().0 {
-        let (h, v) = (component[1] >> 4, component[1] & 0x0F);
-        if h == 0 || v == 0 {
-            return Err(structure(format!("NDPI JPEG invalid sampling {h}x{v}")));
-        }
-        max_h = max_h.max(h);
-        max_v = max_v.max(v);
+    let sampling: Vec<(u8, u8)> = components
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|component| (component[1] >> 4, component[1] & 0x0F))
+        .collect();
+    if let Some((h, v)) = sampling.iter().find(|&&(h, v)| h == 0 || v == 0) {
+        return Err(structure(format!("NDPI JPEG invalid sampling {h}x{v}")));
     }
-    Ok((dimensions, u32::from(max_h) * 8, u32::from(max_v) * 8))
+    let (mcu_w, mcu_h) = jpeg_mcu_dimensions(&sampling)
+        .ok_or_else(|| structure("NDPI JPEG SOF declares no components".into()))?;
+    Ok((dimensions, mcu_w, mcu_h))
 }
 
 /// The bytes of `header` through its first SOS header, as j2k-jpeg walks them.

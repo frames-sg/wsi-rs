@@ -435,14 +435,15 @@ impl TiffPixelReader {
                     requested_size: None,
                 })
             }
-            Compression::Lzw | Compression::Deflate | Compression::Zstd => self
-                .decode_compressed_tiff_tile_data(
+            Compression::Lzw | Compression::Deflate | Compression::Zstd | Compression::PackBits => {
+                self.decode_compressed_tiff_tile_data(
                     source.ifd_id,
                     source.compression,
                     &data,
                     width,
                     height,
-                ),
+                )
+            }
             other => Err(WsiError::UnsupportedFormat(format!(
                 "generic stripped TIFF levels cannot decode {other:?} strips"
             ))),

@@ -270,6 +270,11 @@ version = "0.15.0"
 criteria = "safe-to-deploy"
 notes = "First-party (frames-sg/j2k) release, reviewed in its own repository."
 
+[[exemptions.j2k-jpegls]]
+version = "0.15.0"
+criteria = "safe-to-deploy"
+notes = "First-party (frames-sg/j2k) release, reviewed in its own repository."
+
 [[exemptions.j2k-metal]]
 version = "0.15.0"
 criteria = "safe-to-deploy"

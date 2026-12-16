@@ -487,8 +487,8 @@ impl TiffPixelReader {
     }
 }
 
-/// The `expected_bytes` a TIFF LZW, Deflate or Zstandard payload inflates
-/// to, before any predictor is undone.
+/// The `expected_bytes` a TIFF LZW, Deflate, Zstandard or PackBits payload
+/// inflates to, before any predictor is undone.
 pub(in super::super) fn inflate_tiff_payload(
     compression: Compression,
     input: &[u8],
@@ -511,6 +511,8 @@ pub(in super::super) fn inflate_tiff_payload(
             ZstdCodec::decompress_into(&mut pool, input, &mut out)
                 .map_err(|error| codec_error("tiff-zstd", error))?
         }
+        Compression::PackBits => PackBitsCodec::decompress_into(&mut NoPool, input, &mut out)
+            .map_err(|error| codec_error("tiff-packbits", error))?,
         other => {
             return Err(WsiError::UnsupportedFormat(format!(
                 "compression {:?} is not a tilecodec payload",

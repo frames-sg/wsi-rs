@@ -1,6 +1,6 @@
 use super::super::error::{IfdId, TiffParseError};
 use super::model::{Ifd, InlineValue, TagEntry, TagValue, TiffType};
-use super::ndpi_offsets::fix_offset_ndpi;
+use super::ndpi_offsets::{fix_offset_ndpi, ndpi_extended_byte_count, ndpi_value_high_word_offset};
 use super::*;
 use std::collections::HashMap;
 use std::io::Write;

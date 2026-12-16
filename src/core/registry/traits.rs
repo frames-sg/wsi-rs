@@ -350,6 +350,18 @@ pub(crate) trait ManagedSlideReader: SlideReader {
         }
     }
 
+    /// Loads whatever index lets [`Self::tile_encoded_upper_bound`] report
+    /// the stored size of each of `reqs`, before a region read sizes its
+    /// batches. Requests the read will reject are skipped. Readers whose
+    /// bounds need no index keep the default.
+    fn prepare_tile_encoded_bounds(
+        &self,
+        _reqs: &[TileRequest],
+        _control: Option<&crate::ReadControl>,
+    ) -> Result<(), WsiError> {
+        Ok(())
+    }
+
     fn tile_encoded_upper_bound(&self, req: &TileRequest) -> Result<u64, WsiError>;
     /// Transient bytes a raw compressed read of `req` reserves, and the most
     /// it may return. Readers whose raw reads crop stored JPEGs losslessly

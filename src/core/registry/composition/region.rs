@@ -34,6 +34,17 @@ fn plan_cache_keys<'a>(
         .map(move |hit| CacheKey::from_region_tile(dataset_id, req, hit.col, hit.row))
 }
 
+/// Whether `cache` holds every tile `plan` reads. A scheduling hint only:
+/// entries can still evict before composition resolves them.
+pub(in crate::core::registry) fn region_plan_is_cached(
+    cache: &TileCache,
+    dataset_id: crate::core::types::DatasetId,
+    req: &RegionRequest,
+    plan: &RegionReadPlan<'_>,
+) -> bool {
+    cache.contains_keys(plan_cache_keys(dataset_id, req, &plan.hits))
+}
+
 /// Compose small source units in bounded batches. The caller must fit every
 /// batch's source buffers within its admitted region staging reservation.
 ///
@@ -49,8 +60,7 @@ pub(crate) fn composite_region_from_source_in_batches<T: SlideReader + ?Sized>(
 ) -> Result<CpuTile, WsiError> {
     let plan = RegionReadPlan::new(source.dataset(), req, None, max_region_pixels)?;
     let dataset_id = source.dataset().id;
-    let cached = cache
-        .is_some_and(|cache| cache.contains_keys(plan_cache_keys(dataset_id, req, &plan.hits)));
+    let cached = cache.is_some_and(|cache| region_plan_is_cached(cache, dataset_id, req, &plan));
     let compose = || match plan.hits.len() {
         0 | 1 => compose_resolved_region(source, cache, req, plan),
         hit_count => {

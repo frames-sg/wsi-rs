@@ -537,6 +537,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "j2k-jpegls"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c1412342e8018e6f8ec3c4120e843c169198b7c73deeb050198dbb610be5d34"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "j2k-native"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1223,6 +1232,7 @@ dependencies = [
  "j2k",
  "j2k-core 0.15.0",
  "j2k-jpeg",
+ "j2k-jpegls",
  "j2k-tilecodec",
  "jxr",
  "lru",

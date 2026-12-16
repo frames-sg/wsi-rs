@@ -21,6 +21,8 @@ fn compressed_tiff_rejects_short_decoded_payloads() {
                 .encode(&pixels)
                 .unwrap(),
         ),
+        // One literal run of the three samples.
+        (Compression::PackBits, 32773, vec![2, 12, 34, 56]),
     ];
     for (compression, tag, data) in cases {
         let reader = build_tiled_encoded_reader(2, 1, 2, 1, &[data], compression, tag, 3, 2);
@@ -33,6 +35,39 @@ fn compressed_tiff_rejects_short_decoded_payloads() {
             "{compression:?} accepted half a tile"
         );
     }
+}
+
+#[test]
+fn packbits_tiles_decode_to_their_samples() {
+    // A 4x2 RGB tile: a replicate run for the first row's 12 equal samples,
+    // a literal run for the second row, and a no-op header between them.
+    let mut tile = vec![(-11_i8) as u8, 200, (-128_i8) as u8, 11];
+    let second_row: Vec<u8> = (0..12).map(|value| value * 20).collect();
+    tile.extend_from_slice(&second_row);
+    let reader =
+        build_tiled_encoded_reader(4, 2, 4, 2, &[tile], Compression::PackBits, 32773, 3, 2);
+    let request = TileRequest::builder(0usize, 0usize, 0u32)
+        .tile(0, 0)
+        .build()
+        .unwrap();
+    let decoded = reader.read_tile_cpu(&request).unwrap();
+    let mut expected = vec![200; 12];
+    expected.extend_from_slice(&second_row);
+    assert_eq!(decoded.as_u8().unwrap(), expected.as_slice());
+
+    // A run cut off by the end of the payload is an error.
+    let reader = build_tiled_encoded_reader(
+        4,
+        2,
+        4,
+        2,
+        &[vec![(-11_i8) as u8, 200, 11, 1, 2]],
+        Compression::PackBits,
+        32773,
+        3,
+        2,
+    );
+    assert!(reader.read_tile_cpu(&request).is_err());
 }
 
 fn jpeg_sof(ids: [u8; 3], sampling: [(u8, u8); 3]) -> Vec<u8> {

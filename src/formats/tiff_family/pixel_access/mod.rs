@@ -17,7 +17,8 @@ use j2k_jpeg::{
     JpegView as J2kJpegView, PixelFormat as J2kPixelFormat,
 };
 use j2k_tilecodec::{
-    DeflateCodec, DeflatePool, LzwCodec, LzwPool, TileDecompress, ZstdCodec, ZstdPool,
+    DeflateCodec, DeflatePool, LzwCodec, LzwPool, NoPool, PackBitsCodec, TileDecompress, ZstdCodec,
+    ZstdPool,
 };
 use rayon::prelude::*;
 

@@ -282,6 +282,7 @@ impl TiffPixelReader {
             | Compression::Lzw
             | Compression::Deflate
             | Compression::Zstd
+            | Compression::PackBits
             | Compression::JpegXr => {
                 let physical_width = self
                     .container

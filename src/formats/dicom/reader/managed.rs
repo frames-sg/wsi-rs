@@ -43,6 +43,24 @@ impl ManagedSlideReader for DicomReader {
         self.read_metal_admitted(reqs, session, context)
     }
 
+    fn prepare_tile_encoded_bounds(
+        &self,
+        reqs: &[TileRequest],
+        control: Option<&crate::ReadControl>,
+    ) -> Result<(), WsiError> {
+        for req in reqs {
+            let FrameLookup::Frame(image, _) = self.frame_for_request(req) else {
+                continue;
+            };
+            // The first request of an image builds its index; the rest of
+            // that image's requests, and later reads, find it built.
+            if image.frame_index_pending() {
+                image.ensure_encapsulated_frames_controlled(control)?;
+            }
+        }
+        Ok(())
+    }
+
     fn tile_encoded_upper_bound(&self, req: &TileRequest) -> Result<u64, WsiError> {
         Ok(self
             .known_frame_encoded_bytes(req)

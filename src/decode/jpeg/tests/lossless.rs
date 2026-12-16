@@ -993,18 +993,52 @@ fn crop_over_its_coefficient_budget_returns_the_whole_jpeg_before_decoding() {
     ));
 }
 
+/// `jpeg`, a one-component baseline JPEG encoded 1x1, with its SOF declaring
+/// `sampling` (H in the high nibble, V in the low) instead.
+fn lone_component_declaring(mut jpeg: Vec<u8>, sampling: u8) -> Vec<u8> {
+    let sof = jpeg
+        .windows(2)
+        .position(|marker| marker == [0xFF, 0xC0])
+        .unwrap();
+    assert_eq!(jpeg[sof + 11], 0x11, "Luma SOF samples 1x1");
+    jpeg[sof + 11] = sampling;
+    jpeg
+}
+
+#[test]
+fn a_lone_component_crops_on_the_one_block_grid_whatever_it_declares() {
+    // A lone component's MCU is one 8x8 block whatever its sampling factors,
+    // so 2x2 codes the same image as 1x1. j2k-jpeg decodes it that way, and
+    // the crop snaps to that grid instead of handing the JPEG on whole.
+    let declared_1x1 = encode(ColorType::Luma, SamplingFactor::F_1_1);
+    let source = lone_component_declaring(declared_1x1.clone(), 0x22);
+    let rect = (21, 40, 30, 20);
+
+    let crop = crop_or_whole(source.clone(), rect, BUDGET).unwrap();
+    assert_ne!(crop.data, source, "the JPEG is cut, not handed on whole");
+    assert_eq!((crop.width, crop.height), (35, 20));
+    assert_eq!(crop.tile_region, (5, 0, 30, 20));
+    assert_eq!(
+        (crop.info.bits_allocated, crop.info.samples_per_pixel),
+        (8, 1)
+    );
+    assert_crop_pixels(&source, &crop, rect);
+    let reference = crop_or_whole(declared_1x1, rect, BUDGET).unwrap();
+    assert_eq!(crop.data, reference.data, "the same crop as the 1x1 source");
+
+    // Rectangles are still checked against the image.
+    let reason = unsupported_reason(crop_or_whole(source.clone(), (WIDTH, 0, 1, 1), BUDGET));
+    assert!(reason.contains("lies outside the 100x76 image"), "{reason}");
+    let reason = unsupported_reason(crop_or_whole(source, (0, 0, 0, 1), BUDGET));
+    assert!(reason.contains("nonzero rectangle"), "{reason}");
+}
+
 #[test]
 fn a_lone_component_declared_2x2_crops_as_1x1() {
     // A lone component's MCU is one block whatever its sampling factors
     // (T.81 A.2.2), so 2x2 codes the same image as 1x1 and crops the same.
     let plain = encode(ColorType::Luma, SamplingFactor::F_1_1);
-    let mut source = plain.clone();
-    let sof = source
-        .windows(2)
-        .position(|marker| marker == [0xFF, 0xC0])
-        .unwrap();
-    assert_eq!(source[sof + 11], 0x11, "Luma SOF samples 1x1");
-    source[sof + 11] = 0x22;
+    let source = lone_component_declaring(plain.clone(), 0x22);
 
     for rect in RECTS {
         let crop = assert_crop_matches(&source, rect, "gray 2x2");
@@ -1049,6 +1083,44 @@ fn valid_jpegs_the_crop_cannot_handle_return_whole() {
     assert!(reason.contains("lies outside the 100x76 image"), "{reason}");
     let reason = unsupported_reason(crop_or_whole(source, (0, 0, 0, 1), BUDGET));
     assert!(reason.contains("nonzero rectangle"), "{reason}");
+}
+
+#[test]
+fn stacked_lone_component_parts_crop_on_the_one_block_grid_whatever_they_declare() {
+    // 24- and 8-row parts are whole rows of 8x8 MCUs, though not of the
+    // 16-row MCUs a declared 2x2 would make; the parts' declared factors also
+    // differ, which a lone component's MCU does not depend on.
+    let (width, heights, declared) = (64, [24, 8, 13], [0x22, 0x11, 0x41]);
+    let total: u32 = heights.iter().sum();
+    let pixels = texture(width, total, 1);
+    let mut parts = Vec::new();
+    let mut row = 0;
+    for (height, sampling) in heights.into_iter().zip(declared) {
+        let rows = &pixels[(row * width) as usize..((row + height) * width) as usize];
+        let mut encoded = Vec::new();
+        let mut encoder = Encoder::new(&mut encoded, 85);
+        encoder.set_sampling_factor(SamplingFactor::F_1_1);
+        encoder
+            .encode(rows, width as u16, height as u16, ColorType::Luma)
+            .unwrap();
+        parts.push(lone_component_declaring(encoded, sampling));
+        row += height;
+    }
+    let refs = parts.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let rect = (3, 20, 30, 18);
+
+    let crop = lossless_crop_jpeg_stack(&refs, rect, BUDGET).unwrap();
+    assert_eq!((crop.width, crop.height), (33, 22));
+    assert_eq!(crop.tile_region, (3, 4, 30, 18));
+    let mut stacked_pixels = Vec::new();
+    for part in &parts {
+        stacked_pixels.extend(decode_rgb(part).1);
+    }
+    let (crop_width, crop_pixels) = decode_rgb(&crop.data);
+    assert_eq!(
+        crop_rgb(&crop_pixels, crop_width, crop.tile_region),
+        crop_rgb(&stacked_pixels, width, rect)
+    );
 }
 
 #[test]

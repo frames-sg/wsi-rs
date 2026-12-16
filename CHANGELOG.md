@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+### Added
+
+- DICOM frames in the JPEG-LS Lossless and JPEG-LS Near-Lossless transfer
+  syntaxes decode, as gray or RGB. Frames of 9 to 16 bits keep their samples
+  as `Uint16`, and a raw read returns the frame's codestream.
+- TIFF tiles and strips compressed with PackBits (compression 32773) decode,
+  and report the new `Compression::PackBits`.
+
 ### Changed
 
 - J2K and JXR come from crates.io, J2K 0.15 and JXR 0.5.3, instead of
@@ -15,12 +23,36 @@
 - A raw read cut from a single-component JPEG whose frame header declares
   sampling factors other than 1x1 now returns a lossless crop, as it does
   for one declaring 1x1, instead of the whole stored JPEG. J2K 0.15 reads a
-  lone component's MCU as one block whatever its sampling factors.
-- A JPEG tile with data between its last MCU and the marker that follows,
-  which a damaged scan leaves behind, now fails to decode with
-  `WsiError::Jpeg` instead of returning the pixels decoded up to there. J2K
-  0.15's strict decoding reports it; `0xFF` fill before the marker is still
-  accepted.
+  lone component's MCU as one block whatever its sampling factors, and NDPI
+  and Hamamatsu VMS levels stored as such a JPEG are tiled on that grid too.
+- JPEG tiles decode as libjpeg-turbo, and so OpenSlide, reads them. A tile
+  with data or a marker between its last MCU and EOI, an Adobe APP14
+  transform byte that leaves the color space open, or a progressive JPEG cut
+  off before its last scans decodes; the first such decode in a process is
+  logged as a warning and later ones at debug level. J2K 0.15's strict
+  decoding refuses these. Truncated or corrupt entropy data and malformed
+  headers or tables remain errors, and lossless raw crops stay strict.
+- DICOM RLE Lossless frames are decoded by `j2k-tilecodec` and read as
+  pydicom reads them. A segment that runs on past its rows or a nonzero
+  unused header offset is accepted and the extra data discarded, with a
+  debug-level log line. A header that names more segments than the frame's
+  samples times their bytes is now an error instead of a frame read from its
+  first segments.
+
+### Fixed
+
+- The first region read of a DICOM level with encapsulated frames decodes its
+  tiles in batches, as later reads do. Until the level's frame index was
+  loaded, each tile was assumed to be as large as the encoded-unit limit, so
+  that first read decoded its tiles one at a time. A 4096 x 4096 region of
+  256-pixel tiles took 8 times as long on its first read as on its second for
+  HTJ2K frames and 14 times for JPEG 2000 frames. Pixels are unchanged.
+- An NDPI level whose JPEG stream is longer than 4 GiB reads in full. NDPI
+  keeps the high half of such a strip's byte count in a table after the
+  directory; only the low half was read, so every tile stored beyond that
+  many bytes failed with `JPEG decode error: zero dimension in SOF`. On the
+  OpenSlide test slide `Hamamatsu-1.ndpi`, 224 of 256 sampled regions of
+  level 0 failed.
 
 ## [0.9.2] - 2026-11-01
 

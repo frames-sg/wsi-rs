@@ -8,6 +8,7 @@ const COMPRESSION_JPEG: u32 = 7;
 const COMPRESSION_DEFLATE: u32 = 8;
 const COMPRESSION_ADOBE_DEFLATE: u32 = 32946;
 const COMPRESSION_ZSTD: u32 = 50000;
+const COMPRESSION_PACKBITS: u32 = 32773;
 
 /// Largest side of one JPEG frame; each JPEG strip is one frame.
 const MAX_JPEG_FRAME_SIDE: u64 = u16::MAX as u64;
@@ -63,7 +64,11 @@ pub(super) fn is_supported_stripped_ifd(container: &TiffContainer, ifd_id: IfdId
         .unwrap_or(COMPRESSION_NONE);
     let compressed = matches!(
         compression,
-        COMPRESSION_LZW | COMPRESSION_DEFLATE | COMPRESSION_ADOBE_DEFLATE | COMPRESSION_ZSTD
+        COMPRESSION_LZW
+            | COMPRESSION_DEFLATE
+            | COMPRESSION_ADOBE_DEFLATE
+            | COMPRESSION_ZSTD
+            | COMPRESSION_PACKBITS
     );
     let jpeg = compression == COMPRESSION_JPEG;
     if compression != COMPRESSION_NONE && !compressed && !jpeg {

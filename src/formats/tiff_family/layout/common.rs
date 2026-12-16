@@ -23,6 +23,7 @@ pub(super) fn compression_from_tag(val: u32) -> Compression {
         8 | 32946 => Compression::Deflate,
         6 | 7 => Compression::Jpeg,
         50000 => Compression::Zstd,
+        32773 => Compression::PackBits,
         22610 => Compression::JpegXr,
         33003 | 33005 => Compression::Jp2kYcbcr,
         33004 => Compression::Jp2kRgb,
@@ -183,7 +184,8 @@ pub(super) fn ensure_supported_compression(
         | Compression::Jpeg
         | Compression::Jp2kRgb
         | Compression::Jp2kYcbcr
-        | Compression::Zstd => Ok(()),
+        | Compression::Zstd
+        | Compression::PackBits => Ok(()),
         other => Err(TiffParseError::Structure(format!(
             "{vendor} uses unsupported TIFF compression {other:?}"
         ))),

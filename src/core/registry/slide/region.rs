@@ -48,14 +48,28 @@ impl PlannedRegionRead<'_> {
         slide: &Slide,
         req: &RegionRequest,
         output_bytes: u64,
+        cache: &TileCache,
         execution: &'e ReadExecutionContext<'_>,
     ) -> Result<(Vec<usize>, Option<OptionalWork<'e>>), WsiError> {
         // A handled format fast path needs only its own encoded bound. Query
         // generic tile inputs only when generic composition will execute them.
-        for ((_, encoded), hit) in self.sizes.iter_mut().zip(&self.plan.hits) {
-            *encoded = slide
+        let tiles: Vec<_> = self
+            .plan
+            .hits
+            .iter()
+            .map(|hit| req.tile_at(hit.col, hit.row))
+            .collect();
+        // A reader may know stored tile sizes only once an index is loaded.
+        // Without it each tile reserves the whole encoded unit, and the first
+        // region read of a level streams its tiles one at a time. Tiles the
+        // cache already holds are not read, so they need no index.
+        if !composition::region_plan_is_cached(cache, slide.dataset().id, req, &self.plan) {
+            slide
                 .source
-                .tile_encoded_upper_bound(&req.tile_at(hit.col, hit.row))?;
+                .prepare_tile_encoded_bounds(&tiles, execution.control)?;
+        }
+        for ((_, encoded), tile) in self.sizes.iter_mut().zip(&tiles) {
+            *encoded = slide.source.tile_encoded_upper_bound(tile)?;
         }
         let sizes = &self.sizes;
         let encoded = self.encoded;

@@ -674,7 +674,10 @@ impl SlideReader for TiffPixelReader {
                             info.dimensions.1,
                         )
                     }
-                    Compression::Lzw | Compression::Deflate | Compression::Zstd => {
+                    Compression::Lzw
+                    | Compression::Deflate
+                    | Compression::Zstd
+                    | Compression::PackBits => {
                         let decoded = self.read_stripped_compressed_data(
                             name,
                             *ifd_id,

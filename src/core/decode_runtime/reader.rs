@@ -101,6 +101,14 @@ impl ManagedSlideReader for DecodeRuntimeReader {
         self.read_tiles_on_cpu(reqs, context.control)
     }
 
+    fn prepare_tile_encoded_bounds(
+        &self,
+        reqs: &[TileRequest],
+        control: Option<&crate::ReadControl>,
+    ) -> Result<(), WsiError> {
+        self.inner.prepare_tile_encoded_bounds(reqs, control)
+    }
+
     fn tile_encoded_upper_bound(&self, req: &TileRequest) -> Result<u64, WsiError> {
         self.inner.tile_encoded_upper_bound(req)
     }

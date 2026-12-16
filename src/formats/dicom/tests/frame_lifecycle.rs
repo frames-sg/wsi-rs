@@ -73,6 +73,111 @@ fn read_admission_reserves_indexed_frame_lengths() {
 }
 
 #[test]
+fn preparing_tile_bounds_loads_the_frame_index_once() {
+    use crate::core::registry::ManagedSlideReader;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prepare-bounds.dcm");
+    let frame = vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9];
+    write_test_dicom(
+        &path,
+        TestDicomOptions::encapsulated(HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX, frame.clone()),
+    );
+    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
+    let image = slide.levels[0].parts[0].clone();
+    let unit = slide.encoded_unit_bytes;
+    let reader = DicomReader { slide };
+    let tile = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
+    let outside = TileRequest::new(0usize, 0usize, 0u32, 9, 9);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let control = crate::ReadControl::default().with_diagnostic_sink(Arc::new(
+        move |event: crate::DicomIndexDiagnostic| captured.lock().unwrap().push(event.outcome),
+    ));
+
+    // A request the read will reject names no frame to index.
+    reader
+        .prepare_tile_encoded_bounds(std::slice::from_ref(&outside), Some(&control))
+        .expect("nothing to load");
+    assert!(!frame_index_built(&image));
+    assert_eq!(reader.tile_encoded_upper_bound(&tile).unwrap(), unit);
+
+    for _ in 0..2 {
+        reader
+            .prepare_tile_encoded_bounds(
+                &[tile.clone(), tile.clone(), outside.clone()],
+                Some(&control),
+            )
+            .expect("load the frame index");
+    }
+
+    assert!(frame_index_built(&image));
+    let bound = reader.tile_encoded_upper_bound(&tile).unwrap();
+    // DICOM pads odd fragment lengths to even.
+    assert!(
+        (frame.len() as u64..=frame.len() as u64 + 1).contains(&bound),
+        "bound {bound} should be the indexed frame length"
+    );
+    // An index that is already loaded is left alone: one build, no reuse.
+    assert_eq!(
+        *events.lock().unwrap(),
+        [crate::DicomIndexOutcome::BuiltFast {
+            mapping: crate::DicomIndexMapping::SingleFrameItems,
+        }]
+    );
+}
+
+#[test]
+fn preparing_tile_bounds_stops_when_the_read_is_cancelled() {
+    use crate::core::registry::ManagedSlideReader;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancel-prepare-bounds.dcm");
+    write_test_dicom(
+        &path,
+        TestDicomOptions::encapsulated(
+            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
+            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
+        ),
+    );
+    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
+    let image = slide.levels[0].parts[0].clone();
+    let reader = DicomReader { slide };
+    let cancellation = crate::ReadCancellationToken::new();
+    cancellation.cancel();
+
+    let error = reader
+        .prepare_tile_encoded_bounds(
+            &[TileRequest::new(0usize, 0usize, 0u32, 0, 0)],
+            Some(&crate::ReadControl::new(cancellation)),
+        )
+        .expect_err("a cancelled read should stop");
+
+    assert!(matches!(error, WsiError::Cancelled));
+    assert!(!frame_index_built(&image));
+}
+
+#[test]
+fn preparing_tile_bounds_reads_nothing_for_native_pixel_data() {
+    use crate::core::registry::ManagedSlideReader;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prepare-bounds-native.dcm");
+    write_test_dicom(&path, TestDicomOptions::native(test_rgb_pixel_data()));
+    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
+    let image = slide.levels[0].parts[0].clone();
+    let reader = DicomReader { slide };
+    let tile = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
+    // A native frame's size is fixed by the image attributes.
+    let frame_bytes = reader.tile_encoded_upper_bound(&tile).unwrap();
+    assert_eq!(frame_bytes, 2 * 2 * 3);
+
+    reader
+        .prepare_tile_encoded_bounds(std::slice::from_ref(&tile), None)
+        .expect("native frames need no index");
+
+    assert!(!frame_index_built(&image));
+    assert_eq!(reader.tile_encoded_upper_bound(&tile).unwrap(), frame_bytes);
+}
+
+#[test]
 fn batch_admission_covers_the_coalesced_read_window_between_frames() {
     use crate::core::registry::ManagedSlideReader;
     let dir = tempfile::tempdir().unwrap();

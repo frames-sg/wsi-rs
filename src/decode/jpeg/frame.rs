@@ -359,6 +359,24 @@ pub(crate) fn jpeg_sof_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
     ))
 }
 
+/// The MCU width and height in pixels of a frame whose components declare the
+/// (H, V) `sampling` factors, as j2k-jpeg decodes it: 8 times the largest
+/// factors, except that a lone component's MCU is one 8x8 block whatever it
+/// declares. A lone component's factors are both the maximum, so it spans the
+/// image, and its scans are non-interleaved (T.81 A.1.1, A.2.2); libjpeg-turbo
+/// reads it the same way. `None` without components or with a zero factor.
+pub(crate) fn jpeg_mcu_dimensions(sampling: &[(u8, u8)]) -> Option<(u32, u32)> {
+    if sampling.iter().any(|&(h, v)| h == 0 || v == 0) {
+        return None;
+    }
+    if let [_] = sampling {
+        return Some((8, 8));
+    }
+    let max_h = sampling.iter().map(|&(h, _)| h).max()?;
+    let max_v = sampling.iter().map(|&(_, v)| v).max()?;
+    Some((u32::from(max_h) * 8, u32::from(max_v) * 8))
+}
+
 pub(crate) fn strip_leading_restart_marker(segment: &[u8]) -> &[u8] {
     if segment.len() >= 2 && segment[0] == 0xFF && (0xD0..=0xD7).contains(&segment[1]) {
         &segment[2..]

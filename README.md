@@ -86,7 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Bounded on bad files.** Every size, count and offset read from a file is checked before use, and
   memory is capped, so a corrupt or malicious file gets an error rather than a crash or a runaway
   allocation. The parsers are fuzzed. Report any file that gets past these checks as described in
-  [SECURITY.md](SECURITY.md).
+  [SECURITY.md](SECURITY.md). JPEG tiles decode as libjpeg-turbo reads them: stray bytes before EOI,
+  an ambiguous Adobe color transform or a progressive file missing its last scans decode, with a
+  logged warning; truncated or corrupt image data is an error.
 - **Checked against OpenSlide.** CI compares pixels with OpenSlide on a public corpus of real
   slides, and region interpolation uses OpenSlide's arithmetic.
 - **GPU output.** With the `metal` or `cuda` feature, JPEG 2000 and HTJ2K tiles decode straight into
@@ -124,13 +126,14 @@ Sakura is not supported: there is no public sample file to test against.
   named `label`, `macro` or `thumbnail` become associated images; others become scenes. Multi-file
   datasets, `.companion.ome` metadata and stripped planes return an error.
 - **Other TIFF:** any tiled TIFF, and stripped TIFFs whose largest image is 8-bit grayscale or RGB,
-  uncompressed or compressed with LZW, Deflate, Zstd or JPEG. A read decodes only the strips it
-  covers, so the whole image may exceed the decoded-image limit. Stripped images with 16-bit
-  samples, a palette, CMYK or alpha return an error. JPEG XR tiles must be 8-bit gray or RGB without
-  alpha.
+  uncompressed or compressed with LZW, Deflate, Zstd, PackBits or JPEG. A read decodes only the
+  strips it covers, so the whole image may exceed the decoded-image limit. Stripped images with
+  16-bit samples, a palette, CMYK or alpha return an error. JPEG XR tiles must be 8-bit gray or RGB
+  without alpha.
 - **DICOM:** unsigned 8-bit images and images stored in 16-bit words. Native, RLE, lossless JPEG,
-  JPEG 2000 and HTJ2K frames keep 9- to 16-bit samples as `Uint16`; JPEG Extended and progressive
-  JPEG frames keep their 12-bit precision.
+  JPEG-LS (lossless and near-lossless), JPEG 2000 and HTJ2K frames keep 9- to 16-bit samples as
+  `Uint16`; JPEG Extended and progressive JPEG frames keep their 12-bit precision. JPEG-LS frames
+  are gray or RGB.
 - **Hamamatsu VMU:** 12-bit samples come back as 16-bit samples with all bits kept. Test files are
   generated from
   [OpenSlide's NGR layout description](https://github.com/openslide/openslide/blob/main/misc/imhex/hamamatsu-vmu-ngr.hexpat);

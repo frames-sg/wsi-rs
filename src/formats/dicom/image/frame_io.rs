@@ -201,6 +201,12 @@ impl DicomImage {
         Some(fragment_payload_bytes(frames.fragments.get(range.clone())?))
     }
 
+    /// Whether frame lengths are still unknown: an encapsulated image whose
+    /// lazy frame index has not been built.
+    pub(in super::super) fn frame_index_pending(&self) -> bool {
+        self.transfer_syntax.is_encapsulated() && self.indexed_encapsulated_frames().is_none()
+    }
+
     /// Encoded bytes a batch read of `frame_indices` holds, when known without
     /// I/O. Each frame, capped at `frame_cap`, stays alive until decode, and
     /// coalesced reads also hold the largest read window, Item headers and gaps

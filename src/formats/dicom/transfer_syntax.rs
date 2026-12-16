@@ -29,6 +29,9 @@ pub(super) enum DicomTransferSyntax {
     Jp2k { ht: bool, lossless_only: bool },
     /// RLE Lossless frames.
     Rle,
+    /// JPEG-LS codestreams. `near_lossless` marks the syntax that admits a
+    /// nonzero `NEAR`, a bounded reconstruction error.
+    JpegLs { near_lossless: bool },
 }
 
 /// The JPEG coding process a JPEG transfer syntax declares.
@@ -76,6 +79,12 @@ impl DicomTransferSyntax {
                 lossless_only: false,
             },
             uids::RLE_LOSSLESS => Self::Rle,
+            uids::JPEGLS_LOSSLESS => Self::JpegLs {
+                near_lossless: false,
+            },
+            uids::JPEGLS_NEAR_LOSSLESS => Self::JpegLs {
+                near_lossless: true,
+            },
             _ => return None,
         })
     }
@@ -93,16 +102,22 @@ impl DicomTransferSyntax {
         !matches!(self, Self::Native { .. })
     }
 
-    /// Whether the transfer syntax itself is lossy; `None` for JPEG 2000 and
-    /// HTJ2K syntaxes whose codestreams may be either.
+    /// Whether the transfer syntax itself is lossy; `None` for JPEG 2000,
+    /// HTJ2K and near-lossless JPEG-LS syntaxes whose codestreams may be
+    /// either.
     pub(super) fn is_lossy(self) -> Option<bool> {
         match self {
             Self::Jpeg(process) => Some(!process.is_lossless()),
             Self::Jp2k {
                 lossless_only: false,
                 ..
+            }
+            | Self::JpegLs {
+                near_lossless: true,
             } => None,
-            Self::Native { .. } | Self::Jp2k { .. } | Self::Rle => Some(false),
+            Self::Native { .. } | Self::Jp2k { .. } | Self::Rle | Self::JpegLs { .. } => {
+                Some(false)
+            }
         }
     }
 
@@ -111,7 +126,7 @@ impl DicomTransferSyntax {
             Self::Jpeg(_) => TileCodecKind::Jpeg,
             Self::Jp2k { ht: true, .. } => TileCodecKind::Htj2k,
             Self::Jp2k { ht: false, .. } => TileCodecKind::Jp2k,
-            Self::Native { .. } | Self::Rle => TileCodecKind::Other,
+            Self::Native { .. } | Self::Rle | Self::JpegLs { .. } => TileCodecKind::Other,
         }
     }
 
@@ -120,6 +135,7 @@ impl DicomTransferSyntax {
         match self {
             Self::Native { .. } => Compression::None,
             Self::Rle => Compression::Rle,
+            Self::JpegLs { .. } => Compression::JpegLs,
             Self::Jpeg(_) => Compression::Jpeg,
             Self::Jp2k { .. } if jp2k_photometric_is_ycbcr(photometric_interpretation) => {
                 Compression::Jp2kYcbcr

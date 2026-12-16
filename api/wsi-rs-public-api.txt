@@ -385,6 +385,7 @@ pub wsi_rs::Compression::JpegXr
 pub wsi_rs::Compression::Lzw
 pub wsi_rs::Compression::None
 pub wsi_rs::Compression::Other(u16)
+pub wsi_rs::Compression::PackBits
 pub wsi_rs::Compression::Png
 pub wsi_rs::Compression::Rle
 pub wsi_rs::Compression::Zstd

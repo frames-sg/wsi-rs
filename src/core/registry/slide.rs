@@ -456,7 +456,7 @@ impl Slide {
                 }
             }
             let (batch_ends, _parallel_staging) =
-                planned.batch_ends(self, req, output_bytes, execution)?;
+                planned.batch_ends(self, req, output_bytes, cache.as_ref(), execution)?;
             let admitted = AdmittedReader {
                 source: self.source.as_ref(),
                 execution,

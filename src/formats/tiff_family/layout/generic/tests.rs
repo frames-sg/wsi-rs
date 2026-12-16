@@ -463,6 +463,7 @@ fn compression_mapping() {
     assert_eq!(compression_from_tag(8), Compression::Deflate);
     assert_eq!(compression_from_tag(32946), Compression::Deflate);
     assert_eq!(compression_from_tag(50000), Compression::Zstd);
+    assert_eq!(compression_from_tag(32773), Compression::PackBits);
     assert_eq!(compression_from_tag(33003), Compression::Jp2kYcbcr);
     assert_eq!(compression_from_tag(33005), Compression::Jp2kYcbcr);
     assert_eq!(compression_from_tag(33004), Compression::Jp2kRgb);
@@ -604,6 +605,7 @@ fn detects_strip_only_images_the_stripped_reader_decodes() {
         ("Deflate grayscale", gray.compression(8)),
         ("Adobe Deflate grayscale", gray.compression(32946)),
         ("Zstd RGB", rgb.compression(50000)),
+        ("PackBits grayscale", gray.compression(32773)),
         ("MinIsWhite LZW", gray.compression(5).photometric(0)),
         ("JPEG YCbCr", rgb.compression(7).photometric(6)),
         ("JPEG RGB", rgb.compression(7)),
