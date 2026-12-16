@@ -1,4 +1,6 @@
-use super::storage::{dataset_from_metadata, read_svcache_with_budget};
+use super::storage::{
+    cache_planes_are_addressable, dataset_from_metadata, read_svcache_with_budget_and_identity,
+};
 use super::*;
 
 impl FormatProbe for SvcacheBackend {
@@ -36,22 +38,21 @@ impl ConfiguredDatasetReader for SvcacheBackend {
         config: BackendOpenConfig,
     ) -> Result<Box<dyn ManagedSlideReader>, WsiError> {
         let budget = OpenBudget::new(config.limits);
-        let (file, payload_start, metadata) = read_svcache_with_budget(path, &budget)?;
+        let (file, payload_start, metadata) = read_svcache_with_budget_and_identity(path, &budget)?;
+        if !cache_planes_are_addressable(&metadata) {
+            return Err(WsiError::UnsupportedFormat(
+                "svcache schema 4 has no plane index for this multi-plane slide".into(),
+            ));
+        }
         let dataset = dataset_from_metadata(path, &metadata);
-        let associated_index_bytes = u64::try_from(metadata.associated.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(
-                u64::try_from(std::mem::size_of::<(String, usize)>()).unwrap_or(u64::MAX),
-            );
+        let associated_index_bytes = entry_bytes::<(String, usize)>(metadata.associated.len());
         budget.retain_index(associated_index_bytes)?;
-        let mut associated_index = HashMap::new();
-        associated_index
-            .try_reserve(metadata.associated.len())
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "svcache associated-image index",
-                requested: associated_index_bytes,
-                limit: config.limits.tile_index_bytes(),
-            })?;
+        let mut associated_index = reserved_map(
+            metadata.associated.len(),
+            "svcache associated-image index",
+            associated_index_bytes,
+            config.limits.tile_index_bytes(),
+        )?;
         for (idx, assoc) in metadata.associated.iter().enumerate() {
             associated_index.insert(assoc.name.clone(), idx);
         }
@@ -79,12 +80,7 @@ impl SlideReader for SvcacheReader {
     }
 
     fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-        let idx = self
-            .associated_index
-            .get(name)
-            .copied()
-            .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
-        self.read_tile_meta(&self.metadata.associated[idx].tile)
+        self.read_tile_meta(self.associated_tile(name)?)
     }
 }
 
@@ -110,12 +106,7 @@ impl ManagedSlideReader for SvcacheReader {
     }
 
     fn associated_encoded_upper_bound(&self, name: &str) -> Result<u64, WsiError> {
-        let idx = self
-            .associated_index
-            .get(name)
-            .copied()
-            .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
-        Ok(self.metadata.associated[idx].tile.payload_len)
+        Ok(self.associated_tile(name)?.payload_len)
     }
 
     fn region_fastpath_encoded_upper_bound(&self, _req: &RegionRequest) -> Result<u64, WsiError> {
@@ -125,13 +116,19 @@ impl ManagedSlideReader for SvcacheReader {
 
 impl SvcacheReader {
     fn tile_meta(&self, req: &TileRequest) -> Result<&TileMeta, WsiError> {
-        let level = self
-            .metadata
-            .level(req.scene.get(), req.series.get(), req.level.get())?;
-        let idx = level.tile_index(req.col, req.row, req.level.get())?;
+        let (level, idx) = self.metadata.tile_slot(req)?;
         level
             .tile_meta_for_index(idx)
             .ok_or_else(|| WsiError::tile_read(req, ".svcache tile not populated"))
+    }
+
+    fn associated_tile(&self, name: &str) -> Result<&TileMeta, WsiError> {
+        let idx = self
+            .associated_index
+            .get(name)
+            .copied()
+            .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
+        Ok(&self.metadata.associated[idx].tile)
     }
 
     fn read_tile_meta(&self, tile: &TileMeta) -> Result<CpuTile, WsiError> {
@@ -150,8 +147,7 @@ impl SvcacheReader {
                 .read_exact_at(&mut encoded, offset)
                 .map_err(|source| WsiError::io_with_path(&self.path, source))?;
         }
-        let actual_hash = format!("{:x}", Sha256::digest(&encoded));
-        if actual_hash != tile.sha256 {
+        if payload_sha256(&encoded) != tile.sha256 {
             return Err(invalid_svcache(
                 &self.path,
                 "svcache tile checksum mismatch",

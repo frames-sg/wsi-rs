@@ -30,10 +30,10 @@ use container::{
 
 use std::collections::HashMap as StdHashMap;
 
-use crate::core::cache::{CacheConfig, PrivateCache};
+use crate::core::cache::PrivateCache;
 use crate::core::file_identity::FileIdentity;
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
-use crate::core::limits::{checked_product_to_usize, MAX_DECODED_IMAGE_BYTES};
+use crate::core::limits::{checked_product_to_usize, ensure_within, MAX_DECODED_IMAGE_BYTES};
 use crate::core::registry::{
     crop_rgb_interleaved_u8_buffer, BackendOpenConfig, ConfiguredDatasetReader,
     ConfiguredFormatProbe, ConservativeManagedReader, DatasetReader, FormatProbe,
@@ -42,6 +42,7 @@ use crate::core::registry::{
 use crate::core::types::*;
 use crate::decode::jpeg::{decode_batch_jpeg, JpegDecodeJob};
 use crate::error::WsiError;
+use crate::formats::caches::{AssociatedImageCache, SourceBlockCache};
 use crate::properties::Properties;
 
 use slide::{ZeissReader, ZeissSlide};
@@ -78,9 +79,8 @@ impl ConfiguredFormatProbe for ZeissBackend {}
 
 impl DatasetReader for ZeissBackend {
     fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let slide = Arc::new(ZeissSlide::parse(path)?);
-        slide.validate_wsi_pixels()?;
-        Ok(Box::new(ZeissReader { slide }))
+        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
+        Ok(reader)
     }
 }
 

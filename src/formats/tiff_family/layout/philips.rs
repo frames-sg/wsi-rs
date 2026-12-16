@@ -19,9 +19,13 @@ use crate::error::WsiError;
 use crate::formats::tiff_family::container::{tags, TiffContainer};
 use crate::formats::tiff_family::error::{IfdId, TiffParseError};
 use crate::properties::Properties;
-use base64::Engine;
 
-use super::common::{compression_from_tag, level_area, SingleSceneTiffLayout, TiledIfdDescriptor};
+use super::common::{level_area, regular_tiff_level, SingleSceneTiffLayout, TiledIfdDescriptor};
+use super::ifd::{
+    compression_or_none, is_tiled, jpeg_tables, lenient_stripped_source, nonzero_dimensions,
+    saturating_dimensions,
+};
+use super::metadata::{base64_text, label_or_macro};
 use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
 
 // ── PhilipsInterpreter ──────────────────────────────────────────────
@@ -65,88 +69,38 @@ impl TiffLayoutInterpreter for PhilipsInterpreter {
 
         // Phase 1: Classify each top-level IFD as tiled (pyramid) or stripped (associated).
         for &ifd_id in container.top_ifds() {
-            let ifd = container.ifd_by_id(ifd_id)?;
-
-            let width = match container.get_u64(ifd_id, tags::IMAGE_WIDTH) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let height = match container.get_u64(ifd_id, tags::IMAGE_LENGTH) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if width == 0 || height == 0 {
+            let Some((width, height)) = nonzero_dimensions(container, ifd_id) else {
                 continue;
-            }
+            };
 
-            let is_tiled = ifd.tags.contains_key(&tags::TILE_WIDTH);
-
-            if is_tiled {
-                let tile_w = container.get_u32(ifd_id, tags::TILE_WIDTH).unwrap_or(256);
-                let tile_h = container.get_u32(ifd_id, tags::TILE_LENGTH).unwrap_or(256);
-                let comp_val = container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1);
-                let compression = compression_from_tag(comp_val);
-
-                let jpeg_tables = container
-                    .get_bytes(ifd_id, tags::JPEG_TABLES)
-                    .ok()
-                    .map(|b| b.to_vec());
-
+            if is_tiled(container, ifd_id) {
                 tiled_ifds.push(TiledIfdDescriptor {
                     ifd_id,
                     width,
                     height,
-                    tile_width: tile_w,
-                    tile_height: tile_h,
-                    compression,
-                    jpeg_tables,
+                    tile_width: container.get_u32(ifd_id, tags::TILE_WIDTH).unwrap_or(256),
+                    tile_height: container.get_u32(ifd_id, tags::TILE_LENGTH).unwrap_or(256),
+                    compression: compression_or_none(container, ifd_id),
+                    jpeg_tables: jpeg_tables(container, ifd_id),
                 });
-            } else {
-                // Stripped IFD: check ImageDescription for the associated image type.
-                let name = classify_associated(container, ifd_id);
-                if let Some(name) = name {
-                    let strip_offsets = container
-                        .get_u64_array(ifd_id, tags::STRIP_OFFSETS)
-                        .map(|values| values.to_vec())
-                        .unwrap_or_default();
-                    let strip_byte_counts = container
-                        .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)
-                        .map(|values| values.to_vec())
-                        .unwrap_or_default();
-                    let comp_val = container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1);
-                    let compression = compression_from_tag(comp_val);
-                    let jpeg_tables = if compression == Compression::Jpeg {
-                        container
-                            .get_bytes(ifd_id, tags::JPEG_TABLES)
-                            .ok()
-                            .map(<[u8]>::to_vec)
-                    } else {
-                        None
-                    };
-
-                    associated_images.insert(
-                        name.clone(),
-                        AssociatedImage {
-                            dimensions: (
-                                u32::try_from(width).unwrap_or(u32::MAX),
-                                u32::try_from(height).unwrap_or(u32::MAX),
-                            ),
-                            sample_type: SampleType::Uint8,
-                            channels: 3,
-                            icc_profile: Vec::new(),
-                        },
-                    );
-                    associated_sources.insert(
-                        name,
-                        TileSource::Stripped {
-                            ifd_id,
-                            jpeg_tables,
-                            compression,
-                            strip_offsets,
-                            strip_byte_counts,
-                        },
-                    );
-                }
+            } else if let Some(name) = classify_associated(container, ifd_id) {
+                // Stripped IFD whose ImageDescription names an associated image.
+                let compression = compression_or_none(container, ifd_id);
+                let tables = (compression == Compression::Jpeg)
+                    .then(|| jpeg_tables(container, ifd_id))
+                    .flatten();
+                associated_images.insert(
+                    name.to_owned(),
+                    AssociatedImage::new(
+                        saturating_dimensions((width, height)),
+                        SampleType::Uint8,
+                        3,
+                    ),
+                );
+                associated_sources.insert(
+                    name.to_owned(),
+                    lenient_stripped_source(container, ifd_id, compression, tables),
+                );
             }
         }
 
@@ -159,42 +113,36 @@ impl TiffLayoutInterpreter for PhilipsInterpreter {
         // Sort tiled IFDs by area descending (largest = level 0).
         tiled_ifds.sort_by_key(|ifd| Reverse(level_area(ifd.width, ifd.height)));
 
-        // Phase 2: Extract DICOM_PIXEL_SPACING from XML for public properties.
-        let spacings = extract_pixel_spacings(container, &tiled_ifds);
+        // Phase 2: Build the public power-of-two pyramid.
         let base_dims = (tiled_ifds[0].width, tiled_ifds[0].height);
-        let base_spacing = spacings.as_ref().and_then(|s| s.first().copied());
-
         let mut levels = Vec::new();
         let mut tile_sources = HashMap::new();
 
         for (level_idx, info) in tiled_ifds.iter().enumerate() {
-            let corrected_dims = philips_public_level_dimensions(base_dims, level_idx as u32);
+            let level_idx = level_idx as u32;
+            let downsample = 1u64.checked_shl(level_idx).ok_or_else(|| {
+                TiffParseError::Structure(format!(
+                    "Philips: level {level_idx} downsample overflows"
+                ))
+            })?;
+            let corrected_dims = philips_public_level_dimensions(base_dims, level_idx);
 
             // Tiles across/down computed from the *padded* TIFF dimensions
             // (the real tile grid extent).
-            if info.tile_width == 0 || info.tile_height == 0 {
-                return Err(TiffParseError::Structure(format!(
-                    "Philips: tile dimensions must be > 0 (got {}x{})",
-                    info.tile_width, info.tile_height
-                )));
-            }
-            let tiles_across = info.width.div_ceil(info.tile_width as u64);
-            let tiles_down = info.height.div_ceil(info.tile_height as u64);
-
-            let downsample = 2u64.pow(level_idx as u32) as f64;
-
+            let padded_level = regular_tiff_level(
+                "Philips",
+                info.width,
+                info.height,
+                info.tile_width,
+                info.tile_height,
+                downsample as f64,
+            )?;
             levels.push(Level {
                 dimensions: corrected_dims,
-                downsample,
-                tile_layout: TileLayout::Regular {
-                    tile_width: info.tile_width,
-                    tile_height: info.tile_height,
-                    tiles_across,
-                    tiles_down,
-                },
+                ..padded_level
             });
 
-            let key = TileSourceKey::plane0(level_idx as u32);
+            let key = TileSourceKey::plane0(level_idx);
             tile_sources.insert(
                 key,
                 TileSource::TiledIfd {
@@ -205,14 +153,14 @@ impl TiffLayoutInterpreter for PhilipsInterpreter {
             );
         }
 
-        // Phase 4: Parse properties from XML.
-        let properties = parse_properties(container, base_spacing)?;
-
-        // Phase 5: Compute dataset ID.
+        // Phase 3: Parse properties from XML.
         let property_ifd = *container
             .top_ifds()
             .first()
             .ok_or_else(|| TiffParseError::Structure("No IFDs in Philips TIFF container".into()))?;
+        let properties = parse_properties(container, property_ifd);
+
+        // Phase 4: Compute dataset ID.
         SingleSceneTiffLayout {
             lowest_resolution_ifd: tiled_ifds.last().unwrap().ifd_id,
             property_ifd,
@@ -240,119 +188,80 @@ fn philips_public_level_dimensions(base_dims: (u64, u64), level_idx: u32) -> (u6
 
 /// Classify a stripped IFD as "label", "macro", or None.
 /// Checks ImageDescription for case-insensitive match.
-fn classify_associated(container: &TiffContainer, ifd_id: IfdId) -> Option<String> {
-    let desc = container
-        .get_string(ifd_id, tags::IMAGE_DESCRIPTION)
-        .unwrap_or("");
-    let lower = desc.to_ascii_lowercase();
-    if lower.contains("label") {
-        Some("label".to_string())
-    } else if lower.contains("macro") {
-        Some("macro".to_string())
-    } else {
-        None
-    }
+fn classify_associated(container: &TiffContainer, ifd_id: IfdId) -> Option<&'static str> {
+    label_or_macro(
+        container
+            .get_string(ifd_id, tags::IMAGE_DESCRIPTION)
+            .unwrap_or(""),
+    )
 }
 
-/// Extract per-level DICOM_PIXEL_SPACING values from the XML in ImageDescription.
-///
-/// Returns a Vec of spacing values (the first float in each pair) in the same
-/// order as `tiled_ifds` (sorted by area descending). Returns None if XML
-/// parsing fails or no spacings are found.
-fn extract_pixel_spacings(
-    container: &TiffContainer,
-    tiled_ifds: &[TiledIfdDescriptor],
-) -> Option<Vec<f64>> {
-    let first_ifd = *container.top_ifds().first()?;
-    let desc = container
-        .get_string(first_ifd, tags::IMAGE_DESCRIPTION)
-        .ok()?;
-
-    let root = parse_philips_xml(desc).ok()?;
-
-    let mut spacings_raw = extract_representation_spacings(&root).unwrap_or_default();
-    if spacings_raw.is_empty() {
-        collect_pixel_spacings(&root, &mut spacings_raw);
-
-        if spacings_raw.is_empty() {
-            return None;
-        }
-
-        // Sort raw spacings ascending (smallest spacing = highest resolution = level 0).
-        spacings_raw.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+/// DICOM_PIXEL_SPACING of the base level, in millimeters: the first
+/// PixelDataRepresentation's, or without that sequence the smallest spacing
+/// anywhere in the XML.
+fn base_pixel_spacing(root: &xml::XmlNode) -> Option<f64> {
+    if let Some(spacings) = extract_representation_spacings(root) {
+        return spacings.first().copied();
     }
-
-    // Match spacings to tiled IFDs. If counts differ, pad or truncate.
-    let count = tiled_ifds.len();
-    let mut result = Vec::with_capacity(count);
-    for i in 0..count {
-        if i < spacings_raw.len() {
-            result.push(spacings_raw[i]);
-        } else {
-            // Fallback: extrapolate by doubling.
-            let prev = result.last().copied().unwrap_or(1.0);
-            result.push(prev * 2.0);
-        }
-    }
-
-    Some(result)
+    let mut spacings = Vec::new();
+    collect_pixel_spacings(root, &mut spacings);
+    spacings.into_iter().min_by(f64::total_cmp)
 }
 
+/// The first readable DICOM_PIXEL_SPACING of each PixelDataRepresentation in
+/// the representation sequence, in sequence order.
 fn extract_representation_spacings(node: &xml::XmlNode) -> Option<Vec<f64>> {
     let sequence = find_representation_sequence(node)?;
-    let mut spacings = Vec::new();
-
-    for representation in sequence.children.iter().filter(|child| {
-        child.tag == "DataObject" && child.attr("ObjectType") == Some("PixelDataRepresentation")
-    }) {
-        for attribute in &representation.children {
-            if attribute.tag == "Attribute" && attribute.attr("Name") == Some("DICOM_PIXEL_SPACING")
-            {
-                if let Some(text) = attribute.text.as_deref() {
-                    if let Some(spacing) = parse_spacing(text) {
-                        spacings.push(spacing);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let spacings = sequence
+        .children
+        .iter()
+        .filter(|child| {
+            child.tag == "DataObject" && child.attr("ObjectType") == Some("PixelDataRepresentation")
+        })
+        .filter_map(|representation| {
+            representation
+                .children
+                .iter()
+                .filter(|attribute| {
+                    attribute.tag == "Attribute"
+                        && attribute.attr("Name") == Some("DICOM_PIXEL_SPACING")
+                })
+                .find_map(|attribute| parse_spacing(attribute.text.as_deref()?))
+        })
+        .collect::<Vec<_>>();
 
     (!spacings.is_empty()).then_some(spacings)
 }
 
-fn find_representation_sequence(node: &xml::XmlNode) -> Option<&xml::XmlNode> {
-    if node.tag == "Attribute"
-        && node.attr("Name") == Some("PIIM_PIXEL_DATA_REPRESENTATION_SEQUENCE")
-    {
-        return Some(node);
-    }
-
-    for child in &node.children {
-        if let Some(sequence) = find_representation_sequence(child) {
-            return Some(sequence);
-        }
-    }
-
-    None
+/// Every `Attribute` element of the tree that has a `Name`, with that name,
+/// in document order.
+fn named_attributes(root: &xml::XmlNode) -> impl Iterator<Item = (&str, &xml::XmlNode)> {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || {
+        let node = pending.pop()?;
+        pending.extend(node.children.iter().rev());
+        Some(node)
+    })
+    .filter(|node| node.tag == "Attribute")
+    .filter_map(|node| Some((node.attr("Name")?, node)))
 }
 
-/// Recursively walk the XML tree collecting DICOM_PIXEL_SPACING values.
+/// Text of every DICOM_PIXEL_SPACING attribute of the tree, in document order.
+fn pixel_spacing_texts(root: &xml::XmlNode) -> impl Iterator<Item = &str> {
+    named_attributes(root)
+        .filter(|&(name, _)| name == "DICOM_PIXEL_SPACING")
+        .filter_map(|(_, attribute)| attribute.text.as_deref())
+}
+
+fn find_representation_sequence(node: &xml::XmlNode) -> Option<&xml::XmlNode> {
+    named_attributes(node)
+        .find(|&(name, _)| name == "PIIM_PIXEL_DATA_REPRESENTATION_SEQUENCE")
+        .map(|(_, sequence)| sequence)
+}
+
+/// Collect every readable DICOM_PIXEL_SPACING value of the tree.
 fn collect_pixel_spacings(node: &xml::XmlNode, out: &mut Vec<f64>) {
-    if node.tag == "Attribute" {
-        if let Some(name) = node.attr("Name") {
-            if name == "DICOM_PIXEL_SPACING" {
-                if let Some(text) = &node.text {
-                    if let Some(spacing) = parse_spacing(text) {
-                        out.push(spacing);
-                    }
-                }
-            }
-        }
-    }
-    for child in &node.children {
-        collect_pixel_spacings(child, out);
-    }
+    out.extend(pixel_spacing_texts(node).filter_map(parse_spacing));
 }
 
 /// Parse a pixel spacing string and return the row/column spacing pair.
@@ -391,21 +300,7 @@ fn resolve_mpp_pair(raw_spacing: Option<&str>, base_spacing: Option<f64>) -> Opt
 }
 
 fn find_first_pixel_spacing(node: &xml::XmlNode) -> Option<&str> {
-    if node.tag == "Attribute" && node.attr("Name") == Some("DICOM_PIXEL_SPACING") {
-        if let Some(text) = node.text.as_deref() {
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
-        }
-    }
-
-    for child in &node.children {
-        if let Some(text) = find_first_pixel_spacing(child) {
-            return Some(text);
-        }
-    }
-
-    None
+    pixel_spacing_texts(node).find(|text| !text.trim().is_empty())
 }
 
 fn parse_philips_xml(description: &str) -> Result<xml::XmlNode, WsiError> {
@@ -419,18 +314,10 @@ fn parse_philips_xml(description: &str) -> Result<xml::XmlNode, WsiError> {
     }
 }
 
-/// Parse properties from the XML metadata.
-fn parse_properties(
-    container: &TiffContainer,
-    base_spacing: Option<f64>,
-) -> Result<Properties, TiffParseError> {
+/// Parse properties from the first IFD's XML metadata and Software tag.
+fn parse_properties(container: &TiffContainer, first_ifd: IfdId) -> Properties {
     let mut properties = Properties::new();
     properties.insert("openslide.vendor", "philips");
-
-    let first_ifd = match container.top_ifds().first() {
-        Some(&id) => id,
-        None => return Ok(properties),
-    };
 
     // ImageDescription -> openslide.comment
     if let Ok(desc) = container.get_string(first_ifd, tags::IMAGE_DESCRIPTION) {
@@ -440,7 +327,10 @@ fn parse_properties(
         if let Ok(root) = parse_philips_xml(desc) {
             let raw_mpp_spacing = find_first_pixel_spacing(&root);
             collect_xml_properties(&root, &mut properties);
-            if let Some((mpp_x, mpp_y)) = resolve_mpp_pair(raw_mpp_spacing, base_spacing) {
+            // MPP from DICOM_PIXEL_SPACING (multiply mm by 1000 -> micrometers).
+            if let Some((mpp_x, mpp_y)) =
+                resolve_mpp_pair(raw_mpp_spacing, base_pixel_spacing(&root))
+            {
                 properties.insert("openslide.mpp-x", mpp_x.to_string());
                 properties.insert("openslide.mpp-y", mpp_y.to_string());
             }
@@ -452,45 +342,26 @@ fn parse_properties(
         properties.insert("philips.Software", sw.to_string());
     }
 
-    // MPP from DICOM_PIXEL_SPACING (multiply mm by 1000 -> micrometers).
-    if properties.get("openslide.mpp-x").is_none() {
-        if let Some((mpp_x, mpp_y)) = resolve_mpp_pair(None, base_spacing) {
-            properties.insert("openslide.mpp-x", mpp_x.to_string());
-            properties.insert("openslide.mpp-y", mpp_y.to_string());
-        }
-    }
-
-    if let Some(encoded) = properties
+    if let Some(value) = properties
         .get("philips.PIM_DP_UFS_BARCODE")
-        .map(str::to_owned)
+        .and_then(base64_text)
     {
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-            if let Ok(value) = String::from_utf8(bytes) {
-                let value = value.trim_end_matches('\0');
-                if !value.is_empty() {
-                    properties.insert("openslide.barcode", value);
-                }
-            }
+        let value = value.trim_end_matches('\0');
+        if !value.is_empty() {
+            properties.insert("openslide.barcode", value);
         }
     }
 
-    Ok(properties)
+    properties
 }
 
 /// Walk DataObject tree extracting Attribute Name/text pairs as `philips.{Name}`.
 fn collect_xml_properties(node: &xml::XmlNode, props: &mut Properties) {
-    if node.tag == "Attribute" {
-        if let Some(name) = node.attr("Name") {
-            if let Some(text) = &node.text {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    props.insert(format!("philips.{}", name), trimmed.to_string());
-                }
-            }
+    for (name, attribute) in named_attributes(node) {
+        let text = attribute.text.as_deref().map_or("", str::trim);
+        if !text.is_empty() {
+            props.insert(format!("philips.{name}"), text);
         }
-    }
-    for child in &node.children {
-        collect_xml_properties(child, props);
     }
 }
 

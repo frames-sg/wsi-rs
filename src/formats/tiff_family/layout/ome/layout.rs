@@ -10,8 +10,9 @@ use crate::formats::tiff_family::error::{IfdId, TiffParseError};
 use crate::formats::tiff_family::icc::attach_source_icc_profile;
 use crate::properties::Properties;
 
-use super::super::common::{
-    averaged_downsample, compression_from_tag, regular_tiff_level, unique_associated_name,
+use super::super::common::{averaged_downsample, regular_tiff_level, unique_associated_name};
+use super::super::ifd::{
+    compression_or_none, jpeg_tables, lenient_stripped_source, saturating_dimensions, tiled_source,
 };
 use super::super::{compute_tiff_dataset_identity, DatasetLayout, TileSource, TileSourceKey};
 use super::metadata::{parse_ome_xml, OmeDocument, OmeImage, OmePixels, PhysicalSize, PlaneShape};
@@ -102,15 +103,12 @@ pub(super) fn interpret(container: &TiffContainer) -> Result<DatasetLayout, Tiff
     let mut associated_sources = HashMap::new();
     for (base_name, image) in &associated {
         let ifd_id = image.planes[0];
-        let (width, height) = ifd_dimensions(container, ifd_id)?;
+        let dimensions = saturating_dimensions(ifd_dimensions(container, ifd_id)?);
         let name = unique_associated_name(&associated_images, base_name);
         associated_images.insert(
             name.clone(),
             AssociatedImage::new(
-                (
-                    u32::try_from(width).unwrap_or(u32::MAX),
-                    u32::try_from(height).unwrap_or(u32::MAX),
-                ),
+                dimensions,
                 image.sample_type,
                 u16::try_from(image.samples_per_pixel).unwrap_or(u16::MAX),
             ),
@@ -428,7 +426,7 @@ fn build_series(
                     c,
                     t,
                 },
-                tiled_source(container, ifd_id),
+                tiled_source(container, ifd_id, compression_or_none(container, ifd_id)),
             );
             ifds.push(ifd_id);
         }
@@ -558,40 +556,12 @@ fn tiled_geometry(container: &TiffContainer, ifd_id: IfdId) -> Option<(u64, u64,
     ))
 }
 
-fn jpeg_tables(container: &TiffContainer, ifd_id: IfdId) -> Option<Vec<u8>> {
-    container
-        .get_bytes(ifd_id, tags::JPEG_TABLES)
-        .ok()
-        .map(<[u8]>::to_vec)
-}
-
-fn compression(container: &TiffContainer, ifd_id: IfdId) -> Compression {
-    compression_from_tag(container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1))
-}
-
-fn tiled_source(container: &TiffContainer, ifd_id: IfdId) -> TileSource {
-    TileSource::TiledIfd {
-        ifd_id,
-        jpeg_tables: jpeg_tables(container, ifd_id),
-        compression: compression(container, ifd_id),
-    }
-}
-
 fn associated_source(container: &TiffContainer, ifd_id: IfdId) -> TileSource {
+    let compression = compression_or_none(container, ifd_id);
     if tiled_geometry(container, ifd_id).is_some() {
-        return tiled_source(container, ifd_id);
-    }
-    TileSource::Stripped {
-        ifd_id,
-        jpeg_tables: jpeg_tables(container, ifd_id),
-        compression: compression(container, ifd_id),
-        strip_offsets: container
-            .get_u64_array(ifd_id, tags::STRIP_OFFSETS)
-            .map(<[u64]>::to_vec)
-            .unwrap_or_default(),
-        strip_byte_counts: container
-            .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)
-            .map(<[u64]>::to_vec)
-            .unwrap_or_default(),
+        tiled_source(container, ifd_id, compression)
+    } else {
+        let tables = jpeg_tables(container, ifd_id);
+        lenient_stripped_source(container, ifd_id, compression, tables)
     }
 }

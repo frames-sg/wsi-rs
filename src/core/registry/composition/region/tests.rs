@@ -12,7 +12,7 @@ pub(super) fn composite_fractional_region_from_source<T: SlideReader + ?Sized>(
     origin_px: (f64, f64),
     max_region_pixels: u64,
 ) -> Result<CpuTile, WsiError> {
-    let plan = RegionReadPlan::fractional(source.dataset(), req, origin_px, max_region_pixels)?;
+    let plan = RegionReadPlan::new(source.dataset(), req, Some(origin_px), max_region_pixels)?;
     compose_resolved_region(source, cache, req, plan)
 }
 
@@ -22,7 +22,7 @@ pub(super) fn composite_region_from_source_streaming<T: SlideReader + ?Sized>(
     req: &RegionRequest,
     max_region_pixels: u64,
 ) -> Result<CpuTile, WsiError> {
-    let plan = RegionReadPlan::integral(source.dataset(), req, max_region_pixels)?;
+    let plan = RegionReadPlan::new(source.dataset(), req, None, max_region_pixels)?;
     let batch_ends = first_then_chunked_batch_ends(plan.hits.len(), 1);
     composite_region_from_plan(source, cache, req, plan, &batch_ends)
 }
@@ -451,6 +451,46 @@ fn pixman_bilinear_interpolation_preserves_fused_operation_order() {
         pixman_bilinear_interpolate(values, weights).to_bits(),
         0x3f73_ffff
     );
+}
+
+#[test]
+fn unpremultiply_rounds_every_channel_and_alpha_alike_in_each_output_shape() {
+    use crate::core::registry::composition::fractional_u8::unpremultiply_rgba;
+
+    let straight = |channel: u8, alpha: u8| match u16::from(alpha) {
+        0 => 0,
+        255 => channel,
+        alpha => ((u16::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8,
+    };
+    for alpha in 0..=u8::MAX {
+        let premultiplied: Vec<u8> = (0..=u8::MAX).flat_map(|channel| [channel; 3]).collect();
+        let coverage = vec![f32::from(alpha) / 255.0; 256];
+        let expected: Vec<u8> = (0..=u8::MAX)
+            .flat_map(|channel| [straight(channel, alpha); 3])
+            .collect();
+        let expected_rgba: Vec<u8> = expected
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, alpha])
+            .collect();
+
+        let mut rgb = premultiplied.clone();
+        unpremultiply_u8(&mut rgb, &coverage, 3);
+        assert_eq!(rgb, expected, "alpha {alpha}");
+
+        assert_eq!(
+            unpremultiplied_rgba_u8(&premultiplied, &coverage),
+            expected_rgba,
+            "alpha {alpha}"
+        );
+
+        let mut rgba: Vec<u8> = (0..=u8::MAX)
+            .flat_map(|channel| [channel, channel, channel, alpha])
+            .collect();
+        unpremultiply_rgba(&mut rgba);
+        assert_eq!(rgba, expected_rgba, "alpha {alpha}");
+    }
 }
 
 #[test]

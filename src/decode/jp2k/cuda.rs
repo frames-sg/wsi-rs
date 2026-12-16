@@ -2,7 +2,7 @@ use j2k_core::{DeviceSurface as J2kDeviceSurface, PixelFormat as J2kPixelFormat}
 
 use super::device::{DeviceWindow, DEVICE_WINDOW_TARGET_BYTES};
 use super::prepare::PreparedJp2kJob;
-use super::Jp2kColorSpace;
+use super::{codec_error, Jp2kColorSpace};
 use crate::error::WsiError;
 
 type TileResult = Result<crate::output::cuda::CudaDeviceTile, WsiError>;
@@ -104,8 +104,7 @@ pub(super) fn decode_prepared_jp2k_cuda(
     sessions: &crate::output::cuda::CudaBackendSessions,
 ) -> Result<crate::output::cuda::CudaDeviceTile, WsiError> {
     let surface = sessions.with_j2k(|session| {
-        let mut decoder =
-            j2k_cuda::J2kDecoder::new(job.input).map_err(|err| WsiError::Jp2k(err.to_string()))?;
+        let mut decoder = j2k_cuda::J2kDecoder::new(job.input).map_err(codec_error)?;
         decoder
             .decode_to_device_with_session(J2kPixelFormat::Rgb8, session)
             .map_err(cuda_jp2k_decode_error)

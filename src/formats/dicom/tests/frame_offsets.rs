@@ -470,3 +470,36 @@ fn extended_offset_validation_rejects_non_monotonic_and_overflowing_offsets() {
         .expect_err("overflowing EOT must fail");
     assert!(error.to_string().contains("overflow"));
 }
+
+#[test]
+fn jpeg2000_without_offsets_locates_fragmented_frames() {
+    use super::fixtures::{write_test_dicom, TestDicomOptions, TestPixelData};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fragmented.dcm");
+    let mut options = TestDicomOptions::native(vec![]);
+    options.transfer_syntax = uids::JPEG2000_LOSSLESS;
+    options.number_of_frames = 2;
+    options.pixel_data = TestPixelData::EncapsulatedFrames(vec![vec![0; 2]; 2]);
+    write_test_dicom(&path, options);
+    let mut object = dicom_object::open_file(&path).unwrap();
+    let mut tile = include_bytes!("../../../../tests/fixtures/jp2k/rgb_rct.j2k").to_vec();
+    if tile.len() % 2 == 1 {
+        tile.push(0);
+    }
+    let fragments = vec![
+        tile[..2].to_vec(),
+        tile[2..16].to_vec(),
+        tile[16..].to_vec(),
+        tile.clone(),
+    ];
+    object.put(DataElement::<InMemDicomObject>::new(
+        tags::PIXEL_DATA,
+        VR::OB,
+        Value::from(PixelFragmentSequence::new_fragments(fragments)),
+    ));
+    object.write_to_file(&path).unwrap();
+
+    let frames =
+        scan_encapsulated_frames_controlled(&path, uids::JPEG2000_LOSSLESS, 2, None).unwrap();
+    assert_eq!(frames.frame_ranges, vec![0..3, 3..4]);
+}

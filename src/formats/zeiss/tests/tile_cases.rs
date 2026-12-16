@@ -48,9 +48,7 @@ fn raw(
             m_index: None,
             pyramid_type: None,
         },
-        metadata: Vec::new(),
         data,
-        attachment: Vec::new(),
     }
 }
 

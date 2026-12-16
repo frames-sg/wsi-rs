@@ -4,6 +4,7 @@ use crate::core::read_control::check_cancelled_opt;
 use crate::error::WsiError;
 
 pub(super) mod batch_io;
+mod j2k_frames;
 pub(super) mod model;
 pub(super) mod offset_tables;
 pub(super) mod raw_little_endian;
@@ -27,6 +28,7 @@ pub(super) fn scan_encapsulated_frames_controlled(
     let fast_started = index_diagnostic_timer(control);
     match raw_little_endian::scan_encapsulated_frames_raw_little_endian_controlled(
         path,
+        transfer_syntax_uid,
         number_of_frames,
         control,
     ) {
@@ -122,6 +124,12 @@ pub(super) const EXTENDED_OFFSET_TABLE_LENGTHS_TAG_LE: [u8; 4] = [0xE0, 0x7F, 0x
 pub(super) const DICOM_ITEM_TAG_LE: [u8; 4] = [0xFE, 0xFF, 0x00, 0xE0];
 pub(super) const DICOM_SEQUENCE_DELIMITER_TAG_LE: [u8; 4] = [0xFE, 0xFF, 0xDD, 0xE0];
 pub(super) const EXPLICIT_VR_LONG_HEADER_LEN: usize = 12;
+
+/// The tag and little-endian length of an Item or delimiter header.
+fn item_tag_and_length(header: [u8; 8]) -> ([u8; 4], u32) {
+    let [t0, t1, t2, t3, l0, l1, l2, l3] = header;
+    ([t0, t1, t2, t3], u32::from_le_bytes([l0, l1, l2, l3]))
+}
 
 /// Whether an explicit-VR element with this VR has the long header form: two
 /// reserved bytes and a 32-bit value length (PS3.5 Section 7.1.2).

@@ -109,43 +109,38 @@ impl<'a> ByteReader<'a> {
         Ok(&self.data[start..self.pos])
     }
 
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], WsiError> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.read_bytes(N)?);
+        Ok(bytes)
+    }
+
     fn read_u16(&mut self) -> Result<u16, WsiError> {
-        let bytes = self.read_bytes(2)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+        self.read_array().map(u16::from_le_bytes)
     }
 
     fn read_i16(&mut self) -> Result<i16, WsiError> {
-        let bytes = self.read_bytes(2)?;
-        Ok(i16::from_le_bytes([bytes[0], bytes[1]]))
+        self.read_array().map(i16::from_le_bytes)
     }
 
     pub(super) fn read_i32(&mut self) -> Result<i32, WsiError> {
-        let bytes = self.read_bytes(4)?;
-        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        self.read_array().map(i32::from_le_bytes)
     }
 
     fn read_u32(&mut self) -> Result<u32, WsiError> {
-        let bytes = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        self.read_array().map(u32::from_le_bytes)
     }
 
     fn read_i64(&mut self) -> Result<i64, WsiError> {
-        let bytes = self.read_bytes(8)?;
-        Ok(i64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+        self.read_array().map(i64::from_le_bytes)
     }
 
     fn read_f32(&mut self) -> Result<f32, WsiError> {
-        let bytes = self.read_bytes(4)?;
-        Ok(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        self.read_array().map(f32::from_le_bytes)
     }
 
     fn read_f64(&mut self) -> Result<f64, WsiError> {
-        let bytes = self.read_bytes(8)?;
-        Ok(f64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+        self.read_array().map(f64::from_le_bytes)
     }
 
     pub(super) fn read_variant(&mut self) -> Result<String, WsiError> {
@@ -168,13 +163,9 @@ impl<'a> ByteReader<'a> {
             }
             11 => self.read_i16().map(|value| (value != 0).to_string()),
             20 => self.read_i64().map(|value| value.to_string()),
-            21 => {
-                let raw = self.read_bytes(8)?;
-                Ok(u64::from_be_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ])
-                .to_string())
-            }
+            21 => self
+                .read_array()
+                .map(|raw| u64::from_be_bytes(raw).to_string()),
             63 | 65 => {
                 let byte_len = self.read_u32()? as usize;
                 self.skip(byte_len)?;

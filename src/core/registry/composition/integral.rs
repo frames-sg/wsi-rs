@@ -383,6 +383,11 @@ pub(super) fn compose_dense_integral_rgb_argb32(
     let Some(spans) = dense_row_spans(&dense_hits, shape)? else {
         return Ok(false);
     };
+    // A region without width has no rows to write, like one without height,
+    // and no row length to split the destination by.
+    if destination.is_empty() {
+        return Ok(true);
+    }
     for (y, row) in destination.chunks_exact_mut(shape.width).enumerate() {
         for span in spans.iter().filter(|span| span.covers_row(y)) {
             rgb_to_opaque_argb32(span.source_row(y)?, &mut row[span.start..span.end]);

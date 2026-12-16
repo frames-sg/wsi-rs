@@ -154,6 +154,74 @@ fn raw_zlib_and_jpeg_planes_decode_through_the_reader_boundary() {
 }
 
 #[test]
+fn jpeg_virtual_tiles_match_full_subsampled_decode_at_interiors_and_edges() {
+    let (width, height) = (515_u32, 271_u32);
+    let samples = (0..width * height)
+        .flat_map(|index| {
+            let x = index % width;
+            let y = index / width;
+            [
+                (x * 13 + y * 3) as u8,
+                (x * 5 + y * 17) as u8,
+                (x * 7 + y * 11) as u8,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let jpeg = j2k_jpeg::encode_jpeg_baseline(
+        j2k_jpeg::JpegSamples::Rgb8 {
+            data: &samples,
+            width,
+            height,
+        },
+        j2k_jpeg::JpegEncodeOptions {
+            quality: 92,
+            subsampling: j2k_jpeg::JpegSubsampling::Ybr420,
+            restart_interval: None,
+            backend: j2k_jpeg::JpegBackend::Cpu,
+        },
+    )
+    .unwrap()
+    .data;
+    let fixture = ZviFixture::write(
+        &[PlaneSpec {
+            encoding: PlaneEncoding::Jpeg(jpeg.clone()),
+            ..PlaneSpec::raw_u8(width, height, Vec::new())
+        }],
+        &[(515, width.to_string()), (516, height.to_string())],
+        None,
+    );
+    let reader = ZeissZviBackend.open(&fixture.path).unwrap();
+    let full = crate::core::batch::exactly_one(
+        decode_batch_jpeg(&[JpegDecodeJob::with_expected(&jpeg, width, height)]),
+        "ZVI test full JPEG decode",
+    )
+    .unwrap()
+    .unwrap();
+    let full = full.as_u8().unwrap();
+
+    for (col, row) in [(0_i64, 0_i64), (1, 0), (2, 0), (0, 1), (2, 1)] {
+        let tile = reader
+            .read_tile_cpu(&TileRequest::new(0, 0, 0, col, row))
+            .unwrap();
+        let x = col as u32 * 256;
+        let y = row as u32 * 256;
+        let tile_width = 256.min(width - x);
+        let tile_height = 256.min(height - y);
+        let mut expected = Vec::with_capacity((tile_width * tile_height * 3) as usize);
+        for source_row in y..y + tile_height {
+            let start = ((source_row * width + x) * 3) as usize;
+            expected.extend_from_slice(&full[start..start + tile_width as usize * 3]);
+        }
+        assert_eq!((tile.width(), tile.height()), (tile_width, tile_height));
+        assert_eq!(
+            tile.as_u8(),
+            Some(expected.as_slice()),
+            "tile ({col}, {row})"
+        );
+    }
+}
+
+#[test]
 fn u16_whole_level_reads_full_and_edge_windows_without_byte_swapping() {
     let fixture = ZviFixture::raw_u16();
     let reader = ZeissZviBackend.open(&fixture.path).expect("open U16 ZVI");

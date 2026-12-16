@@ -147,13 +147,9 @@ pub(super) fn process_hier_data_pages_from_indexfile<R: Read + Seek>(
         let level = &mut levels[zoom_level];
         let params_level = params[zoom_level];
 
-        index_file
-            .seek(SeekFrom::Start(seek_location))
-            .map_err(|source| WsiError::io_with_path(index_path, source))?;
+        seek_to(index_file, index_path, seek_location)?;
         let ptr = read_u32_le(index_file, index_path)? as u64;
-        index_file
-            .seek(SeekFrom::Start(ptr))
-            .map_err(|source| WsiError::io_with_path(index_path, source))?;
+        seek_to(index_file, index_path, ptr)?;
         if read_u32_le(index_file, index_path)? != 0 {
             return Err(WsiError::invalid_slide(
                 path,
@@ -164,9 +160,7 @@ pub(super) fn process_hier_data_pages_from_indexfile<R: Read + Seek>(
         let mut data_page = initial_data_page;
 
         loop {
-            index_file
-                .seek(SeekFrom::Start(data_page))
-                .map_err(|source| WsiError::io_with_path(index_path, source))?;
+            seek_to(index_file, index_path, data_page)?;
             let page_len = read_i32_le(index_file, index_path)?;
             let page_len = budget.record_page(path, data_page, page_len)?;
             let next_ptr = read_i32_le(index_file, index_path)?;
@@ -574,17 +568,11 @@ fn read_nonhier_record(
             "negative MIRAX nonhier record",
         ));
     }
-    index_file
-        .seek(SeekFrom::Start(nonhier_root))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
+    seek_to(index_file, path, nonhier_root)?;
     let table_base = read_u32_le(index_file, path)? as u64;
-    index_file
-        .seek(SeekFrom::Start(table_base + 4 * record_index as u64))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
+    seek_to(index_file, path, table_base + 4 * record_index as u64)?;
     let list_head = read_u32_le(index_file, path)? as u64;
-    index_file
-        .seek(SeekFrom::Start(list_head))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
+    seek_to(index_file, path, list_head)?;
     if read_u32_le(index_file, path)? != 0 {
         return Err(WsiError::invalid_slide(
             path,
@@ -592,9 +580,7 @@ fn read_nonhier_record(
         ));
     }
     let page_ptr = read_u32_le(index_file, path)? as u64;
-    index_file
-        .seek(SeekFrom::Start(page_ptr))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
+    seek_to(index_file, path, page_ptr)?;
     let page_len = read_i32_le(index_file, path)?;
     if page_len < 1 {
         return Err(WsiError::invalid_slide(
@@ -634,9 +620,7 @@ pub(super) fn verify_index_header(
     index_file: &mut File,
     slide_id: &str,
 ) -> Result<(), WsiError> {
-    index_file
-        .seek(SeekFrom::Start(0))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
+    seek_to(index_file, path, 0)?;
     let version = read_exact_string(index_file, path, INDEX_VERSION.len())?;
     if version != INDEX_VERSION {
         return Err(WsiError::invalid_slide(

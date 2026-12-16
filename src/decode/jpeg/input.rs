@@ -4,9 +4,10 @@ use std::cell::RefCell;
 use crate::core::limits::MAX_COMPRESSED_INPUT_BYTES;
 use crate::error::WsiError;
 use j2k_jpeg::{
-    ColorTransform as J2kColorTransform, DecodeOptions as J2kDecodeOptions,
+    prepare_tiff_jpeg_tile, ColorTransform as J2kColorTransform, DecodeOptions as J2kDecodeOptions,
     DecodeRequest as J2kJpegDecodeRequest, Decoder as J2kJpegDecoder, Downscale as J2kDownscale,
-    JpegError as J2kJpegError, JpegView, PixelFormat as J2kPixelFormat, SofKind as J2kSofKind,
+    JpegError as J2kJpegError, JpegTilePrepareOptions, JpegView, PixelFormat as J2kPixelFormat,
+    PreparedJpeg, SofKind as J2kSofKind,
 };
 
 use super::frame::jpeg_sof_segment;
@@ -44,31 +45,66 @@ pub(super) fn checked_jpeg_preparation_len(
 
 pub(super) fn prepare_jpeg_input<'a>(
     data: &'a [u8],
-    tables: Option<&[u8]>,
+    tables: Option<&'a [u8]>,
     expected_width: u32,
     expected_height: u32,
     force_dimensions: bool,
 ) -> Result<Cow<'a, [u8]>, WsiError> {
     let capacity = checked_jpeg_preparation_len(data.len(), tables.map_or(0, <[u8]>::len))?;
-    let mut input = if let Some(tbl) = tables {
-        let tbl_end = if tbl.len() >= 2 && tbl[tbl.len() - 2..] == [0xFF, 0xD9] {
-            tbl.len() - 2
-        } else {
-            tbl.len()
-        };
-        let data_start = if data.len() >= 2 && data[0..2] == [0xFF, 0xD8] {
-            2
-        } else {
-            0
-        };
-        let mut joined = try_prepared_jpeg_buffer(capacity)?;
-        joined.extend_from_slice(&tbl[..tbl_end]);
-        joined.extend_from_slice(&data[data_start..]);
-        Cow::Owned(joined)
-    } else {
-        Cow::Borrowed(data)
+    let input = repair_container_jpeg(
+        Cow::Borrowed(data),
+        expected_width,
+        expected_height,
+        force_dimensions,
+        capacity,
+    )?;
+    let Some(tables) = tables else {
+        return Ok(input);
     };
+    // j2k-jpeg owns TIFF abbreviated-stream assembly and table resolution.
+    // Complete streams remain borrowed, even when the container also carries
+    // JPEGTables. Container-specific SOF and missing-EOI repairs above stay in
+    // wsi-rs because they are policy derived from the slide's metadata.
+    let prepared = match prepare_tiff_jpeg_tile(
+        input.as_ref(),
+        Some(tables),
+        JpegTilePrepareOptions::default(),
+    ) {
+        Ok(prepared) => prepared,
+        // Some legacy WSI payloads split the complete JPEG header, including
+        // SOF, into their shared table stream. TIFF 6.0 JPEGTables contains
+        // coding tables only, so the codec deliberately rejects that shape.
+        // Preserve the reader's established compatibility repair, then decode
+        // the assembled stream through the normal codec path.
+        Err(_) if jpeg_sof_segment(tables).is_some() && jpeg_sof_segment(data).is_none() => {
+            let assembled = assemble_legacy_split_jpeg(data, tables, capacity)?;
+            return repair_container_jpeg(
+                Cow::Owned(assembled),
+                expected_width,
+                expected_height,
+                force_dimensions,
+                capacity,
+            );
+        }
+        Err(error) => {
+            return Err(WsiError::Jpeg(format!(
+                "JPEG tile preparation failed: {error}"
+            )))
+        }
+    };
+    match prepared {
+        PreparedJpeg::Owned(bytes) => Ok(Cow::Owned(bytes)),
+        PreparedJpeg::Borrowed(_) => Ok(input),
+    }
+}
 
+fn repair_container_jpeg(
+    mut input: Cow<'_, [u8]>,
+    expected_width: u32,
+    expected_height: u32,
+    force_dimensions: bool,
+    capacity: usize,
+) -> Result<Cow<'_, [u8]>, WsiError> {
     let dimension_patch = planned_dimension_patch(
         input.as_ref(),
         expected_width,
@@ -94,7 +130,23 @@ pub(super) fn prepare_jpeg_input<'a>(
     if needs_eoi_repair {
         repair_jpeg_eoi(input.to_mut());
     }
+
     Ok(input)
+}
+
+fn assemble_legacy_split_jpeg(
+    tile: &[u8],
+    tables: &[u8],
+    capacity: usize,
+) -> Result<Vec<u8>, WsiError> {
+    let tables_end = tables
+        .strip_suffix(&[0xFF, 0xD9])
+        .map_or(tables, |without_eoi| without_eoi);
+    let tile_start = tile.strip_prefix(&[0xFF, 0xD8]).map_or(tile, |rest| rest);
+    let mut assembled = try_prepared_jpeg_buffer(capacity)?;
+    assembled.extend_from_slice(tables_end);
+    assembled.extend_from_slice(tile_start);
+    Ok(assembled)
 }
 
 fn try_prepared_jpeg_buffer(capacity: usize) -> Result<Vec<u8>, WsiError> {
@@ -164,6 +216,42 @@ pub(crate) fn decode_jpeg_rgb_with_color_transform(
         false,
         color_transform,
     )
+}
+
+/// Decode a window from one standalone JPEG, using the container dimensions
+/// to repair a zero-sized frame header.
+pub(crate) fn decode_jpeg_rgb_region(
+    data: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+    region: j2k_jpeg::Rect,
+) -> Result<crate::CpuTile, WsiError> {
+    checked_jpeg_rgb_len(region.w, region.h)?;
+    let input = prepare_jpeg_input(data, None, expected_width, expected_height, false)?;
+    let view = parse_jpeg_view(input.as_ref(), J2kColorTransform::Auto)?;
+    let decoder = J2kJpegDecoder::from_view(view).map_err(|err| WsiError::Jpeg(err.to_string()))?;
+    match decoder.decode_request(J2kJpegDecodeRequest::region(J2kPixelFormat::Rgb8, region)) {
+        Ok((pixels, outcome)) if outcome.decoded == region => crate::CpuTile::from_u8_interleaved(
+            region.w,
+            region.h,
+            3,
+            crate::ColorSpace::Rgb,
+            pixels,
+        ),
+        Ok((_, outcome)) => Err(WsiError::Jpeg(format!(
+            "JPEG region decode returned {:?}, expected {region:?}",
+            outcome.decoded
+        ))),
+        Err(error) if error.is_not_implemented() => {
+            // Preserve support for a frame the codec can decode only in full.
+            let job = super::JpegDecodeJob::with_expected(data, expected_width, expected_height);
+            let full = super::decode_one_jpeg_job(&job)?;
+            crate::core::registry::crop_rgb_interleaved_u8_buffer(
+                &full, region.x, region.y, region.w, region.h,
+            )
+        }
+        Err(error) => Err(WsiError::Jpeg(error.to_string())),
+    }
 }
 
 fn parse_jpeg_view(

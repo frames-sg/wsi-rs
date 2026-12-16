@@ -32,6 +32,19 @@ fn decoder_obeys_encoded_output_and_transient_limits() {
 }
 
 #[test]
+fn oversized_encoded_tile_reports_the_encoded_unit_limit() {
+    let limits = SlideLimits::default().with_encoded_unit_bytes(1).unwrap();
+    assert!(matches!(
+        decode_jpegxr(RGB, 16, 16, SampleType::Uint8, 3, limits),
+        Err(WsiError::ResourceLimit {
+            resource: "encoded JPEG XR tile",
+            requested,
+            limit: 1,
+        }) if requested == RGB.len() as u64
+    ));
+}
+
+#[test]
 fn malformed_input_returns_a_codec_error() {
     assert!(matches!(
         decode_jpegxr(

@@ -248,17 +248,12 @@ impl TiffPixelReader {
                         &data,
                         jpeg_tables,
                     );
-                    let decoded = decode_one_jpeg(
-                        JpegDecodeJob {
-                            data: Cow::Borrowed(&data),
-                            tables: jpeg_tables.map(Cow::Borrowed),
-                            expected_width: width,
-                            expected_height: strip_height,
-                            color_transform: decode_options.color_transform,
-                            force_dimensions: decode_options.force_dimensions,
-                            requested_size: None,
-                        }
-                    )
+                    let decoded = decode_one_jpeg(decode_options.job(
+                        Cow::Borrowed(&data),
+                        jpeg_tables,
+                        width,
+                        strip_height,
+                    ))
                     .map_err(|err| WsiError::TileRead {
                         col: strip_idx as i64,
                         row: i64::from(strip_y),
@@ -294,14 +289,7 @@ impl TiffPixelReader {
                 })
         })?;
 
-        Ok(CpuTile {
-            width,
-            height,
-            channels: 3,
-            color_space: ColorSpace::Rgb,
-            layout: CpuTileLayout::Interleaved,
-            data: CpuTileData::u8(composed),
-        })
+        Ok(CpuTile::rgb_u8(width, height, composed))
     }
 
     pub(super) fn read_tiled_associated_image(
@@ -403,47 +391,19 @@ impl TiffPixelReader {
         };
 
         for (job, tile) in decoded_tiles {
-            match (&tile.data, tile.layout, tile.channels, &tile.color_space) {
-                (CpuTileData::U8(tile_rgb), CpuTileLayout::Interleaved, 3, ColorSpace::Rgb) => {
-                    let tile_src_stride = job.tile_w as usize * 3;
-                    for y in 0..job.tile_h as usize {
-                        let src_row = y * tile_src_stride;
-                        let dst_row =
-                            (job.dest_y as usize + y) * composed_stride + job.dest_x as usize * 3;
-                        composed[dst_row..dst_row + tile_src_stride]
-                            .copy_from_slice(&tile_rgb[src_row..src_row + tile_src_stride]);
-                    }
-                }
-                _ => {
-                    let tile_rgba = tile.to_rgba()?;
-                    let tile_rgba_raw = tile_rgba.as_raw();
-                    let tile_src_stride = job.tile_w as usize * 4;
-                    for y in 0..job.tile_h as usize {
-                        let src_row = y * tile_src_stride;
-                        let dst_row =
-                            (job.dest_y as usize + y) * composed_stride + job.dest_x as usize * 3;
-                        let src_pixels = &tile_rgba_raw[src_row..src_row + tile_src_stride];
-                        let dst_pixels = &mut composed[dst_row..dst_row + job.tile_w as usize * 3];
-                        for (src_px, dst_px) in src_pixels
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .zip(dst_pixels.as_chunks_mut::<3>().0)
-                        {
-                            dst_px.copy_from_slice(&src_px[..3]);
-                        }
-                    }
-                }
+            let tile = ensure_interleaved_rgb_u8(tile)?;
+            let tile_rgb = tile.data.as_u8().ok_or_else(|| {
+                WsiError::DisplayConversion("associated TIFF tile is not 8-bit RGB".into())
+            })?;
+            let row_bytes = job.tile_w as usize * 3;
+            for y in 0..job.tile_h as usize {
+                let src_row = y * row_bytes;
+                let dst_row = (job.dest_y as usize + y) * composed_stride + job.dest_x as usize * 3;
+                composed[dst_row..dst_row + row_bytes]
+                    .copy_from_slice(&tile_rgb[src_row..src_row + row_bytes]);
             }
         }
 
-        Ok(CpuTile {
-            width: dimensions.0,
-            height: dimensions.1,
-            channels: 3,
-            color_space: ColorSpace::Rgb,
-            layout: CpuTileLayout::Interleaved,
-            data: CpuTileData::u8(composed),
-        })
+        Ok(CpuTile::rgb_u8(dimensions.0, dimensions.1, composed))
     }
 }

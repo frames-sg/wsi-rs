@@ -7,7 +7,7 @@ mod region;
 use super::open_config::validate_dataset_limits;
 use crate::core::limits::ReadExecutionContext;
 use crate::core::read_control::check_cancelled_opt;
-use budget::{check_subpixel_offset, checked_rgba_bytes};
+use budget::{checked_rgba_bytes, subpixel_origin, ESTIMATED_OUTPUT};
 use execution::AdmittedReader;
 
 // ── Slide ──────────────────────────────────────────────────
@@ -16,7 +16,7 @@ use execution::AdmittedReader;
 pub struct Slide {
     source: Box<dyn ManagedSlideReader>,
     cache: RwLock<Arc<TileCache>>,
-    display_cache: Arc<TileCache>,
+    display_cache: TileCache,
     limits: SlideLimits,
     admission: Arc<SlideAdmission>,
     decode_runtime: Arc<DecodeRuntime>,
@@ -45,7 +45,7 @@ impl Slide {
                 decode_runtime.clone(),
             )),
             cache: RwLock::new(cache),
-            display_cache: Arc::new(TileCache::display_default()),
+            display_cache: TileCache::display_default(),
             limits,
             admission: SlideAdmission::new(limits.slide_transient_bytes()),
             decode_runtime,
@@ -64,7 +64,7 @@ impl Slide {
                 decode_runtime.clone(),
             )),
             cache: RwLock::new(Arc::new(TileCache::shared_with_config(cache_config))),
-            display_cache: Arc::new(TileCache::display_with_config(cache_config)),
+            display_cache: TileCache::display_with_config(cache_config),
             limits,
             admission: SlideAdmission::new(limits.slide_transient_bytes()),
             decode_runtime,
@@ -85,7 +85,7 @@ impl Slide {
         path: impl AsRef<Path>,
         options: SlideOpenOptions,
     ) -> Result<Self, WsiError> {
-        let decode_runtime = DecodeRuntime::arc_for_options(options.decode_execution_options)?;
+        let decode_runtime = DecodeRuntime::arc_for_options(options.decode_execution_options);
         Self::open_with_options_and_runtime(path, options, decode_runtime)
     }
 
@@ -103,12 +103,16 @@ impl Slide {
             SvcachePolicy::PreferFresh if !options.registry.opens_svcache() => SvcachePolicy::Off,
             policy => policy,
         };
-        let resolved_path =
-            crate::formats::svcache::resolve_open_path_with_policy(path.as_ref(), svcache_policy)?;
-        let source = options.registry.open_with_config(
-            &resolved_path,
-            BackendOpenConfig::new(options.cache_config, options.limits),
+        let backend_config = BackendOpenConfig::new(options.cache_config, options.limits);
+        let resolved_path = crate::formats::svcache::resolve_open_path_with_policy_and_config(
+            path.as_ref(),
+            svcache_policy,
+            &options.registry,
+            backend_config,
         )?;
+        let source = options
+            .registry
+            .open_with_config(&resolved_path, backend_config)?;
         validate_dataset_limits(source.dataset(), options.limits)?;
         Ok(Self::from_managed_source_with_config_and_runtime(
             source,
@@ -130,9 +134,7 @@ impl Slide {
     ) -> Result<Self, WsiError> {
         let source = registry.open(path.as_ref())?;
         validate_dataset_limits(source.dataset(), SlideLimits::default())?;
-        let mut slide = Self::from_source(source, cache);
-        slide.limits = SlideLimits::default();
-        Ok(slide)
+        Ok(Self::from_source(source, cache))
     }
 
     /// Open with the given registry and an internal cache budget.
@@ -357,12 +359,9 @@ impl Slide {
         req: &TileRequest,
     ) -> Result<RawCompressedTile, WsiError> {
         let promised = self.source.raw_tile_encoded_upper_bound(req)?;
-        let work = ReadWork::new(promised, 0)
-            .encoded_only_bytes(self.limits.operation_transient_bytes())?;
-        let _reservation = self.admission.reserve(work, None)?;
-        let tile = self.source.read_raw_compressed_tile(req)?;
-        self.validate_encoded_contract(tile.data().len(), promised, "raw compressed tile")?;
-        Ok(tile)
+        self.read_raw_admitted(promised, "raw compressed tile", || {
+            self.source.read_raw_compressed_tile(req)
+        })
     }
 
     pub fn read_raw_compressed_display_tile(
@@ -370,11 +369,24 @@ impl Slide {
         req: &TileViewRequest,
     ) -> Result<RawCompressedTile, WsiError> {
         let promised = self.source.display_tile_encoded_upper_bound(req)?;
+        self.read_raw_admitted(promised, "raw compressed display tile", || {
+            self.source.read_raw_compressed_display_tile(req)
+        })
+    }
+
+    /// Runs a raw `read` under a reservation of `promised` bytes, the
+    /// reader's bound for it, and holds the result to that bound.
+    fn read_raw_admitted(
+        &self,
+        promised: u64,
+        context: &'static str,
+        read: impl FnOnce() -> Result<RawCompressedTile, WsiError>,
+    ) -> Result<RawCompressedTile, WsiError> {
         let work = ReadWork::new(promised, 0)
             .encoded_only_bytes(self.limits.operation_transient_bytes())?;
         let _reservation = self.admission.reserve(work, None)?;
-        let tile = self.source.read_raw_compressed_display_tile(req)?;
-        self.validate_encoded_contract(tile.data().len(), promised, "raw compressed display tile")?;
+        let tile = read()?;
+        self.validate_encoded_contract(tile.data().len(), promised, context)?;
         Ok(tile)
     }
 
@@ -408,7 +420,7 @@ impl Slide {
         req: &RegionRequest,
         offset_px: (f64, f64),
     ) -> Result<CpuTile, WsiError> {
-        check_subpixel_offset(offset_px)?;
+        let origin = subpixel_origin(req, offset_px)?;
         // Irregular tile maps have fractional tile placements and gaps even at
         // whole-pixel origins, so they keep the coverage-preserving plan.
         let irregular = self
@@ -420,10 +432,6 @@ impl Slide {
         }
 
         let output_bytes = self.check_region_output(req)?;
-        let origin = (
-            req.origin_px.0 as f64 + offset_px.0,
-            req.origin_px.1 as f64 + offset_px.1,
-        );
         let planned = self.plan_region_read(req, Some(origin), output_bytes)?;
         self.execute_region_plan(req, output_bytes, planned, false)
     }
@@ -477,7 +485,7 @@ impl Slide {
         offset_px: (f64, f64),
         destination: &mut [u32],
     ) -> Result<bool, WsiError> {
-        check_subpixel_offset(offset_px)?;
+        let origin = subpixel_origin(req, offset_px)?;
         let tiled = self
             .dataset()
             .find_level(req.scene, req.series, req.level)
@@ -491,14 +499,10 @@ impl Slide {
             return Ok(false);
         }
         self.check_region_output(req)?;
-        let origin = (
-            req.origin_px.0 as f64 + offset_px.0,
-            req.origin_px.1 as f64 + offset_px.1,
-        );
-        let plan = composition::RegionReadPlan::fractional(
+        let plan = composition::RegionReadPlan::new(
             self.dataset(),
             req,
-            origin,
+            Some(origin),
             self.limits.region_pixels(),
         )?;
         composition::compose_cached_region_argb32(
@@ -511,12 +515,8 @@ impl Slide {
     }
 
     pub fn read_display_tile(&self, req: &TileViewRequest) -> Result<CpuTile, WsiError> {
-        self.read_display_tile_impl(req)
-    }
-
-    fn read_display_tile_impl(&self, req: &TileViewRequest) -> Result<CpuTile, WsiError> {
         let output_bytes = checked_rgba_bytes(req.tile_width, req.tile_height, "display tile")?;
-        self.check_output_limit(output_bytes, "decoded tile/associated output")?;
+        self.check_output_limit(output_bytes, ESTIMATED_OUTPUT)?;
         let encoded = self.source.display_tile_encoded_upper_bound(req)?;
         let work_bytes = self.ordinary_work_bytes(encoded, output_bytes)?;
         self.with_admission(work_bytes, None, |execution| {
@@ -541,19 +541,17 @@ impl Slide {
             .dataset()
             .find_level(req.scene, req.series, req.level)
             .is_some_and(|level| matches!(level.tile_layout, TileLayout::Regular { .. }));
-        if is_regular {
+        let tile = if is_regular {
             let display_cache = self
                 .source
                 .use_display_tile_cache(req)
-                .then_some(self.display_cache.as_ref());
-            let tile = read_display_tile_from_source(&admitted, display_cache, req)?;
-            self.validate_decoded_output(&tile, "decoded display tile")?;
-            Ok(tile)
+                .then_some(&self.display_cache);
+            read_display_tile_from_source(&admitted, display_cache, req)?
         } else {
-            let tile = self.source.read_display_tile(req)?;
-            self.validate_decoded_output(&tile, "decoded display tile")?;
-            Ok(tile)
-        }
+            self.source.read_display_tile(req)?
+        };
+        self.validate_decoded_output(&tile, "decoded display tile")?;
+        Ok(tile)
     }
 
     /// Convenience: read a region and convert to RgbaImage.
@@ -690,7 +688,6 @@ impl Slide {
     /// Direct delegation to the underlying SlideReader. No caching.
     pub fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
         let output_bytes = self.estimate_associated_output_bytes(name)?;
-        self.check_output_limit(output_bytes, "decoded tile/associated output")?;
         let encoded = self.source.associated_encoded_upper_bound(name)?;
         let _reservation = self
             .admission

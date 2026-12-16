@@ -11,6 +11,54 @@ pub(super) fn rgb_u8_tile(width: u32, height: u32, data: Vec<u8>) -> Result<CpuT
     )
 }
 
+/// Where a source raster placed at an offset overlaps a destination raster.
+struct Overlap {
+    /// First overlapping pixel of the source.
+    source: (usize, usize),
+    /// First overlapping pixel of the destination.
+    destination: (usize, usize),
+    columns: usize,
+    rows: usize,
+}
+
+impl Overlap {
+    fn new(
+        source: (u32, u32),
+        destination: (u32, u32),
+        (offset_x, offset_y): (i32, i32),
+    ) -> Option<Self> {
+        let placed = IntRect::new(offset_x, offset_y, source.0 as i32, source.1 as i32);
+        let bounds = IntRect::new(0, 0, destination.0 as i32, destination.1 as i32);
+        let overlap = placed.intersect(bounds)?;
+        Some(Self {
+            source: (
+                (overlap.x - offset_x) as usize,
+                (overlap.y - offset_y) as usize,
+            ),
+            destination: (overlap.x as usize, overlap.y as usize),
+            columns: overlap.w as usize,
+            rows: overlap.h as usize,
+        })
+    }
+}
+
+/// Byte offset of the pixel `row` rows below `origin` in a raster with
+/// `stride`-byte rows and `pixel_bytes`-byte pixels.
+fn row_offset(
+    origin: (usize, usize),
+    row: usize,
+    stride: usize,
+    pixel_bytes: usize,
+) -> Option<usize> {
+    (origin.1 + row)
+        .checked_mul(stride)?
+        .checked_add(origin.0 * pixel_bytes)
+}
+
+fn offset_overflow(raster: &str) -> WsiError {
+    WsiError::DisplayConversion(format!("Zeiss {raster} offset overflow"))
+}
+
 pub(super) fn blit_tile(
     destination: &mut Bitmap,
     source: &Bitmap,
@@ -22,43 +70,23 @@ pub(super) fn blit_tile(
             "cannot compose Zeiss tiles with mismatched pixel types".into(),
         ));
     }
-
-    let source_rect = IntRect::new(
-        offset_x,
-        offset_y,
-        source.width as i32,
-        source.height as i32,
-    );
-    let destination_rect = IntRect::new(0, 0, destination.width as i32, destination.height as i32);
-    let Some(intersection) = source_rect.intersect(destination_rect) else {
+    let Some(overlap) = Overlap::new(
+        (source.width, source.height),
+        (destination.width, destination.height),
+        (offset_x, offset_y),
+    ) else {
         return Ok(());
     };
 
-    let bytes_per_pixel = destination.pixel_type.bytes_per_pixel();
-    for row in 0..intersection.h as usize {
-        let src_x = (intersection.x - offset_x) as usize;
-        let src_y = (intersection.y - offset_y) as usize + row;
-        let dst_x = intersection.x as usize;
-        let dst_y = intersection.y as usize + row;
-        let row_bytes = intersection.w as usize * bytes_per_pixel;
-
-        let src_offset = src_y
-            .checked_mul(source.stride)
-            .and_then(|value| value.checked_add(src_x * bytes_per_pixel))
-            .ok_or_else(|| {
-                WsiError::DisplayConversion("Zeiss source tile offset overflow".into())
-            })?;
-        let dst_offset = dst_y
-            .checked_mul(destination.stride)
-            .and_then(|value| value.checked_add(dst_x * bytes_per_pixel))
-            .ok_or_else(|| {
-                WsiError::DisplayConversion("Zeiss destination tile offset overflow".into())
-            })?;
-
-        destination.data[dst_offset..dst_offset + row_bytes]
-            .copy_from_slice(&source.data[src_offset..src_offset + row_bytes]);
+    let pixel_bytes = destination.pixel_type.bytes_per_pixel();
+    let row_bytes = overlap.columns * pixel_bytes;
+    for row in 0..overlap.rows {
+        let src = row_offset(overlap.source, row, source.stride, pixel_bytes)
+            .ok_or_else(|| offset_overflow("source tile"))?;
+        let dst = row_offset(overlap.destination, row, destination.stride, pixel_bytes)
+            .ok_or_else(|| offset_overflow("destination tile"))?;
+        destination.data[dst..dst + row_bytes].copy_from_slice(&source.data[src..src + row_bytes]);
     }
-
     Ok(())
 }
 
@@ -74,44 +102,18 @@ pub(super) fn blit_rgb_sample(
     source: RgbSample<'_>,
     offset: (i32, i32),
 ) -> Result<(), WsiError> {
-    let (dest_width, dest_height) = dest_size;
-    let (offset_x, offset_y) = offset;
-    let source_rect = IntRect::new(
-        offset_x,
-        offset_y,
-        source.width as i32,
-        source.height as i32,
-    );
-    let destination_rect = IntRect::new(0, 0, dest_width as i32, dest_height as i32);
-    let Some(intersection) = source_rect.intersect(destination_rect) else {
+    let Some(overlap) = Overlap::new((source.width, source.height), dest_size, offset) else {
         return Ok(());
     };
 
-    let src_stride = source.width as usize * 3;
-    let dest_stride = dest_width as usize * 3;
-    for row in 0..intersection.h as usize {
-        let src_x = (intersection.x - offset_x) as usize;
-        let src_y = (intersection.y - offset_y) as usize + row;
-        let dst_x = intersection.x as usize;
-        let dst_y = intersection.y as usize + row;
-        let row_bytes = intersection.w as usize * 3;
-
-        let src_offset = src_y
-            .checked_mul(src_stride)
-            .and_then(|value| value.checked_add(src_x * 3))
-            .ok_or_else(|| {
-                WsiError::DisplayConversion("Zeiss source RGB tile offset overflow".into())
-            })?;
-        let dst_offset = dst_y
-            .checked_mul(dest_stride)
-            .and_then(|value| value.checked_add(dst_x * 3))
-            .ok_or_else(|| {
-                WsiError::DisplayConversion("Zeiss destination RGB tile offset overflow".into())
-            })?;
-        destination[dst_offset..dst_offset + row_bytes]
-            .copy_from_slice(&source.data[src_offset..src_offset + row_bytes]);
+    let row_bytes = overlap.columns * 3;
+    for row in 0..overlap.rows {
+        let src = row_offset(overlap.source, row, source.width as usize * 3, 3)
+            .ok_or_else(|| offset_overflow("source RGB tile"))?;
+        let dst = row_offset(overlap.destination, row, dest_size.0 as usize * 3, 3)
+            .ok_or_else(|| offset_overflow("destination RGB tile"))?;
+        destination[dst..dst + row_bytes].copy_from_slice(&source.data[src..src + row_bytes]);
     }
-
     Ok(())
 }
 
@@ -123,130 +125,86 @@ pub(super) fn blit_raw_uncompressed_rgb_subblock(
     offset_x: i32,
     offset_y: i32,
 ) -> Result<(), WsiError> {
-    let source_width = raw.info.stored_size.w;
-    let source_height = raw.info.stored_size.h;
-    let source_rect = IntRect::new(
-        offset_x,
-        offset_y,
-        source_width as i32,
-        source_height as i32,
-    );
-    let destination_rect = IntRect::new(0, 0, dest_width as i32, dest_height as i32);
-    let Some(intersection) = source_rect.intersect(destination_rect) else {
+    let Some(overlap) = Overlap::new(
+        (raw.info.stored_size.w, raw.info.stored_size.h),
+        (dest_width, dest_height),
+        (offset_x, offset_y),
+    ) else {
         return Ok(());
     };
+    match raw.info.pixel_type {
+        CziPixelType::Bgr24 => blit_raw_rows::<3>(destination, dest_width, raw, &overlap),
+        CziPixelType::Bgra32 => blit_raw_rows::<4>(destination, dest_width, raw, &overlap),
+        other => Err(WsiError::DisplayConversion(format!(
+            "unsupported Zeiss direct blit pixel type {other:?}"
+        ))),
+    }
+}
 
-    let source_bytes = raw.data.as_slice();
-    let source_stride = source_width as usize
-        * match raw.info.pixel_type {
-            CziPixelType::Bgr24 => 3,
-            CziPixelType::Bgra32 => 4,
-            other => {
-                return Err(WsiError::DisplayConversion(format!(
-                    "unsupported Zeiss direct blit pixel type {other:?}"
-                )));
-            }
-        };
-    let dest_stride = dest_width as usize * 3;
-    let bytes_per_pixel = source_stride / source_width as usize;
-    let source_needed = source_stride * source_height as usize;
-    if source_bytes.len() < source_needed {
+/// Copies the overlapping rows of a raw subblock of `N`-byte B, G, R pixels
+/// into an RGB raster, dropping any alpha.
+fn blit_raw_rows<const N: usize>(
+    destination: &mut [u8],
+    dest_width: u32,
+    raw: &RawSubBlock,
+    overlap: &Overlap,
+) -> Result<(), WsiError> {
+    let source_stride = raw.info.stored_size.w as usize * N;
+    if raw.data.len() < source_stride * raw.info.stored_size.h as usize {
         return Err(WsiError::DisplayConversion(
             "Zeiss raw subblock shorter than expected".into(),
         ));
     }
-
-    for row in 0..intersection.h as usize {
-        let src_x = (intersection.x - offset_x) as usize;
-        let src_y = (intersection.y - offset_y) as usize + row;
-        let dst_x = intersection.x as usize;
-        let dst_y = intersection.y as usize + row;
-        let src_offset = src_y
-            .checked_mul(source_stride)
-            .and_then(|value| value.checked_add(src_x * bytes_per_pixel))
-            .ok_or_else(|| {
-                WsiError::DisplayConversion("Zeiss raw source offset overflow".into())
-            })?;
-        let dst_offset = dst_y
-            .checked_mul(dest_stride)
-            .and_then(|value| value.checked_add(dst_x * 3))
-            .ok_or_else(|| {
-                WsiError::DisplayConversion("Zeiss raw destination offset overflow".into())
-            })?;
-        match raw.info.pixel_type {
-            CziPixelType::Bgr24 => {
-                let src_row = &source_bytes[src_offset..src_offset + intersection.w as usize * 3];
-                let dst_row =
-                    &mut destination[dst_offset..dst_offset + intersection.w as usize * 3];
-                for (src_px, dst_px) in src_row
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<3>().0)
-                {
-                    dst_px[0] = src_px[2];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[0];
-                }
-            }
-            CziPixelType::Bgra32 => {
-                let src_row = &source_bytes[src_offset..src_offset + intersection.w as usize * 4];
-                let dst_row =
-                    &mut destination[dst_offset..dst_offset + intersection.w as usize * 3];
-                for (src_px, dst_px) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<3>().0)
-                {
-                    dst_px[0] = src_px[2];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[0];
-                }
-            }
-            other => {
-                return Err(WsiError::DisplayConversion(format!(
-                    "unsupported Zeiss direct blit pixel type {other:?}"
-                )));
-            }
+    for row in 0..overlap.rows {
+        let src = row_offset(overlap.source, row, source_stride, N)
+            .ok_or_else(|| offset_overflow("raw source"))?;
+        let dst = row_offset(overlap.destination, row, dest_width as usize * 3, 3)
+            .ok_or_else(|| offset_overflow("raw destination"))?;
+        let source = raw.data[src..src + overlap.columns * N].as_chunks::<N>().0;
+        let destination = destination[dst..dst + overlap.columns * 3]
+            .as_chunks_mut::<3>()
+            .0;
+        for (source, destination) in source.iter().zip(destination) {
+            *destination = [source[2], source[1], source[0]];
         }
     }
-
     Ok(())
+}
+
+/// The first three samples of each `N`-sample pixel with the first and third
+/// exchanged, which turns B, G, R into R, G, B and back, dropping any alpha.
+pub(super) fn swapping_red_and_blue<T: Copy, const N: usize>(pixels: &[T]) -> Vec<T> {
+    let pixels = pixels.as_chunks::<N>().0;
+    let mut swapped = Vec::with_capacity(pixels.len() * 3);
+    for pixel in pixels {
+        swapped.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    }
+    swapped
 }
 
 pub(super) fn bitmap_to_sample_buffer(bitmap: Bitmap) -> Result<CpuTile, WsiError> {
     match bitmap.pixel_type {
-        CziPixelType::Bgr24 => {
-            let mut rgb = Vec::with_capacity(bitmap.data.len());
-            for chunk in bitmap.data.as_chunks::<3>().0 {
-                rgb.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
-            }
-            rgb_u8_tile(bitmap.width, bitmap.height, rgb)
-        }
-        CziPixelType::Bgra32 => {
-            let mut rgb =
-                Vec::with_capacity((bitmap.width as usize) * (bitmap.height as usize) * 3);
-            for chunk in bitmap.data.as_chunks::<4>().0 {
-                rgb.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
-            }
-            rgb_u8_tile(bitmap.width, bitmap.height, rgb)
-        }
+        CziPixelType::Bgr24 => rgb_u8_tile(
+            bitmap.width,
+            bitmap.height,
+            swapping_red_and_blue::<_, 3>(&bitmap.data),
+        ),
+        CziPixelType::Bgra32 => rgb_u8_tile(
+            bitmap.width,
+            bitmap.height,
+            swapping_red_and_blue::<_, 4>(&bitmap.data),
+        ),
         CziPixelType::Bgr48 => {
             let values = bitmap
                 .to_u16_vec()
                 .expect("Bgr48 samples always have an even byte width");
-            let mut rgb = Vec::with_capacity(values.len());
-            for chunk in values.as_chunks::<3>().0 {
-                rgb.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
-            }
             CpuTile::new(
                 bitmap.width,
                 bitmap.height,
                 3,
                 ColorSpace::Rgb,
                 CpuTileLayout::Interleaved,
-                CpuTileData::u16(rgb),
+                CpuTileData::u16(swapping_red_and_blue::<_, 3>(&values)),
             )
         }
         other => Err(WsiError::DisplayConversion(format!(

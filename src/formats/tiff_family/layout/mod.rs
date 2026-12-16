@@ -10,14 +10,16 @@ use std::path::PathBuf;
 use crate::core::hash::Quickhash1;
 use crate::core::types::{Compression, Dataset, DatasetId, TileRequest};
 use crate::formats::tiff_family::container::{tags, TiffContainer};
-use crate::formats::tiff_family::error::{IfdId, TiffParseError};
+use crate::formats::tiff_family::error::{optional_tag, IfdId, TiffParseError};
 
 pub(crate) mod aperio;
 pub(crate) mod argos;
 mod common;
 pub(crate) mod generic;
 pub(crate) mod huron;
+mod ifd;
 pub(crate) mod leica;
+mod metadata;
 pub(crate) mod ndpi;
 pub(crate) mod ome;
 pub(crate) mod philips;
@@ -305,15 +307,11 @@ fn tiff_data_ranges(
     } else {
         (tags::STRIP_OFFSETS, tags::STRIP_BYTE_COUNTS)
     };
-    let offsets = match container.get_u64_array(ifd_id, offset_tag) {
-        Ok(values) => values,
-        Err(TiffParseError::TagNotFound { .. }) => return Ok(Vec::new()),
-        Err(err) => return Err(err),
+    let Some(offsets) = optional_tag(container.get_u64_array(ifd_id, offset_tag))? else {
+        return Ok(Vec::new());
     };
-    let lengths = match container.get_u64_array(ifd_id, length_tag) {
-        Ok(values) => values,
-        Err(TiffParseError::TagNotFound { .. }) => return Ok(Vec::new()),
-        Err(err) => return Err(err),
+    let Some(lengths) = optional_tag(container.get_u64_array(ifd_id, length_tag))? else {
+        return Ok(Vec::new());
     };
 
     if offsets.len() != lengths.len() {

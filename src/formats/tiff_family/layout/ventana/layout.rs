@@ -19,9 +19,8 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
         properties.insert("openslide.vendor", "ventana");
 
         // Phase 1: Find and parse the iScan element from XMP for vendor properties.
-        let xmp_str = find_xmp_string(container)?;
-        if let Some(ref xmp) = xmp_str {
-            parse_iscan_properties(xmp, &mut properties);
+        if let Some(xmp) = find_xmp_string(container) {
+            parse_iscan_properties(&xmp, &mut properties);
         }
 
         // Phase 2: Classify public associated images and the stitched pyramid.
@@ -30,13 +29,8 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
         let mut associated_sources: HashMap<String, TileSource> = HashMap::new();
 
         for &ifd_id in container.top_ifds() {
-            let width = match container.get_u64(ifd_id, tags::IMAGE_WIDTH) {
-                Ok(v) if v > 0 => v,
-                _ => continue,
-            };
-            let height = match container.get_u64(ifd_id, tags::IMAGE_LENGTH) {
-                Ok(v) if v > 0 => v,
-                _ => continue,
+            let Some((width, height)) = nonzero_dimensions(container, ifd_id) else {
+                continue;
             };
             let desc = container
                 .get_string(ifd_id, tags::IMAGE_DESCRIPTION)
@@ -44,8 +38,7 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
                 .to_ascii_lowercase();
 
             if let Some(name) = classify_associated_image(&desc) {
-                let compression =
-                    compression_from_tag(container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1));
+                let compression = compression_or_none(container, ifd_id);
                 let source = if let (Ok(tile_width), Ok(tile_height)) = (
                     container.get_u32(ifd_id, tags::TILE_WIDTH),
                     container.get_u32(ifd_id, tags::TILE_LENGTH),
@@ -53,44 +46,19 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
                     if tile_width == 0 || tile_height == 0 {
                         continue;
                     }
-                    TileSource::TiledIfd {
-                        ifd_id,
-                        jpeg_tables: container
-                            .get_bytes(ifd_id, tags::JPEG_TABLES)
-                            .ok()
-                            .map(|b| b.to_vec()),
-                        compression,
-                    }
+                    tiled_source(container, ifd_id, compression)
                 } else {
-                    TileSource::Stripped {
-                        ifd_id,
-                        jpeg_tables: container
-                            .get_bytes(ifd_id, tags::JPEG_TABLES)
-                            .ok()
-                            .map(|b| b.to_vec()),
-                        compression,
-                        strip_offsets: container
-                            .get_u64_array(ifd_id, tags::STRIP_OFFSETS)
-                            .map(|values| values.to_vec())
-                            .unwrap_or_default(),
-                        strip_byte_counts: container
-                            .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)
-                            .map(|values| values.to_vec())
-                            .unwrap_or_default(),
-                    }
+                    let tables = jpeg_tables(container, ifd_id);
+                    lenient_stripped_source(container, ifd_id, compression, tables)
                 };
 
                 associated_images.insert(
                     name.clone(),
-                    AssociatedImage {
-                        dimensions: (
-                            u32::try_from(width).unwrap_or(u32::MAX),
-                            u32::try_from(height).unwrap_or(u32::MAX),
-                        ),
-                        sample_type: SampleType::Uint8,
-                        channels: 3,
-                        icc_profile: Vec::new(),
-                    },
+                    AssociatedImage::new(
+                        saturating_dimensions((width, height)),
+                        SampleType::Uint8,
+                        3,
+                    ),
                 );
                 associated_sources.insert(name, source);
                 continue;
@@ -107,20 +75,14 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
                 Ok(v) if v > 0 => v,
                 _ => continue,
             };
-            let compression =
-                compression_from_tag(container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1));
-            let jpeg_tables = container
-                .get_bytes(ifd_id, tags::JPEG_TABLES)
-                .ok()
-                .map(|b| b.to_vec());
             pyramid_ifds.push(VentanaPyramidIfdInfo {
                 ifd_id,
                 width,
                 height,
                 tile_width,
                 tile_height,
-                compression,
-                jpeg_tables,
+                compression: compression_or_none(container, ifd_id),
+                jpeg_tables: jpeg_tables(container, ifd_id),
                 description: desc,
             });
         }

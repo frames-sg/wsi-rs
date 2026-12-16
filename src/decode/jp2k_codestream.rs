@@ -1,5 +1,5 @@
 //! WSI pixel-contract validation using the J2K codec's parser.
-use crate::core::limits::MAX_DECODED_IMAGE_BYTES;
+use crate::core::limits::{ensure_within, MAX_DECODED_IMAGE_BYTES};
 use crate::WsiError;
 
 #[derive(Debug)]
@@ -12,7 +12,7 @@ pub(crate) struct Jp2kCodestreamInfo {
 
 #[cfg(test)]
 pub(crate) fn parse_codestream_header(data: &[u8]) -> Result<Jp2kCodestreamInfo, WsiError> {
-    let view = j2k::J2kView::parse(data).map_err(|e| WsiError::Jp2k(e.to_string()))?;
+    let view = j2k::J2kView::parse(data).map_err(crate::decode::jp2k::codec_error)?;
     codestream_header_from_view(&view)
 }
 
@@ -47,14 +47,7 @@ pub(crate) fn validate_decoded_size(width: u32, height: u32) -> Result<(), WsiEr
         .checked_mul(u64::from(height))
         .and_then(|n| n.checked_mul(3))
         .unwrap_or(u64::MAX);
-    if decoded_bytes > MAX_DECODED_IMAGE_BYTES {
-        return Err(WsiError::ResourceLimit {
-            resource: "decoded JP2K image",
-            requested: decoded_bytes,
-            limit: MAX_DECODED_IMAGE_BYTES,
-        });
-    }
-    Ok(())
+    ensure_within("decoded JP2K image", decoded_bytes, MAX_DECODED_IMAGE_BYTES).map(drop)
 }
 
 /// Three unsigned 8-bit components, whatever extent is decoded.

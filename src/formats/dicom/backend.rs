@@ -25,11 +25,9 @@ impl DicomBackend {
         path: &Path,
         config: BackendOpenConfig,
     ) -> Result<Box<DicomReader>, WsiError> {
-        let key = FileIdentity::from_path(path)?;
-        let slide = match self.probe_cache.take(&key, config) {
-            Some(slide) => slide,
-            None => self.parse_with_config(path, config)?,
-        };
+        let slide = self
+            .probe_cache
+            .take_or_parse(path, config, || DicomSlide::parse_with_config(path, config))?;
         Ok(Box::new(DicomReader { slide }))
     }
 }

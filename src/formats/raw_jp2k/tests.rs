@@ -1,3 +1,4 @@
+use crate::decode::jp2k::{decode_jp2k_to_sample_buffer, Jp2kColorSpace};
 use std::fs;
 
 use tempfile::TempDir;
@@ -205,10 +206,17 @@ fn region_tiles_are_codestream_windows_and_raw_reads_locate_them() {
 
     let whole = decode_jp2k_to_sample_buffer(RGB_CODESTREAM, 16, 12, Jp2kColorSpace::Rgb).unwrap();
     let whole = whole.as_u8().unwrap();
+    let mut shared_payload = None;
     for tile in &level.tiles {
         let request = TileRequest::new(0, 0, 0, tile.col, tile.row);
         let raw = slide.read_raw_compressed_tile(&request).unwrap();
         assert_eq!(raw.data(), RGB_CODESTREAM);
+        let identity = (raw.data().as_ptr(), raw.data().len());
+        if let Some(first) = shared_payload {
+            assert_eq!(first, identity);
+        } else {
+            shared_payload = Some(identity);
+        }
         let region = raw.tile_region();
         let read = slide.read_tile(&request).unwrap();
         assert_eq!((read.width(), read.height()), (region.width, region.height));
@@ -811,5 +819,8 @@ fn reduction_probing_preserves_shorter_component_ladders() {
         overrides.extend_from_slice(&parameters);
     }
     data.splice(end..end, overrides);
-    assert_eq!(jp2k_decodable_reduction_levels(&data).unwrap(), 2);
+    assert_eq!(
+        jp2k_decodable_reduction_levels(j2k::J2kView::parse(&data).unwrap()).unwrap(),
+        2
+    );
 }

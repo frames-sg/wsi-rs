@@ -11,10 +11,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 
+use super::CFB_MAGIC;
 use crate::core::positioned_file::read_exact_at;
 use crate::core::types::ByteRange;
 
-const CFB_MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 const HEADER_LEN: usize = 512;
 const NUM_DIFAT_ENTRIES_IN_HEADER: usize = 109;
 const MAX_REGULAR_SECTOR: u32 = 0xffff_fffa;
@@ -69,7 +69,7 @@ impl<'a> CfbSectorMap<'a> {
     ) -> Result<Self, String> {
         let mut header = [0u8; HEADER_LEN];
         read_at(file, file_len, 0, &mut header)?;
-        if header[0..8] != CFB_MAGIC {
+        if header[0..8] != *CFB_MAGIC {
             return Err("compound file signature is missing".into());
         }
         let sector_shift = match (le_u16(&header, 0x1a), le_u16(&header, 0x1e)) {

@@ -4,7 +4,7 @@ use super::capture::worker_count;
 use wsi_rs_perf::{Engine, DEFAULT_CACHE_BYTES};
 
 use super::worker::{
-    cache_bytes, shim_library_name, target_directory, worker_config, worker_path, BenchInvocation,
+    cache_bytes, release_shim_path, target_directory, worker_config, worker_path, BenchInvocation,
     RAYON_NUM_THREADS_ENV,
 };
 use crate::commands::process::workspace_root;
@@ -18,17 +18,15 @@ struct ProfileRecipes {
 }
 
 pub(in crate::commands) fn profile(args: Vec<String>) -> Result<(), String> {
-    let Some(slide_arg) = args.first() else {
-        return Err("usage: cargo xtask perf-profile <slide-path> [workload-name]".into());
+    let (slide_arg, workload) = match args.as_slice() {
+        [slide] => (slide, None),
+        [slide, workload] => (slide, Some(workload.as_str())),
+        _ => return Err("usage: cargo xtask perf-profile <slide-path> [workload-name]".into()),
     };
-    if args.len() > 2 {
-        return Err("usage: cargo xtask perf-profile <slide-path> [workload-name]".into());
-    }
     let slide = PathBuf::from(slide_arg);
     if !slide.is_file() {
         return Err(format!("profile slide is not a file: {}", slide.display()));
     }
-    let workload = args.get(1).map(String::as_str);
     let label = profile_label(&slide, workload);
     let recipes = profile_recipes(&slide, workload, &label);
 
@@ -49,7 +47,7 @@ fn profile_recipes(slide: &Path, workload: Option<&str>, label: &str) -> Profile
     let target_dir = target_directory().unwrap_or_else(|_| workspace_root().join("target"));
     let invocation = BenchInvocation {
         worker: worker_path(&target_dir),
-        library: target_dir.join("release").join(shim_library_name()),
+        library: release_shim_path(&target_dir),
     };
     let workers = worker_count().unwrap_or(1);
     let mut bench_invocation = worker_config(

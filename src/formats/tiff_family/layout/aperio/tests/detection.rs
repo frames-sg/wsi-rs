@@ -1,10 +1,10 @@
 use super::super::*;
-use super::fixtures::{build_aperio_tiff, SyntheticTag};
+use crate::formats::tiff_family::test_support::{build_tiff, SyntheticTag};
 // ── Detection tests ──────────────────────────────────────────────
 
 #[test]
 fn detect_aperio_svs() {
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),
@@ -20,7 +20,7 @@ fn detect_aperio_svs() {
 #[test]
 fn reject_non_aperio_tiled() {
     // Tiled but ImageDescription doesn't start with "Aperio"
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),
@@ -36,7 +36,7 @@ fn reject_non_aperio_tiled() {
 #[test]
 fn reject_stripped_aperio_description() {
     // Has "Aperio" in description but no TILE_WIDTH tag
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, "Aperio Image Library v1.0"),
@@ -50,7 +50,7 @@ fn reject_stripped_aperio_description() {
 #[test]
 fn reject_no_description() {
     // Tiled but no ImageDescription tag at all
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),

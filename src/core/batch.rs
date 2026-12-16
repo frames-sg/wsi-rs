@@ -1,3 +1,4 @@
+use crate::core::types::TileRequest;
 use crate::error::WsiError;
 use rayon::ThreadPool;
 use std::num::NonZeroUsize;
@@ -23,6 +24,21 @@ pub(crate) fn expect_exact_count<T>(
 pub(crate) fn exactly_one<T>(values: Vec<T>, context: &'static str) -> Result<T, WsiError> {
     let mut values = expect_exact_count(values, 1, context)?;
     Ok(values.pop().expect("length checked above"))
+}
+
+/// Pairs per-tile decode results with their requests in order, naming the
+/// request of the first failing tile.
+pub(crate) fn map_tile_results<T>(
+    results: Vec<Result<T, WsiError>>,
+    reqs: &[TileRequest],
+) -> Result<Vec<T>, WsiError> {
+    results
+        .into_iter()
+        .zip(reqs)
+        .map(|(result, request)| {
+            result.map_err(|error| WsiError::tile_read(request, error.to_string()))
+        })
+        .collect()
 }
 
 /// Counts the threads running [`share_cpu_work`], callers and committed

@@ -1,7 +1,9 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::core::file_identity::FileIdentity;
 use crate::core::registry::BackendOpenConfig;
+use crate::error::WsiError;
 
 /// Single-use bridge from a cache-configured probe to the following open.
 ///
@@ -55,6 +57,21 @@ impl<T> ConfiguredProbeCache<T> {
             slot.take().map(|entry| entry.value)
         } else {
             None
+        }
+    }
+
+    /// The value that a probe of the file at `path` cached under `config`,
+    /// consumed; without one, the value `parse` builds.
+    pub(crate) fn take_or_parse(
+        &self,
+        path: &Path,
+        config: BackendOpenConfig,
+        parse: impl FnOnce() -> Result<T, WsiError>,
+    ) -> Result<Arc<T>, WsiError> {
+        let identity = FileIdentity::from_path(path)?;
+        match self.take(&identity, config) {
+            Some(value) => Ok(value),
+            None => parse().map(Arc::new),
         }
     }
 }

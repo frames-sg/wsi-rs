@@ -11,7 +11,7 @@ use crate::core::limits::{
 use crate::core::types::{
     ByteRange, ColorSpace, Compression, CpuTile, CpuTileData, CpuTileLayout, EncodedCodec,
     EncodedTilePhotometricInterpretation, EncodedUnit, PixelRect, RawCompressedTile, SampleType,
-    StoredFraming, StoredTile, TileLocation,
+    StoredFraming, TileLocation,
 };
 use crate::decode::jp2k::{decode_batch_jp2k, Jp2kDecodeJob};
 use crate::error::WsiError;
@@ -19,25 +19,19 @@ use crate::error::WsiError;
 use super::scene::{EtsScene, EtsTile};
 
 impl EtsScene {
-    pub(super) fn decode_tile(
-        &self,
-        tile: &EtsTile,
-        backend: BackendRequest,
-    ) -> Result<CpuTile, WsiError> {
+    /// Decodes one stored tile on the CPU.
+    pub(super) fn decode_tile(&self, tile: &EtsTile) -> Result<CpuTile, WsiError> {
         crate::core::batch::exactly_one(
-            decode_batch_jp2k(&[self.prepare_tile(tile, backend)?]),
+            decode_batch_jp2k(&[self.prepare_tile(tile)?]),
             "Olympus ETS JP2K decode",
         )?
     }
 
-    pub(super) fn prepare_tile(
-        &self,
-        tile: &EtsTile,
-        backend: BackendRequest,
-    ) -> Result<Jp2kDecodeJob<'static>, WsiError> {
+    /// A CPU decode job that owns the stored tile's codestream.
+    pub(super) fn prepare_tile(&self, tile: &EtsTile) -> Result<Jp2kDecodeJob<'static>, WsiError> {
         Ok(Jp2kDecodeJob {
             data: Cow::Owned(self.read_payload(tile)?),
-            ..self.jp2k_job(&[], backend)
+            ..self.jp2k_job(&[], BackendRequest::Cpu)
         })
     }
 
@@ -113,11 +107,7 @@ impl EtsScene {
         .source_region(region)
         .tile_region(region)
         .build(self.file_len)?;
-        Ok(TileLocation::Stored(StoredTile::new(
-            width,
-            height,
-            vec![unit],
-        )?))
+        TileLocation::stored_unit(width, height, unit)
     }
 
     /// Bits, samples and color of the stored codestreams, for the sample

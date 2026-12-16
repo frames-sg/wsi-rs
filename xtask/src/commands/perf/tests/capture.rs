@@ -1,6 +1,32 @@
 use super::*;
 use serde_json::json;
 
+/// Annotates a run written as JSON, as these tests build it.
+fn annotate_run_context(
+    run: &mut Value,
+    decode_cpu_concurrency: Value,
+    slide: &SlideSpec,
+    workers: usize,
+    engine_order: &[&str],
+    engine_position: usize,
+) -> Result<(), String> {
+    if !run.is_object() {
+        return Err("performance worker JSON must be an object".into());
+    }
+    let mut typed = serde_json::from_value::<CaptureRun>(run.clone())
+        .map_err(|error| format!("invalid test run JSON: {error}"))?;
+    super::annotate_run_context(
+        &mut typed,
+        decode_cpu_concurrency,
+        slide,
+        workers,
+        engine_order,
+        engine_position,
+    )?;
+    *run = serde_json::to_value(typed).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 #[test]
 fn engine_order_alternates_across_repeats_including_the_previous_release() {
     let pair = [CaptureEngine::WsiRs, CaptureEngine::OpenSlide];

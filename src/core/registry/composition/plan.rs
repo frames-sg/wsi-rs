@@ -11,55 +11,36 @@ pub(in crate::core::registry) struct RegionReadPlan<'a> {
 }
 
 impl<'a> RegionReadPlan<'a> {
-    pub(in crate::core::registry) fn integral(
+    /// Plans `request` from its whole-pixel origin, or from `origin_px` when
+    /// given: a fractional origin, whose read keeps tile coverage as alpha.
+    pub(in crate::core::registry) fn new(
         dataset: &'a Dataset,
         request: &RegionRequest,
+        origin_px: Option<(f64, f64)>,
         max_region_pixels: u64,
     ) -> Result<Self, WsiError> {
         let (_, series, level) = validate_region_request(dataset, request)?;
         let (output_width, output_height) = request.size_px;
         check_region_pixel_limit(output_width, output_height, max_region_pixels)?;
-        let hits = level.tile_layout.tiles_for_region(
-            request.origin_px.0,
-            request.origin_px.1,
-            output_width,
-            output_height,
-        );
+        let layout = &level.tile_layout;
+        let hits = match origin_px {
+            Some((x, y)) => layout.tiles_for_fractional_region(x, y, output_width, output_height),
+            None => {
+                let (x, y) = request.origin_px;
+                layout.tiles_for_region(x, y, output_width, output_height)
+            }
+        };
         Ok(Self {
             series,
             hits,
             output_width,
             output_height,
-            preserve_alpha: false,
-        })
-    }
-
-    pub(in crate::core::registry) fn fractional(
-        dataset: &'a Dataset,
-        request: &RegionRequest,
-        origin_px: (f64, f64),
-        max_region_pixels: u64,
-    ) -> Result<Self, WsiError> {
-        let (_, series, level) = validate_region_request(dataset, request)?;
-        let (output_width, output_height) = request.size_px;
-        check_region_pixel_limit(output_width, output_height, max_region_pixels)?;
-        let hits = level.tile_layout.tiles_for_fractional_region(
-            origin_px.0,
-            origin_px.1,
-            output_width,
-            output_height,
-        );
-        Ok(Self {
-            series,
-            hits,
-            output_width,
-            output_height,
-            preserve_alpha: true,
+            preserve_alpha: origin_px.is_some(),
         })
     }
 }
 
-pub(crate) fn check_region_pixel_limit(
+fn check_region_pixel_limit(
     width: u32,
     height: u32,
     max_region_pixels: u64,

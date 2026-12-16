@@ -221,6 +221,60 @@ fn interpret_picks_largest_ifd_when_area_overflows_u64() {
 }
 
 #[test]
+fn interpret_saturates_bounds_of_out_of_range_scene_geometry() {
+    // A 2^63-pixel level 0 under a one-unit view makes every scene offset an
+    // astronomic pixel count: the first scene's right edge lies past i64::MAX
+    // and the two scenes are more than i64::MAX apart.
+    let xml = r#"<scn xmlns="http://www.leica-microsystems.com/scn/2010/10/01">
+        <collection sizeX="1000" sizeY="1000">
+            <image>
+                <dimension ifd="0" sizeX="9223372036854775808" sizeY="9223372036854775808" r="0"/>
+                <view sizeX="1" sizeY="1" offsetX="1" offsetY="1"/>
+            </image>
+            <image>
+                <dimension ifd="1" sizeX="64" sizeY="64" r="0"/>
+                <view sizeX="64" sizeY="64" offsetX="-1" offsetY="-1"/>
+            </image>
+        </collection>
+    </scn>"#;
+    let tiled = || {
+        vec![
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_LENGTH, 256),
+        ]
+    };
+    let mut first = tiled();
+    first.push(SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, xml));
+    let file = build_tiff(&[first, tiled()]);
+
+    let container = TiffContainer::open(file.path()).unwrap();
+    let layout = LeicaInterpreter.interpret(&container).unwrap();
+
+    let properties = &layout.dataset.properties;
+    let max = i64::MAX.to_string();
+    let min = i64::MIN.to_string();
+    for axis in ["x", "y"] {
+        assert_eq!(
+            properties.get(&format!("openslide.region[0].{axis}")),
+            Some(max.as_str())
+        );
+        assert_eq!(
+            properties.get(&format!("openslide.region[1].{axis}")),
+            Some(min.as_str())
+        );
+        assert_eq!(
+            properties.get(&format!("openslide.bounds-{axis}")),
+            Some(min.as_str())
+        );
+    }
+    assert_eq!(properties.get("openslide.bounds-width"), Some(max.as_str()));
+    assert_eq!(
+        properties.get("openslide.bounds-height"),
+        Some(max.as_str())
+    );
+}
+
+#[test]
 fn interpret_rejects_invalid_xml_structure_and_ifd_references() {
     for (description, expected) in [
         ("<scn/>", "no <collection>"),
@@ -316,6 +370,43 @@ fn parse_dimension_extracts_resolution_index() {
     assert_eq!(parsed.r, 3);
     assert_eq!(parsed.z, 0);
     assert_eq!(parsed.c, 2);
+}
+
+#[test]
+fn dimension_and_view_numbers_that_do_not_parse_read_as_zero() {
+    let dimension = |attributes: &str| {
+        let node = xml::parse_xml(&format!("<dimension {attributes}/>")).unwrap();
+        LeicaInterpreter.parse_dimension(&node).unwrap()
+    };
+
+    let parsed = dimension(r#"ifd="1" sizeX="10" sizeY="20" r="x" c="-1""#).unwrap();
+    assert_eq!(
+        (parsed.width, parsed.height, parsed.r, parsed.z, parsed.c),
+        (10, 20, 0, 0, 0)
+    );
+    assert!(dimension(r#"ifd="1" sizeX="wide" sizeY="20""#).is_none());
+    assert!(dimension(r#"ifd="1" sizeX="10""#).is_none());
+    assert!(dimension(r#"sizeX="10" sizeY="20""#).is_none());
+
+    let image = xml::parse_xml(
+        r#"<image name="scene"><creationDate>2020-01-02</creationDate><device model="SCN400" version="1.5"/><scanSettings><objectiveSettings><objective>20</objective></objectiveSettings><illuminationSettings><numericalAperture>0.4</numericalAperture><illuminationSource>brightfield</illuminationSource></illuminationSettings><channelSettings><channel index="one" name="skipped"/><channel index="1" name="kept"/></channelSettings></scanSettings><dimension ifd="0" sizeX="10" sizeY="10"/><view sizeX="10" sizeY="10" offsetX="left" offsetY="-5"/></image>"#,
+    )
+    .unwrap();
+    let parsed = LeicaInterpreter
+        .parse_image_info(&image, (20, 20))
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed.view_offset, (0, -5));
+    assert_eq!(parsed.name.as_deref(), Some("scene"));
+    assert_eq!(parsed.creation_date.as_deref(), Some("2020-01-02"));
+    assert_eq!(parsed.device_model.as_deref(), Some("SCN400"));
+    assert_eq!(parsed.device_version.as_deref(), Some("1.5"));
+    assert_eq!(parsed.objective.as_deref(), Some("20"));
+    assert_eq!(parsed.numerical_aperture.as_deref(), Some("0.4"));
+    assert_eq!(parsed.illumination_source.as_deref(), Some("brightfield"));
+    assert_eq!(parsed.channels.len(), 1);
+    assert_eq!(parsed.channels[0].index, 1);
+    assert_eq!(parsed.channels[0].info.name.as_deref(), Some("kept"));
 }
 
 #[test]
@@ -616,6 +707,13 @@ fn parse_rgb_hex_accepts_six_hex_digits_with_or_without_hash() {
     assert_eq!(parse_rgb_hex("00ff7f"), Some([0, 255, 127]));
     assert_eq!(parse_rgb_hex("#fff"), None);
     assert_eq!(parse_rgb_hex("#gg0000"), None);
+}
+
+#[test]
+fn parse_rgb_hex_rejects_six_bytes_that_split_a_character() {
+    // Six bytes whose second pair starts inside the two-byte character.
+    assert_eq!(parse_rgb_hex("a\u{e9}123"), None);
+    assert_eq!(parse_rgb_hex("#a\u{e9}123"), None);
 }
 
 #[test]

@@ -11,11 +11,11 @@ use crate::core::types::*;
 use crate::decode::jpeg::{decode_standalone_jpeg, jpeg_dimensions};
 use crate::error::WsiError;
 use crate::formats::companion_path::resolve_companion_file;
+use crate::formats::hamamatsu_vms::key_file_properties;
 use crate::formats::ini::{parse_ini_file_with_budget, ParsedIni};
-use crate::properties::Properties;
 use ngr::Ngr;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const GROUP: &str = "Uncompressed Virtual Microscope Specimen";
 
@@ -53,10 +53,8 @@ impl ConfiguredFormatProbe for HamamatsuVmuBackend {
 }
 impl DatasetReader for HamamatsuVmuBackend {
     fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        Ok(Box::new(VmuReader::open(
-            path,
-            BackendOpenConfig::deterministic(),
-        )?))
+        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
+        Ok(reader)
     }
 }
 impl ConfiguredDatasetReader for HamamatsuVmuBackend {
@@ -71,6 +69,7 @@ impl ConfiguredDatasetReader for HamamatsuVmuBackend {
 
 struct VmuReader {
     dataset: Dataset,
+    source_dependencies: Vec<PathBuf>,
     levels: [Ngr; 2],
     macro_bytes: Option<Vec<u8>>,
     encoded_limit: u64,
@@ -134,9 +133,16 @@ impl VmuReader {
             .finish()
             .ok_or_else(|| WsiError::invalid_slide(path, "VMU quickhash unavailable"))?;
         let id = dataset_id_from_quickhash(path, &hash, "VMU quickhash")?;
-        let properties = properties(&group, &levels[0], hash);
+        let properties = key_file_properties(
+            &group,
+            hash,
+            (u64::from(levels[0].width), u64::from(levels[0].height)),
+        );
         let mut associated_images = HashMap::new();
-        let macro_bytes = load_macro(path, root, &group, budget.as_ref())?.map(|image| {
+        let macro_image = load_macro(path, root, &group, budget.as_ref())?;
+        let mut source_dependencies = vec![image, map];
+        source_dependencies.extend(macro_image.iter().map(|image| image.path.clone()));
+        let macro_bytes = macro_image.map(|image| {
             associated_images.insert("macro".into(), image.info);
             image.bytes
         });
@@ -163,6 +169,7 @@ impl VmuReader {
         };
         Ok(Self {
             dataset,
+            source_dependencies,
             levels,
             macro_bytes,
             encoded_limit: config.limits.encoded_unit_bytes(),
@@ -222,35 +229,8 @@ fn image_coordinates(path: &Path, key: &str) -> Result<(u32, u32, u32), WsiError
     }
 }
 
-fn properties(group: &HashMap<String, String>, base: &Ngr, hash: String) -> Properties {
-    let mut properties = Properties::new();
-    properties.insert("openslide.vendor", "hamamatsu");
-    properties.insert("openslide.quickhash-1", hash);
-    for (key, value) in group {
-        properties.insert(format!("hamamatsu.{key}"), value.clone());
-    }
-    if let Some(lens) = group.get("SourceLens") {
-        properties.insert("openslide.objective-power", lens.clone());
-    }
-    for (key, output, pixels) in [
-        ("PhysicalWidth", "openslide.mpp-x", base.width),
-        ("PhysicalHeight", "openslide.mpp-y", base.height),
-    ] {
-        if let Some(nm) = group
-            .get(key)
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|n| *n > 0)
-        {
-            properties.insert(
-                output,
-                (nm as f64 / (1000.0 * f64::from(pixels))).to_string(),
-            );
-        }
-    }
-    properties
-}
-
 struct MacroImage {
+    path: PathBuf,
     bytes: Vec<u8>,
     info: AssociatedImage,
 }
@@ -282,12 +262,19 @@ fn load_macro(
         channels: 3,
         icc_profile: Vec::new(),
     };
-    Ok(Some(MacroImage { bytes, info }))
+    Ok(Some(MacroImage {
+        path: macro_path,
+        bytes,
+        info,
+    }))
 }
 
 impl SlideReader for VmuReader {
     fn dataset(&self) -> &Dataset {
         &self.dataset
+    }
+    fn source_dependencies(&self) -> Vec<PathBuf> {
+        self.source_dependencies.clone()
     }
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
         self.resolve(req)?.read_tile(req, self.encoded_limit)

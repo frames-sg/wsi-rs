@@ -39,14 +39,15 @@ pub(super) fn run_program(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Result<(), String> {
-    let display = program.to_string_lossy();
-    eprintln!("+ {} {}", display, args.join(" "));
-    let mut command = Command::new(&program);
-    command.args(args);
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    run_status(&mut command)
+    run_status(&mut echoed_command(&program, args, envs))
+}
+
+/// Echoes `program args` to stderr and returns the command with `envs` set.
+fn echoed_command(program: &OsStr, args: &[&str], envs: &[(&str, &str)]) -> Command {
+    eprintln!("+ {} {}", program.to_string_lossy(), args.join(" "));
+    let mut command = Command::new(program);
+    command.args(args).envs(envs.iter().copied());
+    command
 }
 
 /// Run `program` without echoing it first. Its arguments may be paths that
@@ -73,14 +74,9 @@ pub(super) fn run_program_capture(
     envs: &[(&str, &str)],
 ) -> Result<String, String> {
     let display = program.to_string_lossy();
-    eprintln!("+ {} {}", display, args.join(" "));
-    let mut command = Command::new(&program);
-    command.args(args);
+    let mut command = echoed_command(&program, args, envs);
     // Capture API text on stdout while keeping build progress visible in CI.
     command.stderr(Stdio::inherit());
-    for (key, value) in envs {
-        command.env(key, value);
-    }
     let output = command
         .output()
         .map_err(|err| format!("failed to start `{}`: {err}", display))?;

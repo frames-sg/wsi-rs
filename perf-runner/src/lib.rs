@@ -4,7 +4,7 @@ mod workload;
 
 pub use config::{Engine, WorkerConfig, DEFAULT_CACHE_BYTES, PINNED_OPENSLIDE_VERSION};
 pub use runner::{
-    compare_pixels, run, sha256_file, LevelResult, PixelComparison, WorkerResult,
+    canonical_file, compare_pixels, run, sha256_file, PixelComparison, WorkerResult,
     WorkloadPixelComparison, WorkloadResult, WORKER_SCHEMA_VERSION,
 };
 pub use workload::{

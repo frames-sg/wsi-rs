@@ -109,6 +109,44 @@ fn unknown_type_id_skipped() {
 }
 
 #[test]
+fn tag_payload_over_the_per_tag_cap_is_a_resource_limit() {
+    const PER_TAG_CAP: u64 = 16 * 1024 * 1024;
+    // Each tag declares 20 MB: an index tag and a metadata tag.
+    for (tag, tiff_type, count, resource) in [
+        (tags::TILE_OFFSETS, 4, 5_000_000, "tile/frame index"),
+        (
+            tags::IMAGE_DESCRIPTION,
+            2,
+            20_000_000,
+            "individual metadata value",
+        ),
+    ] {
+        let data = make_classic_tiff_single(
+            Endian::Little,
+            &[SyntheticEntry {
+                tag,
+                tiff_type,
+                count,
+                inline_data: None,
+                out_of_line_data: Some(Vec::new()),
+            }],
+        );
+        let tmp = write_tiff_tempfile(&data);
+        match TiffContainer::open(tmp.path()).unwrap_err() {
+            TiffParseError::ResourceLimit {
+                resource: actual,
+                requested,
+                limit,
+            } => assert_eq!(
+                (actual, requested, limit),
+                (resource, 20_000_000, PER_TAG_CAP)
+            ),
+            other => panic!("expected ResourceLimit, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn ndpi_detection_via_tag_65420() {
     // NDPI uses 8-byte next-IFD pointers, so we manually construct the data.
     let mut ndpi_data = Vec::new();

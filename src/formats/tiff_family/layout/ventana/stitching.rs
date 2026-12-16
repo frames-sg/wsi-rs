@@ -1,4 +1,5 @@
 use super::super::common::MAX_IRREGULAR_TILES_PER_LEVEL;
+use super::super::metadata::parsed_attr;
 use super::*;
 
 fn finite_xml_f64(
@@ -24,6 +25,41 @@ fn finite_f64_to_i64(value: f64, attribute: &str) -> Result<i64, TiffParseError>
         )));
     }
     Ok(value as i64)
+}
+
+/// Confidence-weighted sum of the tile-joint overlaps along one axis.
+#[derive(Default)]
+struct WeightedOverlap {
+    offset: f64,
+    weight: i64,
+}
+
+impl WeightedOverlap {
+    fn add(&mut self, axis: &str, confidence: i64, overlap: f64) -> Result<(), TiffParseError> {
+        let weighted = confidence as f64 * (-overlap);
+        self.offset += weighted;
+        if !weighted.is_finite() || !self.offset.is_finite() {
+            return Err(TiffParseError::Structure(format!(
+                "Ventana BIF: Confidence-weighted {axis} overlap is out of range"
+            )));
+        }
+        self.weight = self.weight.checked_add(confidence).ok_or_else(|| {
+            TiffParseError::Structure(format!(
+                "Ventana BIF: aggregate {axis} Confidence overflows"
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Distance between neighboring tiles: the tile size less the mean
+    /// overlap, or the tile size when no joint carries weight.
+    fn tile_advance(&self, tile_size: i64) -> f64 {
+        if self.weight > 0 {
+            tile_size as f64 + self.offset / self.weight as f64
+        } else {
+            tile_size as f64
+        }
+    }
 }
 
 // ── Level 0 XML parsing ────────────────────────────────────────────
@@ -85,29 +121,19 @@ pub(super) fn parse_level0_xml(
 
     let mut areas = Vec::new();
     let mut tiles = Vec::new();
-    let mut total_offset_x: f64 = 0.0;
-    let mut total_offset_y: f64 = 0.0;
-    let mut total_x_weight: i64 = 0;
-    let mut total_y_weight: i64 = 0;
+    let mut overlap_x = WeightedOverlap::default();
+    let mut overlap_y = WeightedOverlap::default();
     let mut total_tile_count = 0u64;
+    // Integer attributes that are absent or do not parse read as zero.
+    let int_attr = |node: &xml::XmlNode, name| parsed_attr::<i64>(node, name).unwrap_or(0);
     for (idx, info) in image_infos.into_iter().enumerate() {
-        let aoi_scanned: i64 = info
-            .attr("AOIScanned")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        if aoi_scanned == 0 {
+        if int_attr(info, "AOIScanned") == 0 {
             continue;
         }
         let aoi = origin_infos.get(idx).copied();
 
-        let num_cols: i64 = info
-            .attr("NumCols")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let num_rows: i64 = info
-            .attr("NumRows")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let num_cols = int_attr(info, "NumCols");
+        let num_rows = int_attr(info, "NumRows");
         let area_tile_count = checked_ventana_tile_grid(num_cols, num_rows)?;
         total_tile_count = total_tile_count
             .checked_add(area_tile_count)
@@ -123,19 +149,10 @@ pub(super) fn parse_level0_xml(
         let pos_y = finite_xml_f64(info, "Pos-Y", 0.0)?;
         let area_x = finite_f64_to_i64(pos_x, "Pos-X")?;
         let area_y = finite_f64_to_i64(pos_y, "Pos-Y")?;
-        let image_width: i64 = info.attr("Width").and_then(|s| s.parse().ok()).unwrap_or(0);
-        let image_height: i64 = info
-            .attr("Height")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let start_col_x: i64 = aoi
-            .and_then(|node| node.attr("OriginX"))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let start_row_y: i64 = aoi
-            .and_then(|node| node.attr("OriginY"))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let image_width = int_attr(info, "Width");
+        let image_height = int_attr(info, "Height");
+        let start_col_x = aoi.map_or(0, |node| int_attr(node, "OriginX"));
+        let start_row_y = aoi.map_or(0, |node| int_attr(node, "OriginY"));
         if start_col_x % tile_width != 0 || start_row_y % tile_height != 0 {
             return Err(TiffParseError::Structure(format!(
                 "Ventana BIF: area origin not divisible by tile size: {} % {}, {} % {}",
@@ -153,45 +170,20 @@ pub(super) fn parse_level0_xml(
 
         // Accumulate joint offsets for tile advance computation.
         for joint_info in info.find_all("TileJointInfo") {
-            let overlap_x = finite_xml_f64(joint_info, "OverlapX", 0.0)?;
-            let overlap_y = finite_xml_f64(joint_info, "OverlapY", 0.0)?;
-            let confidence: i64 = joint_info
-                .attr("Confidence")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let joint_overlap_x = finite_xml_f64(joint_info, "OverlapX", 0.0)?;
+            let joint_overlap_y = finite_xml_f64(joint_info, "OverlapY", 0.0)?;
+            let confidence = int_attr(joint_info, "Confidence");
             if confidence < 0 {
                 return Err(TiffParseError::Structure(
                     "Ventana BIF: Confidence must be non-negative".into(),
                 ));
             }
-            let direction = joint_info.attr("Direction").unwrap_or("");
-
-            if direction == "UP" {
-                let weighted = confidence as f64 * (-overlap_y);
-                total_offset_y += weighted;
-                if !weighted.is_finite() || !total_offset_y.is_finite() {
-                    return Err(TiffParseError::Structure(
-                        "Ventana BIF: Confidence-weighted Y overlap is out of range".into(),
-                    ));
-                }
-                total_y_weight = total_y_weight.checked_add(confidence).ok_or_else(|| {
-                    TiffParseError::Structure(
-                        "Ventana BIF: aggregate Y Confidence overflows".into(),
-                    )
-                })?;
+            // Only an UP joint moves rows; every other direction counts
+            // toward the column advance.
+            if joint_info.attr("Direction") == Some("UP") {
+                overlap_y.add("Y", confidence, joint_overlap_y)?;
             } else {
-                let weighted = confidence as f64 * (-overlap_x);
-                total_offset_x += weighted;
-                if !weighted.is_finite() || !total_offset_x.is_finite() {
-                    return Err(TiffParseError::Structure(
-                        "Ventana BIF: Confidence-weighted X overlap is out of range".into(),
-                    ));
-                }
-                total_x_weight = total_x_weight.checked_add(confidence).ok_or_else(|| {
-                    TiffParseError::Structure(
-                        "Ventana BIF: aggregate X Confidence overflows".into(),
-                    )
-                })?;
+                overlap_x.add("X", confidence, joint_overlap_x)?;
             }
         }
 
@@ -241,16 +233,8 @@ pub(super) fn parse_level0_xml(
         }
     }
 
-    let tile_advance_x = if total_x_weight > 0 {
-        tile_width as f64 + total_offset_x / total_x_weight as f64
-    } else {
-        tile_width as f64
-    };
-    let tile_advance_y = if total_y_weight > 0 {
-        tile_height as f64 + total_offset_y / total_y_weight as f64
-    } else {
-        tile_height as f64
-    };
+    let tile_advance_x = overlap_x.tile_advance(tile_width);
+    let tile_advance_y = overlap_y.tile_advance(tile_height);
     if !tile_advance_x.is_finite()
         || !tile_advance_y.is_finite()
         || tile_advance_x <= 0.0
@@ -329,10 +313,10 @@ fn parse_area_tile_positions(
     let mut seed_tile = None;
 
     for joint_info in info.find_all("TileJointInfo") {
-        let Some(tile1) = joint_info.attr("Tile1").and_then(|s| s.parse::<i64>().ok()) else {
+        let Some(tile1) = parsed_attr::<i64>(joint_info, "Tile1") else {
             continue;
         };
-        let Some(tile2) = joint_info.attr("Tile2").and_then(|s| s.parse::<i64>().ok()) else {
+        let Some(tile2) = parsed_attr::<i64>(joint_info, "Tile2") else {
             continue;
         };
         if tile1 <= 0 || tile2 <= 0 || tile1 > tile_count || tile2 > tile_count {
@@ -340,16 +324,13 @@ fn parse_area_tile_positions(
         }
         seed_tile.get_or_insert(tile1);
 
-        let overlap_x = joint_info
-            .attr("OverlapX")
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|value| value.is_finite())
-            .unwrap_or(0.0);
-        let overlap_y = joint_info
-            .attr("OverlapY")
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|value| value.is_finite())
-            .unwrap_or(0.0);
+        let finite_or_zero = |name| {
+            parsed_attr::<f64>(joint_info, name)
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0)
+        };
+        let overlap_x = finite_or_zero("OverlapX");
+        let overlap_y = finite_or_zero("OverlapY");
         let Some((dx, dy)) = joint_delta(
             joint_info.attr("Direction").unwrap_or(""),
             tile_width,

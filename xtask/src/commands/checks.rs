@@ -679,37 +679,10 @@ pub(super) fn deps() -> Result<(), String> {
 }
 
 pub(super) fn api_check() -> Result<(), String> {
-    check_public_api_snapshot_for(
-        PUBLIC_API_SNAPSHOT_PATH,
-        &["public-api", "-p", "wsi-rs", "-sss", "--color", "never"],
-    )?;
-    check_public_api_snapshot_for(
-        PUBLIC_API_CUDA_SNAPSHOT_PATH,
-        &[
-            "public-api",
-            "-p",
-            "wsi-rs",
-            "--features",
-            "cuda",
-            "-sss",
-            "--color",
-            "never",
-        ],
-    )?;
+    check_public_api_snapshot_for(PUBLIC_API_SNAPSHOT_PATH, None)?;
+    check_public_api_snapshot_for(PUBLIC_API_CUDA_SNAPSHOT_PATH, Some("cuda"))?;
     if cfg!(target_os = "macos") {
-        check_public_api_snapshot_for(
-            PUBLIC_API_METAL_SNAPSHOT_PATH,
-            &[
-                "public-api",
-                "-p",
-                "wsi-rs",
-                "--features",
-                "metal",
-                "-sss",
-                "--color",
-                "never",
-            ],
-        )?;
+        check_public_api_snapshot_for(PUBLIC_API_METAL_SNAPSHOT_PATH, Some("metal"))?;
     }
     run_semver_check()
 }
@@ -841,8 +814,15 @@ fn performance_preflight() -> Result<(), String> {
     super::perf::compare(vec![previous, current])
 }
 
-fn check_public_api_snapshot_for(snapshot_path: &str, args: &[&str]) -> Result<(), String> {
-    let rustup_args = pinned_nightly_cargo_args(args);
+/// Compares the snapshot with the public API of `wsi-rs` built with
+/// `feature`, or with its default features.
+fn check_public_api_snapshot_for(snapshot_path: &str, feature: Option<&str>) -> Result<(), String> {
+    let mut args = vec!["public-api", "-p", "wsi-rs"];
+    if let Some(feature) = feature {
+        args.extend(["--features", feature]);
+    }
+    args.extend(["-sss", "--color", "never"]);
+    let rustup_args = pinned_nightly_cargo_args(&args);
     let actual = run_program_capture(OsString::from("rustup"), &rustup_args, &[]).map_err(|err| {
         format!(
             "{err}\n`cargo xtask api-check` requires cargo-public-api; install it with `cargo install cargo-public-api` if the command is unavailable"

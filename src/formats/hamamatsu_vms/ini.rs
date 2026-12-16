@@ -9,9 +9,9 @@ pub(super) const KEY_NUM_JPEG_COLS: &str = "NoJpegColumns";
 pub(super) const KEY_NUM_JPEG_ROWS: &str = "NoJpegRows";
 pub(super) const KEY_OPTIMISATION_FILE: &str = "OptimisationFile";
 pub(super) const KEY_MACRO_IMAGE: &str = "MacroImage";
-pub(super) const KEY_PHYSICAL_WIDTH: &str = "PhysicalWidth";
-pub(super) const KEY_PHYSICAL_HEIGHT: &str = "PhysicalHeight";
-pub(super) const KEY_SOURCE_LENS: &str = "SourceLens";
+const KEY_PHYSICAL_WIDTH: &str = "PhysicalWidth";
+const KEY_PHYSICAL_HEIGHT: &str = "PhysicalHeight";
+const KEY_SOURCE_LENS: &str = "SourceLens";
 const KEY_FILE_MAX_SIZE: u64 = 64 << 10;
 
 pub(super) fn parse_vms_ini_with_budget(
@@ -25,6 +25,42 @@ pub(super) fn parse_vms_ini_with_budget(
         false,
         budget,
     )
+}
+
+/// Properties that both Hamamatsu key-file formats, VMS and VMU, report:
+/// every key of the specimen group, the objective power from `SourceLens`,
+/// and microns per pixel from the physical size in nanometers over the base
+/// level's `base_dimensions` in pixels.
+pub(in crate::formats) fn key_file_properties(
+    group: &HashMap<String, String>,
+    quickhash: String,
+    base_dimensions: (u64, u64),
+) -> Properties {
+    let mut properties = Properties::new();
+    properties.insert("openslide.vendor", "hamamatsu");
+    properties.insert("openslide.quickhash-1", quickhash);
+    for (key, value) in group {
+        properties.insert(format!("hamamatsu.{key}"), value.clone());
+    }
+    if let Some(source_lens) = group.get(KEY_SOURCE_LENS) {
+        properties.insert("openslide.objective-power", source_lens.clone());
+    }
+    for (key, property, pixels) in [
+        (KEY_PHYSICAL_WIDTH, "openslide.mpp-x", base_dimensions.0),
+        (KEY_PHYSICAL_HEIGHT, "openslide.mpp-y", base_dimensions.1),
+    ] {
+        let nanometers = group
+            .get(key)
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0);
+        if let Some(nanometers) = nanometers {
+            properties.insert(
+                property,
+                (nanometers as f64 / (1000.0 * pixels as f64)).to_string(),
+            );
+        }
+    }
+    properties
 }
 
 pub(super) fn parse_u32(

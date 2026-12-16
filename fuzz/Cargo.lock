@@ -478,7 +478,8 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "j2k"
 version = "0.14.0"
-source = "git+https://github.com/frames-sg/j2k?branch=main#0c61cb298a66b94c8536db5e2220cce4d8112200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "505afd1045f2cc7b7570789a435978d5a059773ac3a2868876e330185c9daeb2"
 dependencies = [
  "j2k-core",
  "j2k-native",
@@ -491,7 +492,8 @@ dependencies = [
 [[package]]
 name = "j2k-codec-math"
 version = "0.14.0"
-source = "git+https://github.com/frames-sg/j2k?branch=main#0c61cb298a66b94c8536db5e2220cce4d8112200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fca2353bc4e3e990c7f749491d132095d9475fa2bb2227a4aecd62441494323"
 dependencies = [
  "j2k-types",
 ]
@@ -499,7 +501,8 @@ dependencies = [
 [[package]]
 name = "j2k-core"
 version = "0.14.0"
-source = "git+https://github.com/frames-sg/j2k?branch=main#0c61cb298a66b94c8536db5e2220cce4d8112200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc87cbba1b8db392e32554cf48ca9bdb24f6d4eca6a4ee7c96515b1b022adb08"
 dependencies = [
  "libc",
  "thiserror",
@@ -509,7 +512,8 @@ dependencies = [
 [[package]]
 name = "j2k-jpeg"
 version = "0.14.0"
-source = "git+https://github.com/frames-sg/j2k?branch=main#0c61cb298a66b94c8536db5e2220cce4d8112200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51514617bb0cc7fc25fce534e864084f8ba5d7f597e567903e1b541bd8352564"
 dependencies = [
  "fearless_simd",
  "j2k-codec-math",
@@ -523,7 +527,8 @@ dependencies = [
 [[package]]
 name = "j2k-native"
 version = "0.14.0"
-source = "git+https://github.com/frames-sg/j2k?branch=main#0c61cb298a66b94c8536db5e2220cce4d8112200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5dd69d012d7ec6040f7b8b6b783f8a1239a5575a155ee7941eea5185ead39a37"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -537,12 +542,14 @@ dependencies = [
 [[package]]
 name = "j2k-profile"
 version = "0.14.0"
-source = "git+https://github.com/frames-sg/j2k?branch=main#0c61cb298a66b94c8536db5e2220cce4d8112200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0d6fe6c9e6ea9ca7fd3425fcc8fca7d4facb46c5517a29070828879ee83f05a"
 
 [[package]]
 name = "j2k-tilecodec"
 version = "0.14.0"
-source = "git+https://github.com/frames-sg/j2k?branch=main#0c61cb298a66b94c8536db5e2220cce4d8112200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "433377af3ec8d21d3097c5a23ec1b92502ba75e8f1a35e9f2f0bd44773281655"
 dependencies = [
  "flate2",
  "j2k-core",
@@ -554,7 +561,8 @@ dependencies = [
 [[package]]
 name = "j2k-types"
 version = "0.14.0"
-source = "git+https://github.com/frames-sg/j2k?branch=main#0c61cb298a66b94c8536db5e2220cce4d8112200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b15b058e26501024f6b593100165c86b3af4c19af9fc7383e67310aad412cd1"
 
 [[package]]
 name = "jiff"
@@ -631,8 +639,9 @@ dependencies = [
 
 [[package]]
 name = "jxr"
-version = "0.5.2"
-source = "git+https://github.com/frames-sg/jxr?branch=main#213d7690d717f8def7d8630b04337a09161a6d33"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e679c4f5499f4b02558daa128a79aa64e6808136fd3fc80fa8803afd1684532"
 dependencies = [
  "jxr-core",
  "jxr-native",
@@ -643,7 +652,8 @@ dependencies = [
 [[package]]
 name = "jxr-core"
 version = "0.5.1"
-source = "git+https://github.com/frames-sg/jxr?branch=main#213d7690d717f8def7d8630b04337a09161a6d33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebbbaa060c5cc23ae03b32d24aeeaf9fe2ed96da319c6f74f8454f249c29845"
 dependencies = [
  "j2k-core",
 ]
@@ -651,12 +661,14 @@ dependencies = [
 [[package]]
 name = "jxr-math"
 version = "0.2.1"
-source = "git+https://github.com/frames-sg/jxr?branch=main#213d7690d717f8def7d8630b04337a09161a6d33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b24234c8ebcf37523036973859f2cf7cbb931a654ff1d24fcb72e30e1ff0591a"
 
 [[package]]
 name = "jxr-native"
-version = "0.5.2"
-source = "git+https://github.com/frames-sg/jxr?branch=main#213d7690d717f8def7d8630b04337a09161a6d33"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ccef39b5547cc60b84be2082d88747f23b44b4cfeb3ebb2ad16a46ba28a0170"
 dependencies = [
  "fearless_simd",
  "jxr-core",
@@ -767,9 +779,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -921,9 +933,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

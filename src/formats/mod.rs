@@ -1,3 +1,4 @@
+mod caches;
 pub(crate) mod companion_path;
 mod composition;
 pub(crate) mod dicom;

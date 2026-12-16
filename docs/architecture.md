@@ -210,16 +210,16 @@ their stage positions and keeps channels and Z planes.
 **Raw JPEG 2000** files have one image. Each wavelet resolution becomes a level with a downsample of
 2, 4, 8 and so on, decoded at that resolution rather than by shrinking the full image. A level with
 a side over 4096 pixels is read as virtual 1024×1024 tiles, each a region decode of the codestream,
-so the decoded-image limit applies per tile. A batch decodes its tiles serially side by side, which
-lets J2K decode Tier-1 in bands as the inverse DWT reads them. Smaller levels decode whole. Metal
-decodes tiles at reductions up to 3 as regions sharing the codestream's bytes, in the usual windows;
-deeper reductions return `WsiError::Unsupported`. CUDA needs the full resolution as one tile. A raw
-read of a full-resolution tile returns the whole codestream with `tile_region` set; reduced
-resolutions have no raw read and no byte location.
+so the decoded-image limit applies per tile. The reader retains one prepared J2K source. CPU and
+Metal reads send their source rectangles and wavelet reductions to the codec, and the reader
+restores request order when the codec groups tiles by output shape. Smaller levels decode whole.
+Metal accepts reductions up to 3; deeper reductions return `WsiError::Unsupported`. CUDA needs the
+full resolution as one tile. A raw read of a full-resolution tile returns the whole codestream with
+`tile_region` set; reduced resolutions have no raw read and no byte location.
 
-**`.svcache`** files hold every level of a slide's default plane already decoded and
-zstd-compressed, with its associated images. `SvcachePolicy` decides whether `Slide::open` uses one,
-and `src/bin/svcache.rs` builds them.
+**`.svcache`** files hold every level of every plane of a slide already decoded and
+zstd-compressed, with its associated images and display metadata. `SvcachePolicy` decides whether
+`Slide::open` uses one, and `src/bin/svcache.rs` builds them.
 
 ## OpenSlide Shim
 

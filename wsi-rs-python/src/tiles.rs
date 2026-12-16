@@ -29,9 +29,9 @@ pub(super) struct CompressedTile {
 
 impl CompressedTile {
     pub(super) fn new(
-        py: Python<'_>,
-        tile: RawCompressedTile,
+        tile: &RawCompressedTile,
         coords: (i64, i64),
+        data: Py<PyBytes>,
     ) -> PyResult<Self> {
         let color_transform = match (tile.compression(), tile.photometric_interpretation()) {
             (Compression::Jpeg, Photometric::Rgb) => "none",
@@ -40,7 +40,7 @@ impl CompressedTile {
         };
         let region = tile.tile_region();
         Ok(Self {
-            data: PyBytes::new(py, tile.data()).unbind(),
+            data,
             coords,
             width: tile.width(),
             height: tile.height(),
@@ -52,6 +52,28 @@ impl CompressedTile {
             color_transform,
             tile_region: (region.x, region.y, region.width, region.height),
         })
+    }
+}
+
+/// One Python byte owner retained for the batch's first Rust payload. Raw
+/// JPEG 2000 windows all share that source allocation; ordinary format tiles
+/// have distinct addresses and retain their established independent objects.
+#[derive(Default)]
+pub(super) struct SharedPayloadCache {
+    first: Option<((usize, usize), Py<PyBytes>)>,
+}
+
+impl SharedPayloadCache {
+    pub(super) fn bytes_for(&mut self, py: Python<'_>, tile: &RawCompressedTile) -> Py<PyBytes> {
+        let key = (tile.data().as_ptr() as usize, tile.data().len());
+        if let Some((_, bytes)) = self.first.as_ref().filter(|(cached, _)| *cached == key) {
+            return bytes.clone_ref(py);
+        }
+        let bytes = PyBytes::new(py, tile.data()).unbind();
+        if self.first.is_none() {
+            self.first = Some((key, bytes.clone_ref(py)));
+        }
+        bytes
     }
 }
 

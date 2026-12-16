@@ -1,15 +1,12 @@
-use super::batch::{
-    materialize_jp2k_batch_outputs, try_decode_prepared_batch_jp2k_with_j2k, PreparedJp2kBatchJob,
-};
+use super::batch::{materialize_jp2k_batch_outputs, try_decode_prepared_batch_jp2k_with_j2k};
 #[cfg(feature = "cuda")]
 use super::cpu::decode_one_jp2k_job_with_parallelism;
-use super::prepare::prepare_jp2k_job;
+use super::prepare::{prepare_jp2k_job, PreparedJp2kJob};
 use super::*;
 use crate::core::types::CpuTile;
 #[cfg(any(feature = "metal", feature = "cuda"))]
 use crate::core::types::PixelFormat;
 use crate::decode::jp2k_codestream::parse_codestream_header;
-#[cfg(any(feature = "metal", feature = "cuda"))]
 use crate::error::WsiError;
 use crate::test_support::assert_cpu_tile_matches_rgb_fixture_with_tolerance;
 use image::{DynamicImage, ImageFormat};
@@ -47,6 +44,19 @@ pub(super) fn decode_one_jp2k_cuda(
 ) -> Result<crate::output::cuda::CudaDeviceTile, WsiError> {
     let prepared = prepare_jp2k_job(job)?;
     super::cuda::decode_prepared_jp2k_cuda(&prepared, sessions)
+}
+
+/// A whole-image job for the `rgb_nomct` fixture.
+fn rgb_job(backend: J2kBackendRequest) -> Jp2kDecodeJob<'static> {
+    let codestream = include_bytes!("../../../tests/fixtures/jp2k/rgb_nomct.j2k");
+    let header = parse_codestream_header(codestream).expect("fixture header");
+    Jp2kDecodeJob {
+        data: Cow::Borrowed(codestream),
+        expected_width: header.image_width,
+        expected_height: header.image_height,
+        rgb_color_space: true,
+        backend,
+    }
 }
 
 fn load_fixture_rgb(ppm_bytes: &[u8]) -> image::RgbImage {

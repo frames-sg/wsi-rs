@@ -15,7 +15,7 @@ use std::ptr;
 use std::slice;
 use std::sync::Arc;
 
-use handle::{empty_names, OpenSlideHandle};
+use handle::{empty_names, primary_series, OpenSlideHandle};
 use wsi_rs::{LevelIdx, RegionRequest, SceneId, SeriesId, TileCache};
 
 const VERSION: &str = concat!("OpenSlide 4.0.1+wsi-rs-", env!("CARGO_PKG_VERSION"), "\0");
@@ -52,6 +52,24 @@ unsafe fn handle_ref<'a>(osr: *mut openslide_t) -> Option<&'a OpenSlideHandle> {
     // SAFETY: Non-null handles returned by `openslide_open` are Box allocations
     // of OpenSlideHandle cast to the opaque C handle type.
     Some(unsafe { &*(osr.cast::<OpenSlideHandle>()) })
+}
+
+/// Runs `f` on the handle behind `osr` inside the panic boundary. `None`
+/// means the handle was null or `f` panicked; each entry point maps that to
+/// its own error value.
+///
+/// # Safety
+/// A non-null `osr` must be a live handle returned by this shim that is not
+/// closed during the call.
+unsafe fn with_handle<T>(
+    osr: *mut openslide_t,
+    f: impl FnOnce(&OpenSlideHandle) -> T,
+) -> Option<T> {
+    guard(None, || {
+        // SAFETY: The caller passes null or a live handle, and `handle_ref`
+        // rejects null before borrowing.
+        unsafe { handle_ref(osr) }.map(f)
+    })
 }
 
 /// # Safety
@@ -111,6 +129,39 @@ unsafe fn path_from_c(filename: *const c_char) -> Option<PathBuf> {
     }
 }
 
+/// The associated-image name a caller passed. A null name is a terminal
+/// error on the handle and yields `None`.
+///
+/// # Safety
+/// A non-null `name` must point to a NUL-terminated C string that stays
+/// readable for the returned borrow.
+unsafe fn associated_name<'a>(handle: &OpenSlideHandle, name: *const c_char) -> Option<&'a CStr> {
+    if name.is_null() {
+        handle.set_error("associated image name is NULL");
+        return None;
+    }
+    // SAFETY: `name` was checked non-null and must be NUL-terminated by the
+    // OpenSlide ABI caller.
+    Some(unsafe { CStr::from_ptr(name) })
+}
+
+/// Writes a dimension pair through the output pointers that are not null.
+///
+/// # Safety
+/// Each non-null pointer must be writable for one `i64`.
+unsafe fn write_dimensions(w: *mut i64, h: *mut i64, width: i64, height: i64) {
+    // SAFETY: Output pointers are optional in the OpenSlide ABI; each is
+    // checked for null before its write.
+    unsafe {
+        if !w.is_null() {
+            *w = width;
+        }
+        if !h.is_null() {
+            *h = height;
+        }
+    }
+}
+
 fn checked_pixel_len(w: i64, h: i64) -> Option<usize> {
     usize::try_from(w)
         .ok()?
@@ -140,12 +191,7 @@ unsafe fn clear_u8(dest: *mut c_void, len: usize) {
 }
 
 fn first_series(handle: &OpenSlideHandle) -> Option<&wsi_rs::Series> {
-    handle
-        .slide()?
-        .dataset()
-        .scenes
-        .first()
-        .and_then(|scene| scene.series.first())
+    primary_series(handle.slide()?.dataset())
 }
 
 fn best_level_for_downsample(levels: &[f64], downsample: f64) -> Option<usize> {
@@ -203,11 +249,11 @@ pub unsafe extern "C" fn openslide_open(filename: *const c_char) -> *mut opensli
 /// `osr` must be null or a live handle returned by this library and not
 /// previously closed.
 pub unsafe extern "C" fn openslide_close(osr: *mut openslide_t) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    guard((), || {
         // SAFETY: The C ABI permits null, and `take_handle` validates before
         // reconstructing ownership of the handle allocation.
-        let _ = unsafe { take_handle(osr) };
-    }));
+        drop(unsafe { take_handle(osr) });
+    });
 }
 
 #[no_mangle]
@@ -216,14 +262,8 @@ pub unsafe extern "C" fn openslide_close(osr: *mut openslide_t) {
 /// # Safety
 /// `osr` must be null or a live handle returned by this library.
 pub unsafe extern "C" fn openslide_get_error(osr: *mut openslide_t) -> *const c_char {
-    guard(ptr::null(), || {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return ptr::null();
-        };
-        handle.error_ptr()
-    })
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe { with_handle(osr, OpenSlideHandle::error_ptr) }.unwrap_or(ptr::null())
 }
 
 #[no_mangle]
@@ -241,17 +281,11 @@ pub unsafe extern "C" fn openslide_get_version() -> *const c_char {
 /// # Safety
 /// `osr` must be null or a live handle returned by this library.
 pub unsafe extern "C" fn openslide_get_level_count(osr: *mut openslide_t) -> c_int {
-    guard(-1, || {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return -1;
-        };
-        let Some(level_count) = handle.level_count() else {
-            return -1;
-        };
-        i32::try_from(level_count).unwrap_or(-1)
-    })
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe { with_handle(osr, OpenSlideHandle::level_count) }
+        .flatten()
+        .and_then(|count| i32::try_from(count).ok())
+        .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -282,39 +316,20 @@ pub unsafe extern "C" fn openslide_get_level_dimensions(
     w: *mut i64,
     h: *mut i64,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Output pointers are optional in the OpenSlide ABI; each is
-        // checked for null before writing the fallback values.
-        unsafe {
-            if !w.is_null() {
-                *w = -1;
-            }
-            if !h.is_null() {
-                *h = -1;
-            }
-        }
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return;
-        };
-        if level < 0 {
-            return;
-        }
-        let Some((width, height)) = handle.level_dimensions(level as usize) else {
-            return;
-        };
-        // SAFETY: Output pointers are optional and are checked for null before
-        // writing dimensions.
-        unsafe {
-            if !w.is_null() {
-                *w = i64::try_from(width).unwrap_or(-1);
-            }
-            if !h.is_null() {
-                *h = i64::try_from(height).unwrap_or(-1);
-            }
-        }
-    }));
+    // SAFETY: The caller's output pointers are null or writable.
+    unsafe { write_dimensions(w, h, -1, -1) };
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    let dimensions = unsafe {
+        with_handle(osr, |handle| {
+            handle.level_dimensions(usize::try_from(level).ok()?)
+        })
+    };
+    if let Some((width, height)) = dimensions.flatten() {
+        let width = i64::try_from(width).unwrap_or(-1);
+        let height = i64::try_from(height).unwrap_or(-1);
+        // SAFETY: The caller's output pointers are null or writable.
+        unsafe { write_dimensions(w, h, width, height) };
+    }
 }
 
 #[no_mangle]
@@ -326,17 +341,14 @@ pub unsafe extern "C" fn openslide_get_level_downsample(
     osr: *mut openslide_t,
     level: c_int,
 ) -> f64 {
-    guard(-1.0, || {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return -1.0;
-        };
-        if level < 0 {
-            return -1.0;
-        }
-        handle.level_downsample(level as usize).unwrap_or(-1.0)
-    })
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe {
+        with_handle(osr, |handle| {
+            handle.level_downsample(usize::try_from(level).ok()?)
+        })
+    }
+    .flatten()
+    .unwrap_or(-1.0)
 }
 
 #[no_mangle]
@@ -348,19 +360,16 @@ pub unsafe extern "C" fn openslide_get_best_level_for_downsample(
     osr: *mut openslide_t,
     downsample: f64,
 ) -> c_int {
-    guard(-1, || {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return -1;
-        };
-        let Some(downsample_levels) = handle.level_downsamples() else {
-            return -1;
-        };
-        best_level_for_downsample(&downsample_levels, downsample)
-            .and_then(|level| i32::try_from(level).ok())
-            .unwrap_or(-1)
-    })
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe {
+        with_handle(osr, |handle| {
+            let levels = handle.level_downsamples()?;
+            best_level_for_downsample(&levels, downsample)
+        })
+    }
+    .flatten()
+    .and_then(|level| i32::try_from(level).ok())
+    .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -380,12 +389,7 @@ pub unsafe extern "C" fn openslide_read_region(
 ) {
     let len = checked_pixel_len(w, h).unwrap_or(0);
     let mut written = false;
-    let result: FfiResult<()> = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return Err(FfiPanic);
-        };
+    let read = |handle: &OpenSlideHandle| -> FfiResult<()> {
         if w < 0 || h < 0 {
             handle.set_error(format!(
                 "negative region width ({w}) or height ({h}) is not allowed"
@@ -459,8 +463,9 @@ pub unsafe extern "C" fn openslide_read_region(
                 Err(FfiPanic)
             }
         }
-    }))
-    .unwrap_or(Err(FfiPanic));
+    };
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    let result = unsafe { with_handle(osr, read) }.unwrap_or(Err(FfiPanic));
     if result.is_err() || !written {
         // Successful reads overwrite every pixel. Empty reads and failures
         // still clear the complete destination, including partially written output.
@@ -475,17 +480,14 @@ pub unsafe extern "C" fn openslide_read_region(
 /// # Safety
 /// `osr` must be null or a live handle returned by this library.
 pub unsafe extern "C" fn openslide_get_icc_profile_size(osr: *mut openslide_t) -> i64 {
-    guard(-1, || {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return -1;
-        };
-        let Some(profile) = handle.icc_profile() else {
-            return -1;
-        };
-        i64::try_from(profile.len()).unwrap_or(-1)
-    })
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe {
+        with_handle(osr, |handle| {
+            i64::try_from(handle.icc_profile()?.len()).ok()
+        })
+    }
+    .flatten()
+    .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -495,12 +497,7 @@ pub unsafe extern "C" fn openslide_get_icc_profile_size(osr: *mut openslide_t) -
 /// `osr` must be null or live. `dest` must be null or writable for the byte
 /// count returned by [`openslide_get_icc_profile_size`].
 pub unsafe extern "C" fn openslide_read_icc_profile(osr: *mut openslide_t, dest: *mut c_void) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return;
-        };
+    let copy = |handle: &OpenSlideHandle| {
         let profile = handle.icc_profile_bytes();
         if handle.has_error() {
             // SAFETY: The OpenSlide contract requires a destination sized by
@@ -518,7 +515,9 @@ pub unsafe extern "C" fn openslide_read_icc_profile(osr: *mut openslide_t, dest:
         // SAFETY: `dest` was checked non-null and the caller is responsible for
         // providing a buffer of `openslide_get_icc_profile_size` bytes.
         unsafe { ptr::copy_nonoverlapping(profile.as_ptr(), dest.cast::<u8>(), profile.len()) };
-    }));
+    };
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe { with_handle(osr, copy) };
 }
 
 #[no_mangle]
@@ -530,14 +529,8 @@ pub unsafe extern "C" fn openslide_read_icc_profile(osr: *mut openslide_t, dest:
 pub unsafe extern "C" fn openslide_get_property_names(
     osr: *mut openslide_t,
 ) -> *const *const c_char {
-    guard(empty_names(), || {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return empty_names();
-        };
-        handle.property_names()
-    })
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe { with_handle(osr, OpenSlideHandle::property_names) }.unwrap_or_else(empty_names)
 }
 
 #[no_mangle]
@@ -550,12 +543,7 @@ pub unsafe extern "C" fn openslide_get_property_value(
     osr: *mut openslide_t,
     name: *const c_char,
 ) -> *const c_char {
-    guard(ptr::null(), || {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return ptr::null();
-        };
+    let value = |handle: &OpenSlideHandle| {
         if name.is_null() {
             return ptr::null();
         }
@@ -563,7 +551,9 @@ pub unsafe extern "C" fn openslide_get_property_value(
         // the OpenSlide ABI caller.
         let name = unsafe { CStr::from_ptr(name) };
         handle.property_value(name)
-    })
+    };
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe { with_handle(osr, value) }.unwrap_or(ptr::null())
 }
 
 #[no_mangle]
@@ -575,14 +565,8 @@ pub unsafe extern "C" fn openslide_get_property_value(
 pub unsafe extern "C" fn openslide_get_associated_image_names(
     osr: *mut openslide_t,
 ) -> *const *const c_char {
-    guard(empty_names(), || {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return empty_names();
-        };
-        handle.associated_names()
-    })
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe { with_handle(osr, OpenSlideHandle::associated_names) }.unwrap_or_else(empty_names)
 }
 
 #[no_mangle]
@@ -597,43 +581,19 @@ pub unsafe extern "C" fn openslide_get_associated_image_dimensions(
     w: *mut i64,
     h: *mut i64,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Output pointers are optional in the OpenSlide ABI; each is
-        // checked for null before writing fallback values.
-        unsafe {
-            if !w.is_null() {
-                *w = -1;
-            }
-            if !h.is_null() {
-                *h = -1;
-            }
-        }
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return;
-        };
-        if name.is_null() {
-            handle.set_error("associated image name is NULL");
-            return;
-        }
-        // SAFETY: `name` was checked non-null and must be NUL-terminated by
-        // the OpenSlide ABI caller.
-        let name = unsafe { CStr::from_ptr(name) };
-        let Some(info) = handle.associated_image_info(name) else {
-            return;
-        };
-        // SAFETY: Output pointers are optional and are checked for null before
-        // writing dimensions.
-        unsafe {
-            if !w.is_null() {
-                *w = i64::from(info.width);
-            }
-            if !h.is_null() {
-                *h = i64::from(info.height);
-            }
-        }
-    }));
+    // SAFETY: The caller's output pointers are null or writable.
+    unsafe { write_dimensions(w, h, -1, -1) };
+    let dimensions = |handle: &OpenSlideHandle| {
+        // SAFETY: The caller's `name` is null or a readable C string.
+        let name = unsafe { associated_name(handle, name) }?;
+        let info = handle.associated_image_info(name)?;
+        Some((i64::from(info.width), i64::from(info.height)))
+    };
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    if let Some((width, height)) = unsafe { with_handle(osr, dimensions) }.flatten() {
+        // SAFETY: The caller's output pointers are null or writable.
+        unsafe { write_dimensions(w, h, width, height) };
+    }
 }
 
 #[no_mangle]
@@ -648,19 +608,11 @@ pub unsafe extern "C" fn openslide_read_associated_image(
     dest: *mut u32,
 ) {
     let mut cleanup_len = 0;
-    let result: FfiResult<()> = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
+    let read = |handle: &OpenSlideHandle| -> FfiResult<()> {
+        // SAFETY: The caller's `name` is null or a readable C string.
+        let Some(name) = (unsafe { associated_name(handle, name) }) else {
             return Err(FfiPanic);
         };
-        if name.is_null() {
-            handle.set_error("associated image name is NULL");
-            return Err(FfiPanic);
-        }
-        // SAFETY: `name` was checked non-null and must be NUL-terminated by
-        // the OpenSlide ABI caller.
-        let name = unsafe { CStr::from_ptr(name) };
         let Some(info) = handle.associated_image_info_bytes(name) else {
             return Ok(());
         };
@@ -708,8 +660,9 @@ pub unsafe extern "C" fn openslide_read_associated_image(
                 Err(FfiPanic)
             }
         }
-    }))
-    .unwrap_or(Err(FfiPanic));
+    };
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    let result = unsafe { with_handle(osr, read) }.unwrap_or(Err(FfiPanic));
     if result.is_err() {
         // SAFETY: The length was checked and captured inside the unwind
         // boundary; no pointer dereference or arithmetic happens here.
@@ -726,27 +679,16 @@ pub unsafe extern "C" fn openslide_get_associated_image_icc_profile_size(
     osr: *mut openslide_t,
     name: *const c_char,
 ) -> i64 {
-    guard(-1, || {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return -1;
-        };
+    let size = |handle: &OpenSlideHandle| {
         if handle.has_error() {
-            return -1;
+            return None;
         }
-        if name.is_null() {
-            handle.set_error("associated image name is NULL");
-            return -1;
-        }
-        // SAFETY: `name` was checked non-null and must be NUL-terminated by
-        // the OpenSlide ABI caller.
-        let name = unsafe { CStr::from_ptr(name) };
-        handle
-            .associated_image_info(name)
-            .and_then(|info| i64::try_from(info.icc_profile.len()).ok())
-            .unwrap_or(-1)
-    })
+        // SAFETY: The caller's `name` is null or a readable C string.
+        let name = unsafe { associated_name(handle, name) }?;
+        i64::try_from(handle.associated_image_info(name)?.icc_profile.len()).ok()
+    };
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe { with_handle(osr, size) }.flatten().unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -760,22 +702,14 @@ pub unsafe extern "C" fn openslide_read_associated_image_icc_profile(
     name: *const c_char,
     dest: *mut c_void,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return;
-        };
+    let copy = |handle: &OpenSlideHandle| {
         if handle.has_error() {
             return;
         }
-        if name.is_null() {
-            handle.set_error("associated image name is NULL");
+        // SAFETY: The caller's `name` is null or a readable C string.
+        let Some(name) = (unsafe { associated_name(handle, name) }) else {
             return;
-        }
-        // SAFETY: `name` was checked non-null and must be NUL-terminated by
-        // the OpenSlide ABI caller.
-        let name = unsafe { CStr::from_ptr(name) };
+        };
         let Some(info) = handle.associated_image_info(name) else {
             return;
         };
@@ -795,7 +729,9 @@ pub unsafe extern "C" fn openslide_read_associated_image_icc_profile(
                 info.icc_profile.len(),
             )
         };
-    }));
+    };
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe { with_handle(osr, copy) };
 }
 
 #[no_mangle]
@@ -819,12 +755,7 @@ pub unsafe extern "C" fn openslide_cache_create(capacity: usize) -> *mut opensli
 /// # Safety
 /// `osr` and `_cache` must be null or live pointers returned by this library.
 pub unsafe extern "C" fn openslide_set_cache(osr: *mut openslide_t, cache: *mut openslide_cache_t) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: The C ABI permits null, and `handle_ref` validates before
-        // borrowing the opaque handle.
-        let Some(handle) = (unsafe { handle_ref(osr) }) else {
-            return;
-        };
+    let attach = |handle: &OpenSlideHandle| {
         if handle.has_error() {
             return;
         }
@@ -836,7 +767,9 @@ pub unsafe extern "C" fn openslide_set_cache(osr: *mut openslide_t, cache: *mut 
             return;
         };
         handle.replace_shared_cache(Arc::clone(&cache.owner));
-    }));
+    };
+    // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
+    unsafe { with_handle(osr, attach) };
 }
 
 #[no_mangle]
@@ -846,11 +779,11 @@ pub unsafe extern "C" fn openslide_set_cache(osr: *mut openslide_t, cache: *mut 
 /// `cache` must be null or a live pointer returned by
 /// [`openslide_cache_create`] and not previously released.
 pub unsafe extern "C" fn openslide_cache_release(cache: *mut openslide_cache_t) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    guard((), || {
         // SAFETY: The C ABI permits null, and `cache_from_raw` validates before
         // reconstructing ownership of the cache allocation.
-        let _ = unsafe { cache_from_raw(cache) };
-    }));
+        drop(unsafe { cache_from_raw(cache) });
+    });
 }
 
 /// The repository's raw JPEG 2000 fixture that the unit tests open.

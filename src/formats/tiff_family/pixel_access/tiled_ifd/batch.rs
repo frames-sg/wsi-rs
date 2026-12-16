@@ -1,4 +1,5 @@
 use super::super::*;
+use super::addressing::TiledIfdTileSpan;
 
 impl TiffPixelReader {
     pub(in super::super) fn tiled_ifd_batch_compression(
@@ -10,10 +11,7 @@ impl TiffPixelReader {
             let TileSource::TiledIfd { compression, .. } = self.tile_source_for(req)? else {
                 return Ok(None);
             };
-            if !matches!(
-                compression,
-                Compression::Jpeg | Compression::Jp2kRgb | Compression::Jp2kYcbcr
-            ) {
+            if !is_batch_codec(*compression) {
                 return Ok(None);
             }
             match batch_compression {
@@ -43,10 +41,7 @@ impl TiffPixelReader {
             else {
                 return Ok(None);
             };
-            if !matches!(
-                compression,
-                Compression::Jpeg | Compression::Jp2kRgb | Compression::Jp2kYcbcr
-            ) {
+            if !is_batch_codec(*compression) {
                 return Ok(None);
             }
 
@@ -65,36 +60,22 @@ impl TiffPixelReader {
                 Compression::Jpeg => {
                     let options =
                         self.tiff_jpeg_decode_options_for_data(ifd_id, false, &data, jpeg_tables);
-                    CodecBatchJob::Jpeg(JpegDecodeJob {
-                        data: Cow::Owned(data),
-                        tables: jpeg_tables.map(Cow::Borrowed),
-                        expected_width: span.width,
-                        expected_height: span.height,
-                        color_transform: options.color_transform,
-                        force_dimensions: options.force_dimensions,
-                        requested_size: None,
-                    })
+                    CodecBatchJob::Jpeg(options.job(
+                        Cow::Owned(data),
+                        jpeg_tables,
+                        span.width,
+                        span.height,
+                    ))
                 }
                 Compression::Jp2kRgb | Compression::Jp2kYcbcr => {
-                    CodecBatchJob::Jp2k(Jp2kDecodeJob {
-                        data: Cow::Owned(data),
-                        expected_width: span.width,
-                        expected_height: span.height,
-                        rgb_color_space: matches!(compression, Compression::Jp2kRgb),
-                        backend,
-                    })
+                    CodecBatchJob::Jp2k(tiled_jp2k_job(data, span, compression, backend))
                 }
                 _ => unreachable!("filtered above"),
             };
             jobs.push(job);
         }
 
-        decode_mixed_batch(jobs)?
-            .into_iter()
-            .zip(reqs.iter())
-            .map(|(result, req)| result.map_err(|err| WsiError::tile_read(req, err.to_string())))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Some)
+        crate::core::batch::map_tile_results(decode_mixed_batch(jobs)?, reqs).map(Some)
     }
 
     pub(in super::super) fn decode_tiled_ifd_jpeg_batch(
@@ -236,13 +217,7 @@ impl TiffPixelReader {
                 });
             }
             let data = self.read_tiled_ifd_tile_span(span)?;
-            jobs.push(Jp2kDecodeJob {
-                data: Cow::Owned(data),
-                expected_width: span.width,
-                expected_height: span.height,
-                rgb_color_space: matches!(actual_compression, Compression::Jp2kRgb),
-                backend,
-            });
+            jobs.push(tiled_jp2k_job(data, span, *actual_compression, backend));
         }
         Ok(jobs)
     }
@@ -254,11 +229,10 @@ impl TiffPixelReader {
         sessions: &crate::output::metal::MetalBackendSessions,
     ) -> Result<Vec<crate::output::metal::MetalDeviceTile>, WsiError> {
         let jobs = self.collect_tiled_ifd_jp2k_jobs(reqs, BackendRequest::Metal, None)?;
-        crate::decode::jp2k::decode_batch_jp2k_metal(&jobs, sessions)
-            .into_iter()
-            .zip(reqs.iter())
-            .map(|(result, req)| result.map_err(|err| WsiError::tile_read(req, err.to_string())))
-            .collect()
+        crate::core::batch::map_tile_results(
+            crate::decode::jp2k::decode_batch_jp2k_metal(&jobs, sessions),
+            reqs,
+        )
     }
 
     #[cfg(feature = "cuda")]
@@ -268,11 +242,35 @@ impl TiffPixelReader {
         sessions: &crate::output::cuda::CudaBackendSessions,
     ) -> Result<Vec<crate::output::cuda::CudaDeviceTile>, WsiError> {
         let jobs = self.collect_tiled_ifd_jp2k_jobs(reqs, BackendRequest::Cuda, None)?;
-        crate::decode::jp2k::decode_batch_jp2k_cuda(&jobs, sessions)
-            .into_iter()
-            .zip(reqs.iter())
-            .map(|(result, req)| result.map_err(|err| WsiError::tile_read(req, err.to_string())))
-            .collect()
+        crate::core::batch::map_tile_results(
+            crate::decode::jp2k::decode_batch_jp2k_cuda(&jobs, sessions),
+            reqs,
+        )
+    }
+}
+
+/// Whether the batch decoders take `compression`: JPEG or JPEG 2000.
+fn is_batch_codec(compression: Compression) -> bool {
+    matches!(
+        compression,
+        Compression::Jpeg | Compression::Jp2kRgb | Compression::Jp2kYcbcr
+    )
+}
+
+/// The decode job for `data`, the JPEG 2000 tile stored at `span` of an IFD
+/// with `compression`.
+fn tiled_jp2k_job(
+    data: Vec<u8>,
+    span: TiledIfdTileSpan,
+    compression: Compression,
+    backend: BackendRequest,
+) -> Jp2kDecodeJob<'static> {
+    Jp2kDecodeJob {
+        data: Cow::Owned(data),
+        expected_width: span.width,
+        expected_height: span.height,
+        rgb_color_space: compression == Compression::Jp2kRgb,
+        backend,
     }
 }
 
@@ -289,15 +287,12 @@ struct TiledJpegJob {
 impl TiledJpegJob {
     fn decode(&self) -> Result<CpuTile, WsiError> {
         let (col, row, level) = self.position;
-        decode_one_jpeg(JpegDecodeJob {
-            data: Cow::Borrowed(&self.data),
-            tables: self.tables.as_deref().map(Cow::Borrowed),
-            expected_width: self.width,
-            expected_height: self.height,
-            color_transform: self.options.color_transform,
-            force_dimensions: self.options.force_dimensions,
-            requested_size: None,
-        })
+        decode_one_jpeg(self.options.job(
+            Cow::Borrowed(&self.data),
+            self.tables.as_deref(),
+            self.width,
+            self.height,
+        ))
         .map_err(|err| match err {
             WsiError::TileRead { .. } => err,
             other => WsiError::TileRead {

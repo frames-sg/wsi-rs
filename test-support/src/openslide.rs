@@ -376,15 +376,7 @@ impl OpenSlide {
         height: u32,
         buffer: &mut Vec<u32>,
     ) -> Result<(), String> {
-        let len = usize::try_from(width)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(height)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
-            .ok_or_else(|| format!("region dimensions overflow: {width}x{height}"))?;
-        buffer.resize(len, 0);
+        buffer.resize(region_pixel_count(width, height)?, 0);
         let level = c_int::try_from(level).map_err(|_| format!("level {level} exceeds c_int"))?;
         // SAFETY: The destination contains the checked number of writable pixels.
         unsafe {
@@ -503,6 +495,16 @@ pub struct OpenSlideBounds {
     pub y: i64,
     pub width: u64,
     pub height: u64,
+}
+
+/// The number of pixels in a `width` x `height` region, when a buffer can
+/// hold that many.
+pub fn region_pixel_count(width: u32, height: u32) -> Result<usize, String> {
+    usize::try_from(width)
+        .ok()
+        .zip(usize::try_from(height).ok())
+        .and_then(|(width, height)| width.checked_mul(height))
+        .ok_or_else(|| format!("region dimensions overflow: {width}x{height}"))
 }
 
 pub fn parse_bounds_from_properties<F>(mut property: F) -> Option<OpenSlideBounds>

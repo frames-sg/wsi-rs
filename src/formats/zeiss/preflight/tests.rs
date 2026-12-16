@@ -258,7 +258,7 @@ fn subblock_preflight_rejects_each_variable_section_boundary() {
     }
 
     let mut metadata = base_subblock();
-    write_u32(&mut metadata, 32, (SUBBLOCK_METADATA_BYTES + 1) as u32);
+    write_u32(&mut metadata, 32, (MAX_SUBBLOCK_SIDE_DATA_BYTES + 1) as u32);
     let mut cursor = Cursor::new(metadata.clone());
     assert!(
         preflight_czi_subblock_reader(&mut cursor, metadata.len() as u64, 0)
@@ -271,7 +271,7 @@ fn subblock_preflight_rejects_each_variable_section_boundary() {
     write_u32(
         &mut attachment,
         32 + 4,
-        (SUBBLOCK_ATTACHMENT_BYTES + 1) as u32,
+        (MAX_SUBBLOCK_SIDE_DATA_BYTES + 1) as u32,
     );
     let mut cursor = Cursor::new(attachment.clone());
     assert!(

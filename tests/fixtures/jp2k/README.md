@@ -44,6 +44,11 @@ decompositions, 8×8 code blocks and no color transform. They hold no patient co
 redistributed under that repository's MIT license. The lossless parity test compares the whole image
 with the PPM pixels exactly, including odd edges and multiple codestream tiles.
 
+## Wide Codestream
+
+The synthetic `wide_rgb_4100x1.j2k` exceeds the raw reader's 4096-pixel whole-level threshold. The
+Python tests use its five logical tiles to check shared compressed bytes and edge rectangles.
+
 ## Corrupt Codestreams
 
 `truncated_tall_tag_tree.j2k` is a 166-byte codestream whose packet data ends early. It is not

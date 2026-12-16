@@ -2,10 +2,7 @@ use std::io::{Read, Seek};
 
 use super::{directory, format::*, model::*, payload, ParsedCziContainer};
 use crate::error::WsiError;
-use crate::formats::zeiss::preflight::{
-    checked_add, preflight_error as invalid, read_exact_at, read_i32, read_segment_header, read_u64,
-};
-use crate::formats::zeiss::MAX_CZI_ATTACHMENTS;
+use crate::formats::zeiss::{FILE_MAGIC, MAX_CZI_ATTACHMENTS};
 
 pub(super) fn parse_file(
     reader: &mut (impl Read + Seek),
@@ -31,21 +28,15 @@ fn parse_file_header(
     reader: &mut (impl Read + Seek),
     file_len: u64,
 ) -> Result<FileHeaderInfo, WsiError> {
-    read_segment_header(
+    let bytes = read_segment(
         reader,
         file_len,
         0,
         FILE_MAGIC,
         FILE_HEADER_DATA_BYTES,
         "file header",
-    )?;
-    let bytes = read_exact_at(
-        reader,
-        file_len,
-        SEGMENT_HEADER_BYTES,
-        FILE_HEADER_DATA_BYTES as usize,
-        "file header",
-    )?;
+    )?
+    .fixed;
     Ok(FileHeaderInfo {
         major: read_i32(&bytes, 0, "major version")?,
         minor: read_i32(&bytes, 4, "minor version")?,
@@ -64,7 +55,7 @@ fn parse_attachment_directory(
     file_len: u64,
     offset: u64,
 ) -> Result<Vec<AttachmentInfo>, WsiError> {
-    let effective_size = read_segment_header(
+    let segment = read_segment(
         reader,
         file_len,
         offset,
@@ -72,15 +63,7 @@ fn parse_attachment_directory(
         ATTACHMENT_DIRECTORY_FIXED_BYTES,
         "attachment directory",
     )?;
-    let fixed_offset = checked_add(offset, SEGMENT_HEADER_BYTES, "attachment directory")?;
-    let fixed = read_exact_at(
-        reader,
-        file_len,
-        fixed_offset,
-        ATTACHMENT_DIRECTORY_FIXED_BYTES as usize,
-        "attachment directory header",
-    )?;
-    let count = read_i32(&fixed, 0, "attachment count")?;
+    let count = read_i32(&segment.fixed, 0, "attachment count")?;
     if count <= 0 {
         return Ok(Vec::new());
     }
@@ -88,16 +71,16 @@ fn parse_attachment_directory(
     if count > MAX_CZI_ATTACHMENTS {
         return Err(invalid("CZI attachment count exceeds its safety limit"));
     }
-    let payload_bytes = effective_size - ATTACHMENT_DIRECTORY_FIXED_BYTES;
+    let payload_bytes = segment.size - ATTACHMENT_DIRECTORY_FIXED_BYTES;
     let required = u64::try_from(count)
         .ok()
-        .and_then(|count| count.checked_mul(128))
+        .and_then(|count| count.checked_mul(ATTACHMENT_DIRECTORY_ENTRY_BYTES))
         .ok_or_else(|| invalid("CZI attachment directory size overflows"))?;
     if required > payload_bytes {
         return Err(invalid("CZI attachment directory is truncated"));
     }
     let mut cursor = checked_add(
-        fixed_offset,
+        segment.fixed_offset,
         ATTACHMENT_DIRECTORY_FIXED_BYTES,
         "attachment directory entries",
     )?;
@@ -109,7 +92,7 @@ fn parse_attachment_directory(
             file_len,
             &mut cursor,
             end,
-            128,
+            ATTACHMENT_DIRECTORY_ENTRY_BYTES,
             "attachment directory entry",
         )?;
         if entry.get(..2) != Some(b"A1".as_slice()) {

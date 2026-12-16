@@ -14,7 +14,7 @@ fn resolve_inline_tag_returns_bytes() {
     let container = TiffContainer::open(tmp.path()).unwrap();
 
     let ifd_id = container.top_ifds()[0];
-    let bytes = container.resolve_tag(ifd_id, tags::IMAGE_WIDTH).unwrap();
+    let bytes = container.get_bytes(ifd_id, tags::IMAGE_WIDTH).unwrap();
     assert_eq!(bytes, &[0, 4, 0, 0]);
 }
 
@@ -34,7 +34,7 @@ fn resolve_lazy_tag_triggers_io() {
     let container = TiffContainer::open(tmp.path()).unwrap();
 
     let ifd_id = container.top_ifds()[0];
-    let bytes = container.resolve_tag(ifd_id, tags::TILE_OFFSETS).unwrap();
+    let bytes = container.get_bytes(ifd_id, tags::TILE_OFFSETS).unwrap();
     assert_eq!(bytes, &ool_data);
 }
 
@@ -53,8 +53,8 @@ fn resolve_lazy_tag_cached() {
     let container = TiffContainer::open(tmp.path()).unwrap();
 
     let ifd_id = container.top_ifds()[0];
-    let bytes1 = container.resolve_tag(ifd_id, tags::TILE_OFFSETS).unwrap();
-    let bytes2 = container.resolve_tag(ifd_id, tags::TILE_OFFSETS).unwrap();
+    let bytes1 = container.get_bytes(ifd_id, tags::TILE_OFFSETS).unwrap();
+    let bytes2 = container.get_bytes(ifd_id, tags::TILE_OFFSETS).unwrap();
     // Same slice returned (same OnceLock)
     assert_eq!(bytes1.as_ptr(), bytes2.as_ptr());
 }
@@ -73,7 +73,7 @@ fn resolve_tag_not_found() {
     let container = TiffContainer::open(tmp.path()).unwrap();
 
     let ifd_id = container.top_ifds()[0];
-    let result = container.resolve_tag(ifd_id, tags::TILE_OFFSETS);
+    let result = container.get_bytes(ifd_id, tags::TILE_OFFSETS);
     assert!(matches!(
         result.unwrap_err(),
         TiffParseError::TagNotFound { .. }

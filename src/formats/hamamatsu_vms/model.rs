@@ -2,9 +2,10 @@ use super::*;
 
 pub(super) struct VmsSlide {
     pub(super) dataset: Dataset,
+    pub(super) source_dependencies: Vec<PathBuf>,
     pub(super) levels: Vec<VmsLevel>,
     pub(super) associated_files: HashMap<String, VmsAssociatedFile>,
-    pub(super) associated_cache: Mutex<PrivateCache<String, Arc<CpuTile>>>,
+    pub(super) associated_cache: AssociatedImageCache,
     pub(super) encoded_unit_bytes: u64,
 }
 
@@ -59,7 +60,6 @@ impl VmsLevel {
         path: &Path,
         jpegs: Vec<Arc<VmsJpeg>>,
         jpegs_across: u32,
-        _jpegs_down: u32,
         scale_denom: u32,
     ) -> Result<Self, WsiError> {
         let first = jpegs

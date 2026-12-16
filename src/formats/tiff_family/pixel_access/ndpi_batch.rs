@@ -1,5 +1,12 @@
 use super::*;
 
+/// Strips wider than this decode in batches of at most
+/// [`NDPI_DISPLAY_WIDE_STRIP_BATCH`], narrower ones of at most
+/// [`NDPI_DISPLAY_NARROW_STRIP_BATCH`].
+const NDPI_DISPLAY_WIDE_STRIP_WIDTH: u32 = 1024;
+const NDPI_DISPLAY_WIDE_STRIP_BATCH: usize = 4;
+const NDPI_DISPLAY_NARROW_STRIP_BATCH: usize = 8;
+
 /// Wraps the reader so NDPI region batches use the default in-order
 /// [`SlideReader::read_tiles_cpu`] on the composing thread instead of
 /// `TiffPixelReader`'s batched decode, keeping concurrent reads off the shared
@@ -47,12 +54,8 @@ impl TiffPixelReader {
         )
     }
 
-    /// Read a tile from an NdpiFullDecode source (full JPEG decode fallback).
-    ///
-    /// Decodes the entire JPEG strip and extracts the requested tile region.
-    /// Caches the decoded image in FullDecodeCache for subsequent tile requests
-    /// from the same level. Oversize images (larger than cache max) are decoded
-    /// per-request without caching.
+    /// The `tile_w` x `tile_h` pixels at (`src_x`, `src_y`) of a fully
+    /// decoded NDPI level.
     fn crop_ndpi_full_image_tile(
         full_image: &CpuTile,
         req: &TileRequest,
@@ -103,6 +106,12 @@ impl TiffPixelReader {
         })
     }
 
+    /// Read a tile from an NdpiFullDecode source (full JPEG decode fallback).
+    ///
+    /// Decodes the entire JPEG strip and extracts the requested tile region.
+    /// Caches the decoded image in FullDecodeCache for subsequent tile requests
+    /// from the same level. Oversize images (larger than cache max) are decoded
+    /// per-request without caching.
     pub(super) fn read_ndpi_full_decode_tile(
         &self,
         req: &TileRequest,
@@ -159,12 +168,10 @@ impl TiffPixelReader {
             || tile_origin_x >= level_w
             || tile_origin_y >= level_h
         {
-            return Err(WsiError::TileRead {
-                col: req.col,
-                row: req.row,
-                level: req.level.get(),
-                reason: "display tile origin out of bounds".into(),
-            });
+            return Err(WsiError::tile_read(
+                &tile_req,
+                "display tile origin out of bounds",
+            ));
         }
 
         let tile_w = req.tile_width.min((level_w - tile_origin_x) as u32);

@@ -395,6 +395,74 @@ fn to_rgb_windowed_f32_3ch_direct() {
     assert_eq!(img.get_pixel(0, 0).0, [0, 128, 255, 255]);
 }
 
+#[test]
+fn windowed_conversion_rounds_clamps_and_reads_gray_from_either_layout() {
+    let window = DisplayWindow::new(100.0, 1100.0).unwrap();
+    for layout in [CpuTileLayout::Interleaved, CpuTileLayout::Planar] {
+        let gray_u16 = CpuTile {
+            width: 4,
+            height: 1,
+            channels: 1,
+            color_space: ColorSpace::Grayscale,
+            layout,
+            data: CpuTileData::u16(vec![0, 600, 602, 5000]),
+        };
+        assert_eq!(
+            gray_u16.to_rgb_windowed(&window).unwrap().into_raw(),
+            [0, 0, 0, 128, 128, 128, 128, 128, 128, 255, 255, 255]
+        );
+        let gray_f32 = CpuTile {
+            width: 2,
+            height: 1,
+            channels: 1,
+            color_space: ColorSpace::Grayscale,
+            layout,
+            data: CpuTileData::f32(vec![350.0, 1099.0]),
+        };
+        assert_eq!(
+            gray_f32.to_rgba_windowed(&window).unwrap().into_raw(),
+            [64, 64, 64, 255, 255, 255, 255, 255]
+        );
+    }
+}
+
+#[test]
+fn windowed_conversion_names_unsupported_channel_layouts() {
+    let window = DisplayWindow::new(0.0, 1.0).unwrap();
+    let message = |channels: u16, layout: CpuTileLayout, data: CpuTileData| {
+        let tile = CpuTile {
+            width: 1,
+            height: 1,
+            channels,
+            color_space: ColorSpace::Unknown,
+            layout,
+            data,
+        };
+        let rgb = tile.to_rgb_windowed(&window).unwrap_err().to_string();
+        let rgba = tile.to_rgba_windowed(&window).unwrap_err().to_string();
+        assert_eq!(rgb, rgba);
+        rgb
+    };
+
+    assert_eq!(
+        message(2, CpuTileLayout::Interleaved, CpuTileData::u16(vec![0; 2])),
+        "display conversion error: unsupported channel count 2 for windowed conversion"
+    );
+    assert_eq!(
+        message(
+            2,
+            CpuTileLayout::Interleaved,
+            CpuTileData::f32(vec![0.0; 2])
+        ),
+        "display conversion error: unsupported channel count 2 for F32 windowed conversion"
+    );
+    // Float RGB converts from interleaved samples only.
+    assert_eq!(
+        message(3, CpuTileLayout::Planar, CpuTileData::f32(vec![0.0; 3])),
+        "display conversion error: unsupported channel count 3 for F32 windowed conversion"
+    );
+}
+
 // --- Arc Palette ---
 
 #[test]

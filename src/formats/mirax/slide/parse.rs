@@ -41,16 +41,6 @@ struct MiraxIndexSources {
 }
 
 impl MiraxSlide {
-    pub(in crate::formats::mirax) fn parse_with_cache_config(
-        path: &Path,
-        cache_config: CacheConfig,
-    ) -> Result<Self, WsiError> {
-        Self::parse_with_config(
-            path,
-            BackendOpenConfig::new(cache_config, crate::SlideLimits::default()),
-        )
-    }
-
     pub(in crate::formats::mirax) fn parse_with_config(
         path: &Path,
         config: BackendOpenConfig,
@@ -99,15 +89,14 @@ impl MiraxSlide {
         open_files: HashMap<PathBuf, CachedMiraxFile>,
     ) -> Self {
         let mut private_cache_budget = config.cache_config.private_cache_budget(2);
-        let decoded_cache = PrivateCache::new(private_cache_budget.allocate_share());
-        let associated_cache = PrivateCache::new(private_cache_budget.allocate_share());
+        let decoded_images = SourceBlockCache::new(private_cache_budget.allocate_share());
+        let associated_cache = AssociatedImageCache::new(private_cache_budget.allocate_share());
         Self {
             probe: Default::default(),
             limits: config.limits,
             shared,
-            source_flights: crate::core::cache::TileFlights::new(decoded_cache.capacity_bytes()),
-            decoded_images: Mutex::new(decoded_cache),
-            associated_cache: Mutex::new(associated_cache),
+            decoded_images,
+            associated_cache,
             open_files: Mutex::new(
                 open_files
                     .into_iter()
@@ -498,9 +487,7 @@ fn load_data_index_sources(
     )?;
 
     let hier_root = (INDEX_VERSION.len() + ini.slide_id.len()) as u64;
-    index_file
-        .seek(SeekFrom::Start(hier_root))
-        .map_err(|source| WsiError::io_with_path(&ini.index_path, source))?;
+    seek_to(&mut index_file, &ini.index_path, hier_root)?;
     let seek_location = read_u32_le(&mut index_file, &ini.index_path)? as u64;
 
     let mut quickhash_files = HashMap::new();
@@ -650,6 +637,11 @@ fn assemble_shared(
     associated_metadata: HashMap<String, AssociatedImage>,
     datafile_identities: HashMap<PathBuf, FileIdentity>,
 ) -> (MiraxShared, HashMap<PathBuf, CachedMiraxFile>) {
+    let mut source_dependencies = vec![
+        sources.hierarchy.ini.slidedat_path.clone(),
+        sources.hierarchy.ini.index_path.clone(),
+    ];
+    source_dependencies.extend(sources.hierarchy.ini.datafile_paths.iter().cloned());
     let level_builders = sources.hierarchy.level_builders;
     let mut dataset_levels = Vec::with_capacity(level_builders.len());
     let mut levels = Vec::with_capacity(level_builders.len());
@@ -690,6 +682,7 @@ fn assemble_shared(
     (
         MiraxShared {
             dataset,
+            source_dependencies,
             levels,
             associated: sources.associated,
             datafile_identities,

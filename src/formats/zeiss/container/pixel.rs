@@ -150,19 +150,26 @@ pub(in crate::formats::zeiss) struct Bitmap {
 }
 
 impl Bitmap {
+    /// Bytes of one row and of the whole image of a `width` x `height`
+    /// bitmap.
+    fn layout(pixel_type: PixelType, width: u32, height: u32) -> Result<(usize, usize), WsiError> {
+        let stride = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(pixel_type.bytes_per_pixel()))
+            .ok_or_else(|| invalid("CZI bitmap row size overflows"))?;
+        let length = stride
+            .checked_mul(usize::try_from(height).unwrap_or(usize::MAX))
+            .ok_or_else(|| invalid("CZI bitmap size overflows"))?;
+        Ok((stride, length))
+    }
+
     pub(in crate::formats::zeiss) fn new(
         pixel_type: PixelType,
         width: u32,
         height: u32,
         data: Vec<u8>,
     ) -> Result<Self, WsiError> {
-        let stride = usize::try_from(width)
-            .ok()
-            .and_then(|width| width.checked_mul(pixel_type.bytes_per_pixel()))
-            .ok_or_else(|| invalid("CZI bitmap row size overflows"))?;
-        let expected = stride
-            .checked_mul(usize::try_from(height).unwrap_or(usize::MAX))
-            .ok_or_else(|| invalid("CZI bitmap size overflows"))?;
+        let (stride, expected) = Self::layout(pixel_type, width, height)?;
         if data.len() != expected {
             return Err(invalid(format!(
                 "CZI bitmap byte count mismatch: expected {expected}, got {}",
@@ -183,14 +190,14 @@ impl Bitmap {
         width: u32,
         height: u32,
     ) -> Result<Self, WsiError> {
-        let stride = usize::try_from(width)
-            .ok()
-            .and_then(|width| width.checked_mul(pixel_type.bytes_per_pixel()))
-            .ok_or_else(|| invalid("CZI bitmap row size overflows"))?;
-        let length = stride
-            .checked_mul(usize::try_from(height).unwrap_or(usize::MAX))
-            .ok_or_else(|| invalid("CZI bitmap size overflows"))?;
-        Self::new(pixel_type, width, height, vec![0; length])
+        let (stride, length) = Self::layout(pixel_type, width, height)?;
+        Ok(Self {
+            pixel_type,
+            width,
+            height,
+            stride,
+            data: vec![0; length],
+        })
     }
 
     pub(in crate::formats::zeiss) fn to_u16_vec(&self) -> Result<Vec<u16>, WsiError> {

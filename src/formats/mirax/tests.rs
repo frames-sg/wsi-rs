@@ -1,9 +1,20 @@
 use super::*;
+use crate::core::cache::CacheConfig;
 use std::io::Write;
 
 impl MiraxSlide {
     pub(super) fn parse(path: &Path) -> Result<Self, WsiError> {
         Self::parse_with_cache_config(path, CacheConfig::deterministic())
+    }
+
+    pub(super) fn parse_with_cache_config(
+        path: &Path,
+        cache_config: CacheConfig,
+    ) -> Result<Self, WsiError> {
+        Self::parse_with_config(
+            path,
+            BackendOpenConfig::new(cache_config, crate::SlideLimits::default()),
+        )
     }
 }
 

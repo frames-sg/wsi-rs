@@ -1,3 +1,4 @@
+use super::super::common::compression_from_tag;
 use super::metadata::{extract_encode_info_bytes, extract_iscan_fragment_bytes};
 use super::stitching::{joint_delta, ventana_snake_coords, BifArea, BifTile};
 use super::*;
@@ -395,6 +396,94 @@ fn parse_level0_xml_rejects_coordinate_and_confidence_overflow() {
 }
 
 #[test]
+fn parse_level0_xml_names_the_axis_whose_overlap_total_overflows() {
+    let area = |grid: &str, joints: &str| {
+        format!(
+            r#"<EncodeInfo><SlideStitchInfo><ImageInfo AOIScanned="1" {grid} Pos-X="0" Pos-Y="0">{joints}</ImageInfo></SlideStitchInfo></EncodeInfo>"#
+        )
+    };
+    let joint = |direction: &str, overlap: &str, confidence: i64| {
+        format!(
+            r#"<TileJointInfo Direction="{direction}" OverlapX="{overlap}" OverlapY="{overlap}" Confidence="{confidence}" Tile1="1" Tile2="2"/>"#
+        )
+    };
+    let row = r#"NumCols="2" NumRows="1""#;
+    let column = r#"NumCols="1" NumRows="2""#;
+    for (xml, expected) in [
+        (
+            area(row, &joint("RIGHT", "1", i64::MAX).repeat(2)),
+            "Ventana BIF: aggregate X Confidence overflows",
+        ),
+        (
+            area(column, &joint("UP", "1", i64::MAX).repeat(2)),
+            "Ventana BIF: aggregate Y Confidence overflows",
+        ),
+        (
+            area(row, &joint("LEFT", "1e300", i64::MAX)),
+            "Ventana BIF: Confidence-weighted X overlap is out of range",
+        ),
+        (
+            area(column, &joint("UP", "1e300", i64::MAX)),
+            "Ventana BIF: Confidence-weighted Y overlap is out of range",
+        ),
+        (
+            area(row, &joint("RIGHT", "1", -1)),
+            "Ventana BIF: Confidence must be non-negative",
+        ),
+    ] {
+        let Err(error) = parse_level0_xml(&xml, 256, 256) else {
+            panic!("overflowing Ventana overlap totals must fail: {xml}")
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    // Confidence weights each axis separately: only UP joints move rows.
+    let xml = area(
+        r#"NumCols="2" NumRows="2""#,
+        &format!(
+            "{}{}{}",
+            joint("RIGHT", "10", 3),
+            joint("DOWN", "30", 1),
+            joint("UP", "8", 5)
+        ),
+    );
+    let bif = parse_level0_xml(&xml, 256, 256).unwrap();
+    assert_eq!(bif.tile_advance_x, 256.0 - (10.0 * 3.0 + 30.0) / 4.0);
+    assert_eq!(bif.tile_advance_y, 248.0);
+}
+
+#[test]
+fn parse_level0_xml_reads_unparsable_integers_as_zero() {
+    let area = |attributes: &str| {
+        format!(
+            r#"<EncodeInfo><SlideStitchInfo><ImageInfo {attributes} Pos-X="0" Pos-Y="0"/></SlideStitchInfo><AoiOrigin><AOI0 OriginX="left" OriginY="512"/></AoiOrigin></EncodeInfo>"#
+        )
+    };
+
+    let Err(error) = parse_level0_xml(
+        &area(r#"AOIScanned="1" NumCols="many" NumRows="1""#),
+        256,
+        256,
+    ) else {
+        panic!("an unparsable column count must be read as zero and rejected")
+    };
+    assert!(error.to_string().contains("(got 0x1)"), "{error}");
+
+    let unscanned = parse_level0_xml(
+        &area(r#"AOIScanned="yes" NumCols="2" NumRows="1""#),
+        256,
+        256,
+    )
+    .unwrap();
+    assert!(unscanned.areas.is_empty());
+
+    let bif =
+        parse_level0_xml(&area(r#"AOIScanned="1" NumCols="2" NumRows="1""#), 256, 256).unwrap();
+    assert_eq!((bif.areas[0].start_col, bif.areas[0].start_row), (0, 2));
+    assert_eq!(bif.tiles.len(), 2);
+}
+
+#[test]
 fn parse_level0_xml_rejects_non_finite_or_non_positive_geometry() {
     for attribute in [r#"Pos-X="NaN""#, r#"OverlapX="inf""#] {
         let xml = r#"<EncodeInfo><SlideStitchInfo><ImageInfo AOIScanned="1" NumCols="2" NumRows="1" Pos-X="0" Pos-Y="0"><TileJointInfo Direction="RIGHT" OverlapX="0" OverlapY="0" Confidence="1" Tile1="1" Tile2="2"/></ImageInfo></SlideStitchInfo></EncodeInfo>"#
@@ -741,6 +830,44 @@ fn extract_iscan_fragment_from_bytes_with_binary_wrapper() {
         result.as_deref(),
         Some("<iScan Magnification=\"40\" ScanRes=\"0.2528\"/>")
     );
+}
+
+#[test]
+fn iscan_properties_come_from_text_or_binary_xmp_tags() {
+    let level0_description = format!("level=0;{}", encode_info());
+    let iscan_properties = |xmp: SyntheticTag| {
+        let file = build_tiff(&[vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, 768),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 512),
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_LENGTH, 256),
+            SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, &level0_description),
+            xmp,
+        ]]);
+        let container = TiffContainer::open(file.path()).unwrap();
+        assert!(VentanaInterpreter.detect(&container));
+        let properties = VentanaInterpreter
+            .interpret(&container)
+            .unwrap()
+            .dataset
+            .properties;
+        ["ventana.Scanner", "openslide.objective-power"]
+            .map(|name| properties.get(name).map(str::to_owned))
+    };
+    let expected = [Some("DP200".to_owned()), Some("20".to_owned())];
+
+    let element = r#"<iScan Magnification="20" Scanner="DP200"></iScan>"#;
+    for xmp in [
+        SyntheticTag::ascii(tags::XMP, &format!("<xmp>{element}</xmp>")),
+        // Text after the terminating NUL does not change the element read.
+        SyntheticTag::ascii(tags::XMP, &format!("{element}\0<iScan Scanner=\"other\"/>")),
+        SyntheticTag::bytes(
+            tags::XMP,
+            [b"\xff\x00".as_slice(), element.as_bytes(), b"\0/>"].concat(),
+        ),
+    ] {
+        assert_eq!(iscan_properties(xmp), expected);
+    }
 }
 
 #[test]

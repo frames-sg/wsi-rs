@@ -1,5 +1,6 @@
 use super::super::*;
 use super::fixtures::MiraxFixture;
+use crate::core::cache::CacheConfig;
 use crate::core::registry::Slide;
 
 #[test]

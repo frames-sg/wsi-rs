@@ -13,9 +13,9 @@ use super::offset_tables::{
     checked_padded_fragment_len, read_basic_offset_table_at, read_extended_offset_tables_le,
 };
 use super::{
-    explicit_vr_uses_u32_length, DICOM_ITEM_TAG_LE, DICOM_SEQUENCE_DELIMITER_TAG_LE,
-    EXPLICIT_VR_LONG_HEADER_LEN, EXTENDED_OFFSET_TABLE_LENGTHS_TAG_LE,
-    EXTENDED_OFFSET_TABLE_TAG_LE, PIXEL_DATA_TAG_LE,
+    explicit_vr_uses_u32_length, item_tag_and_length, DICOM_ITEM_TAG_LE,
+    DICOM_SEQUENCE_DELIMITER_TAG_LE, EXPLICIT_VR_LONG_HEADER_LEN,
+    EXTENDED_OFFSET_TABLE_LENGTHS_TAG_LE, EXTENDED_OFFSET_TABLE_TAG_LE, PIXEL_DATA_TAG_LE,
 };
 use crate::formats::dicom::preflight::preflight_file_meta;
 
@@ -27,6 +27,7 @@ struct DicomEncapsulatedLayout {
 
 pub(in super::super) fn scan_encapsulated_frames_raw_little_endian_controlled(
     path: &Path,
+    transfer_syntax_uid: &str,
     number_of_frames: u32,
     control: Option<&crate::ReadControl>,
 ) -> Result<Option<FastDicomFrameIndex>, WsiError> {
@@ -92,6 +93,24 @@ pub(in super::super) fn scan_encapsulated_frames_raw_little_endian_controlled(
         Some(number_of_frames),
         control,
     )?;
+    if offset_table.is_empty() && extended_offset_tables.is_none() {
+        if let Some(frame_ranges) = super::j2k_frames::ranges(
+            &file,
+            path,
+            transfer_syntax_uid,
+            &fragments,
+            number_of_frames,
+            control,
+        )? {
+            return Ok(Some(FastDicomFrameIndex {
+                frames: DicomEncapsulatedFrames {
+                    fragments,
+                    frame_ranges,
+                },
+                mapping: crate::DicomIndexMapping::Jpeg2000CodestreamItems,
+            }));
+        }
+    }
     let index = super::offset_tables::build_encapsulated_frame_index_with_mapping(
         path,
         fragments,
@@ -118,17 +137,13 @@ fn build_single_fragment_index_from_extended_offsets(
         .ok_or_else(|| WsiError::invalid_slide(path, "DICOM Pixel Data offset overflow"))?;
     let mut item_header = [0u8; 8];
     read_exact_file_at_controlled(file, path, offset_table_item, &mut item_header, control)?;
-    if item_header[0..4] != DICOM_ITEM_TAG_LE {
+    let (tag, basic_offset_table_len) = item_tag_and_length(item_header);
+    if tag != DICOM_ITEM_TAG_LE {
         return Err(WsiError::invalid_slide(
             path,
             "DICOM Pixel Data is missing its basic offset table item",
         ));
     }
-    let basic_offset_table_len = u32::from_le_bytes(
-        item_header[4..8]
-            .try_into()
-            .expect("DICOM item length header is 4 bytes"),
-    );
     if !basic_offset_table_len.is_multiple_of(4) {
         return Err(WsiError::invalid_slide(
             path,
@@ -186,14 +201,11 @@ fn build_single_fragment_index_from_extended_offsets(
     let last = fragments
         .last()
         .ok_or_else(|| WsiError::invalid_slide(path, "DICOM extended offset table is empty"))?;
-    let delimiter_offset = last
-        .payload_offset
-        .checked_add(u64::from(last.len))
-        .ok_or_else(|| {
-            WsiError::invalid_slide(path, "DICOM pixel sequence delimiter offset overflow")
-        })?;
+    let delimiter_offset = last.payload_end().ok_or_else(|| {
+        WsiError::invalid_slide(path, "DICOM pixel sequence delimiter offset overflow")
+    })?;
     read_exact_file_at_controlled(file, path, delimiter_offset, &mut item_header, control)?;
-    if item_header[0..4] != DICOM_SEQUENCE_DELIMITER_TAG_LE || item_header[4..8] != [0; 4] {
+    if item_tag_and_length(item_header) != (DICOM_SEQUENCE_DELIMITER_TAG_LE, 0) {
         return Err(WsiError::invalid_slide(
             path,
             "DICOM final fragment is not followed by a valid sequence delimiter",
@@ -222,12 +234,7 @@ fn validate_extended_item_header_sample(
         let fragment = &fragments[frame_index];
         let mut header = [0u8; 8];
         read_exact_file_at_controlled(file, path, fragment.item_offset, &mut header, control)?;
-        let item_len = u32::from_le_bytes(
-            header[4..8]
-                .try_into()
-                .expect("DICOM item length header is 4 bytes"),
-        );
-        if header[0..4] != DICOM_ITEM_TAG_LE || item_len != fragment.len {
+        if !fragment.matches_item_header(header) {
             return Err(WsiError::invalid_slide(
                 path,
                 format!("DICOM frame {frame_index} Item header does not match its extended length"),
@@ -292,7 +299,7 @@ fn find_encapsulated_layout_le(
     Ok(None)
 }
 
-struct HeaderWindowReader<'a> {
+pub(super) struct HeaderWindowReader<'a> {
     file: &'a File,
     path: &'a Path,
     file_len: u64,
@@ -304,7 +311,7 @@ struct HeaderWindowReader<'a> {
 impl<'a> HeaderWindowReader<'a> {
     const WINDOW_BYTES: usize = 64 * 1024;
 
-    fn new(
+    pub(super) fn new(
         file: &'a File,
         path: &'a Path,
         file_len: u64,
@@ -320,7 +327,7 @@ impl<'a> HeaderWindowReader<'a> {
         }
     }
 
-    fn read_exact_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), WsiError> {
+    pub(super) fn read_exact_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), WsiError> {
         let end = offset.checked_add(buffer.len() as u64).ok_or_else(|| {
             WsiError::invalid_slide(self.path, "DICOM header read offset overflow")
         })?;
@@ -526,17 +533,8 @@ fn read_item_header(
     }
     let mut header = [0u8; 8];
     reader.read_exact_at(offset, &mut header)?;
-    Ok((
-        header[0..4]
-            .try_into()
-            .expect("DICOM item tag is four bytes"),
-        u32::from_le_bytes(
-            header[4..8]
-                .try_into()
-                .expect("DICOM item length is four bytes"),
-        ),
-        value_offset,
-    ))
+    let (tag, length) = item_tag_and_length(header);
+    Ok((tag, length, value_offset))
 }
 
 fn checked_value_end(
@@ -601,12 +599,7 @@ pub(in super::super) fn scan_raw_encapsulated_pixel_sequence_with_reader_control
         check_cancelled_opt(control)?;
         let mut item_header = [0u8; 8];
         read_exact_at(reader, path, cursor, &mut item_header)?;
-        let tag = &item_header[0..4];
-        let len = u32::from_le_bytes(
-            item_header[4..8]
-                .try_into()
-                .expect("DICOM item length header is 4 bytes"),
-        );
+        let (tag, len) = item_tag_and_length(item_header);
         cursor = cursor
             .checked_add(item_header.len() as u64)
             .ok_or_else(|| WsiError::invalid_slide(path, "DICOM raw item offset overflow"))?;

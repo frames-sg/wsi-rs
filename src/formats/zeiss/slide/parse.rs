@@ -7,12 +7,9 @@ struct ValidatedCzi {
     czi: CziContainer,
     preflight_file: File,
     source_identity: FileIdentity,
-    header: FileHeaderInfo,
     xml: String,
     summary: MetadataSummary,
-    statistics: SubBlockStatistics,
     attachments: Vec<AttachmentInfo>,
-    subblocks: Vec<DirectorySubBlockInfo>,
     /// Data part of each subblock, in directory order.
     subblock_data: Vec<ByteRange>,
 }
@@ -37,16 +34,6 @@ struct CziAssociatedImages {
 }
 
 impl ZeissSlide {
-    pub(in crate::formats::zeiss) fn parse_with_cache_config(
-        path: &Path,
-        cache_config: CacheConfig,
-    ) -> Result<Self, WsiError> {
-        Self::parse_with_config(
-            path,
-            BackendOpenConfig::new(cache_config, crate::SlideLimits::default()),
-        )
-    }
-
     pub(in crate::formats::zeiss) fn parse_with_config(
         path: &Path,
         config: BackendOpenConfig,
@@ -55,9 +42,7 @@ impl ZeissSlide {
         let mut parts = build_dataset_parts(path, validated, config.limits)?;
         let associated =
             probe_associated_images(path, &mut parts.czi, &parts.attachments, config.limits)?;
-        let mut slide = assemble_slide(path, config.cache_config, parts, associated);
-        slide.limits = config.limits;
-        Ok(slide)
+        Ok(assemble_slide(path, config, parts, associated))
     }
 }
 
@@ -125,7 +110,7 @@ fn open_and_validate_czi(
         }
         let payload_end = attachment
             .file_position
-            .checked_add(32 + 256)
+            .checked_add(container::format::ATTACHMENT_DATA_OFFSET)
             .and_then(|offset| offset.checked_add(attachment.data_size))
             .ok_or_else(|| WsiError::invalid_slide(path, "CZI attachment range overflows"))?;
         if payload_end > file_len {
@@ -155,7 +140,6 @@ fn open_and_validate_czi(
             ));
         }
     }
-    let header = czi.file_header().clone();
     let xml = czi
         .metadata_xml()
         .map_err(|source| WsiError::DisplayConversion(source.to_string()))?;
@@ -195,12 +179,9 @@ fn open_and_validate_czi(
         }
     }
     Ok(ValidatedCzi {
-        header,
         xml,
         summary,
-        statistics: czi.statistics().clone(),
         attachments: czi.attachments().to_vec(),
-        subblocks: czi.subblocks().to_vec(),
         subblock_data,
         source_identity,
         preflight_file,
@@ -213,12 +194,14 @@ fn build_dataset_parts(
     mut input: ValidatedCzi,
     limits: crate::SlideLimits,
 ) -> Result<CziDatasetParts, WsiError> {
-    let scene_indices = scene_indices(&input.statistics, &input.summary)?;
+    let statistics = input.czi.statistics();
+    let subblocks = input.czi.subblocks();
+    let scene_indices = scene_indices(statistics, &input.summary)?;
     if scene_indices.is_empty() {
         return Err(WsiError::invalid_slide(path, "Zeiss slide has no scenes"));
     }
 
-    let level_ratios = common_level_ratios(&input.subblocks, &scene_indices, &input.statistics)?;
+    let level_ratios = common_level_ratios(subblocks, &scene_indices, statistics)?;
     if level_ratios.len() > MAX_CZI_LEVELS {
         return Err(WsiError::invalid_slide(
             path,
@@ -228,9 +211,9 @@ fn build_dataset_parts(
             ),
         ));
     }
-    let canvas_origin = canvas_origin(&input.statistics);
-    let subblock_origin = subblock_origin(&input.subblocks);
-    let canvas_dimensions = canvas_dimensions(&input.statistics, &input.summary, path)?;
+    let canvas_origin = canvas_origin(statistics);
+    let subblock_origin = subblock_origin(subblocks);
+    let canvas_dimensions = canvas_dimensions(statistics, &input.summary, path)?;
     if canvas_dimensions.0 == 0
         || canvas_dimensions.1 == 0
         || canvas_dimensions.0 > u64::from(u32::MAX)
@@ -246,8 +229,8 @@ fn build_dataset_parts(
     }
     let levels = build_levels(canvas_dimensions, &level_ratios);
     let mut canvas_level_subblocks = vec![Vec::new(); level_ratios.len()];
-    for subblock in &input.subblocks {
-        if !subblock_matches_default_plane(subblock, &input.statistics) {
+    for subblock in subblocks {
+        if !subblock_matches_default_plane(subblock, statistics) {
             continue;
         }
         let Some(level_ratio) = subblock_ratio(subblock) else {
@@ -259,9 +242,9 @@ fn build_dataset_parts(
         canvas_level_subblocks[level_slot].push(subblock.index);
     }
     let budget = crate::core::registry::OpenBudget::new(limits);
-    budget.retain_index((input.subblocks.len() as u64).saturating_mul(512))?;
+    budget.retain_index((subblocks.len() as u64).saturating_mul(512))?;
     let canvas_level_tile_subblocks = build_canvas_level_tile_subblocks_with_budget(
-        &input.subblocks,
+        subblocks,
         &canvas_level_subblocks,
         &levels,
         subblock_origin,
@@ -279,12 +262,12 @@ fn build_dataset_parts(
         }],
     }];
 
-    let quickhash = quickhash_for_zeiss(&input.header, &input.xml)?;
+    let quickhash = quickhash_for_zeiss(input.czi.file_header(), &input.xml)?;
     let dataset_id = dataset_id_from_quickhash(path, &quickhash, "quickhash")?;
     let properties = build_properties(
         &mut input.summary,
         &input.xml,
-        &input.statistics,
+        statistics,
         &scene_indices,
         canvas_origin,
         &quickhash,
@@ -403,7 +386,7 @@ fn probe_associated_images(
 
 fn assemble_slide(
     path: &Path,
-    cache_config: CacheConfig,
+    config: BackendOpenConfig,
     parts: CziDatasetParts,
     associated: CziAssociatedImages,
 ) -> ZeissSlide {
@@ -418,15 +401,15 @@ fn assemble_slide(
 
     // Full-resolution Zeiss blocks can be ~14.5 MiB. Reserve half of the same
     // aggregate budget for source reuse, rather than raising the memory cap.
-    let mut private_cache_budget = cache_config.private_cache_budget(6);
-    let subblock_cache = PrivateCache::new(private_cache_budget.allocate_shares(3));
+    let mut private_cache_budget = config.cache_config.private_cache_budget(6);
+    let subblock_cache = SourceBlockCache::new(private_cache_budget.allocate_shares(3));
     let level_cache = PrivateCache::new(private_cache_budget.allocate_share());
     let tile_cache = PrivateCache::new(private_cache_budget.allocate_share());
-    let associated_cache = PrivateCache::new(private_cache_budget.allocate_share());
+    let associated_cache = AssociatedImageCache::new(private_cache_budget.allocate_share());
 
     ZeissSlide {
         probe: Default::default(),
-        limits: crate::SlideLimits::default(),
+        limits: config.limits,
         source_path: path.to_path_buf(),
         location_path: Arc::from(path),
         source_identity: parts.source_identity,
@@ -435,9 +418,8 @@ fn assemble_slide(
         preflight_file: Mutex::new(parts.preflight_file),
         level_cache: Mutex::new(level_cache),
         tile_cache: Mutex::new(tile_cache),
-        source_flights: crate::core::cache::TileFlights::new(subblock_cache.capacity_bytes()),
-        subblock_cache: Mutex::new(subblock_cache),
-        associated_cache: Mutex::new(associated_cache),
+        subblock_cache,
+        associated_cache,
         associated_sources: associated.sources,
         subblock_origin: parts.subblock_origin,
         canvas_level_subblocks: parts.canvas_level_subblocks,

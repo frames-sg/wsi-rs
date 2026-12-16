@@ -474,3 +474,97 @@ fn grouped_frame_read_validates_item_header_from_the_grouped_window() {
         "one grouped window read must provide both Item headers and payload bytes"
     );
 }
+
+#[test]
+fn frame_read_spans_coalesce_within_the_gap_and_window_limits() {
+    let span = |frame_index: u32, start: u64, end: u64| DicomFrameReadSpan {
+        frame_index,
+        frame_range: 0..1,
+        start,
+        end,
+    };
+    let grouped = |spans: Vec<DicomFrameReadSpan>| {
+        group_frame_read_spans(spans)
+            .into_iter()
+            .map(|group| {
+                let frames = group
+                    .spans
+                    .iter()
+                    .map(|span| span.frame_index)
+                    .collect::<Vec<_>>();
+                (group.start, group.end, frames)
+            })
+            .collect::<Vec<_>>()
+    };
+    let gap = BATCH_FRAME_READ_MAX_GAP_BYTES;
+    let window = BATCH_FRAME_READ_MAX_SPAN_BYTES;
+
+    // Spans are taken in file order. A gap at the limit joins the read, one
+    // byte more starts another, and a span inside the read leaves its end.
+    assert_eq!(
+        grouped(vec![
+            span(3, 200 + 2 * gap + 1, 300 + 2 * gap + 1),
+            span(1, 10, 20),
+            span(0, 0, 100),
+            span(2, 100 + gap, 200 + gap),
+        ]),
+        vec![
+            (0, 200 + gap, vec![0, 1, 2]),
+            (200 + 2 * gap + 1, 300 + 2 * gap + 1, vec![3]),
+        ]
+    );
+    // A read grows to the window limit and no further.
+    assert_eq!(
+        grouped(vec![span(0, 0, window - 1), span(1, window - 1, window)]),
+        vec![(0, window, vec![0, 1])]
+    );
+    assert_eq!(
+        grouped(vec![span(0, 0, window), span(1, window, window + 1)]),
+        vec![(0, window, vec![0]), (window, window + 1, vec![1])]
+    );
+    assert!(grouped(Vec::new()).is_empty());
+}
+
+#[test]
+fn frame_read_span_covers_item_headers_and_payloads_of_every_fragment() {
+    let path = Path::new("span.dcm");
+    let frames = DicomEncapsulatedFrames {
+        fragments: vec![
+            DicomFragmentRef {
+                item_offset: 100,
+                payload_offset: 108,
+                len: 10,
+            },
+            DicomFragmentRef {
+                item_offset: 118,
+                payload_offset: 126,
+                len: 6,
+            },
+        ],
+        frame_ranges: std::iter::once(0..2).collect(),
+    };
+
+    let span = frame_read_span(path, &frames, 0, 0..2, 3, 4, 5).unwrap();
+    assert_eq!(
+        (span.frame_index, span.frame_range, span.start, span.end),
+        (0, 0..2, 100, 132)
+    );
+
+    let error = frame_read_span(path, &frames, 7, 1..3, 3, 4, 5).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            WsiError::TileRead { col: 4, row: 5, level: 3, reason }
+                if reason == "encapsulated frame 7 has invalid fragment range"
+        ),
+        "{error}"
+    );
+    // The frame's fragments are checked before its span is measured.
+    let error = frame_read_span(path, &frames, 0, 0..0, 3, 4, 5).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("compressed DICOM frame has no fragments"),
+        "{error}"
+    );
+}

@@ -8,7 +8,7 @@
 - [cargo-vet](https://mozilla.github.io/cargo-vet/): every dependency must be audited or exempted.
 
 CI installs pinned versions of all three tools. Git dependencies are limited to the first-party
-repositories listed in `deny.toml`.
+repository listed in `deny.toml`.
 
 ## Audits
 
@@ -22,30 +22,30 @@ On Apple Silicon, `sha2` uses its `asm` feature (locally audited `sha2-asm`) so 
 (dataset IDs and `.svcache` checks) use the CPU's SHA-256 instructions. Tests check that the
 hardware and software paths agree. Building on macOS needs the system C toolchain.
 
-## Git Dependencies
+## First-Party Crates
 
 J2K ([frames-sg/j2k](https://github.com/frames-sg/j2k)) and JXR
-([frames-sg/jxr](https://github.com/frames-sg/jxr)) are first-party. `Cargo.toml` names each with a
-crates.io version and its Git `main` branch: builds from this repository use `main`, and the
-published crate resolves the crates.io release. JXR's `main` builds on J2K's `main`, so a build
-compiles one J2K.
+([frames-sg/jxr](https://github.com/frames-sg/jxr)) are first-party. wsi-rs depends on their
+crates.io releases, J2K 0.14 and JXR 0.5.3, and `Cargo.lock` pins them like every other dependency:
+every CI job builds with `--locked` from the committed lockfile. JXR 0.5.3 is built on the J2K 0.14
+release, so a build compiles one J2K.
 
-`cargo latest`, an alias in `.cargo/config.toml`, moves `Cargo.lock` to their newest commits and
-leaves every other dependency pinned. CI runs it before building with `--locked`, except the
-package, publish and Python wheel jobs, which build from the committed `Cargo.lock`. The C
-artifact job runs `cargo latest` before compiling the library. To identify the Git revisions in
-a released C library, use its accompanying SBOM. SPDX records each revision in the package's
-`downloadLocation`, and CycloneDX records it in the package URL's `vcs_url`.
+cargo-vet exempts the locked J2K and JXR versions in `supply-chain/config.toml`; they are reviewed
+in their own repositories.
 
-cargo-vet treats J2K and JXR packages as first-party (`audit-as-crates-io = false`); they are
-reviewed in their own repositories.
+## Git Dependencies
 
-The DICOM crates come from [frames-sg/dicom-rs](https://github.com/frames-sg/dicom-rs), branch
-`frames/core-0.9.1`: dicom-rs 0.9 with its date and time types moved from Chrono, which is
-unmaintained, to Jiff. wsi-rs uses no DICOM date or time API, so it builds against the fork and the
-crates.io release alike. The published crate resolves the crates.io release, which still depends on
-Chrono. `cargo latest` leaves the fork at its locked commit. cargo-vet checks the fork's packages as
-crates.io packages, exempted at the locked commit like the crates.io release before them.
+The DICOM crates are the only Git dependency. They come from
+[frames-sg/dicom-rs](https://github.com/frames-sg/dicom-rs), branch `frames/core-0.9.1`: dicom-rs
+0.9 with its date and time types moved from Chrono, which is unmaintained, to Jiff. wsi-rs uses no
+DICOM date or time API, so it builds against the fork and the crates.io release alike. The
+published crate resolves the crates.io release, which still depends on Chrono. cargo-vet checks the
+fork's packages as crates.io packages, exempted at the locked commit like the crates.io release
+before them.
+
+To identify the Git revision in a released C library, use its accompanying SBOM. SPDX records the
+revision in the package's `downloadLocation`, and CycloneDX records it in the package URL's
+`vcs_url`.
 
 ## Exceptions With an Expiry Date
 

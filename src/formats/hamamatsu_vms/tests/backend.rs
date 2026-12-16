@@ -6,6 +6,38 @@ use crate::core::registry::Slide;
 use crate::formats::hamamatsu_vms::model::VmsLevel;
 
 #[test]
+fn svcache_freshness_includes_vms_companion_images() {
+    let fixture = VmsFixture::complete();
+    let cache = crate::default_svcache_path(&fixture.path);
+    crate::build_svcache(&fixture.path, &cache).unwrap();
+    let before = crate::Slide::open(&cache)
+        .unwrap()
+        .read_associated("macro")
+        .unwrap()
+        .data()
+        .as_u8()
+        .unwrap()[..3]
+        .to_vec();
+
+    fs::copy(&fixture.image_paths[0], &fixture.macro_path).unwrap();
+    assert!(!crate::svcache_matches_source(&cache, &fixture.path).unwrap());
+
+    let source = crate::Slide::open_with_options(
+        &fixture.path,
+        crate::SlideOpenOptions::default().with_svcache_policy(crate::SvcachePolicy::PreferFresh),
+    )
+    .unwrap()
+    .read_associated("macro")
+    .unwrap();
+    assert_ne!(source.data().as_u8().unwrap()[..3], before);
+    assert!(crate::Slide::open_with_options(
+        &fixture.path,
+        crate::SlideOpenOptions::default().with_svcache_policy(crate::SvcachePolicy::RequireFresh),
+    )
+    .is_err());
+}
+
+#[test]
 fn complete_vms_probes_opens_and_exposes_normalized_metadata() {
     let fixture = VmsFixture::complete();
     let backend = HamamatsuVmsBackend::new();
@@ -99,7 +131,7 @@ fn configured_metadata_limit_rejects_vms_ini_before_open_allocations() {
 fn backend_default_and_empty_level_return_defined_results() {
     let _backend = HamamatsuVmsBackend::default();
     assert!(matches!(
-        VmsLevel::new(Path::new("slide.vms"), Vec::new(), 1, 1, 1),
+        VmsLevel::new(Path::new("slide.vms"), Vec::new(), 1, 1),
         Err(WsiError::InvalidSlide { path, message })
             if path == Path::new("slide.vms") && message.contains("no JPEG shards")
     ));

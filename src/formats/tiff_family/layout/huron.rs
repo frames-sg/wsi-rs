@@ -4,15 +4,15 @@ use std::collections::HashMap;
 
 use crate::core::types::*;
 use crate::formats::tiff_family::container::{tags, TiffContainer};
-use crate::formats::tiff_family::error::{IfdId, TiffParseError};
+use crate::formats::tiff_family::error::TiffParseError;
 use crate::properties::Properties;
 
 use super::common::{
-    add_tiff_resolution_properties, associated_channels, averaged_downsample, compression_from_tag,
-    ensure_supported_compression, regular_tiff_level, stripped_tile_source, tiled_ifd_descriptor,
-    ResolutionStyle, SingleSceneTiffLayout,
+    add_tiff_resolution_properties, tiled_ifd_descriptor, ResolutionStyle, SingleSceneTiffLayout,
 };
-use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
+use super::ifd::{insert_stripped_associated, is_tiled, regular_pyramid, supported_compression};
+use super::metadata::key_value_entries;
+use super::{DatasetLayout, TiffLayoutInterpreter};
 
 pub(crate) struct HuronInterpreter;
 
@@ -25,9 +25,7 @@ impl TiffLayoutInterpreter for HuronInterpreter {
         let Some(&first_ifd) = container.top_ifds().first() else {
             return false;
         };
-        container
-            .ifd_by_id(first_ifd)
-            .is_ok_and(|ifd| ifd.tags.contains_key(&tags::TILE_WIDTH))
+        is_tiled(container, first_ifd)
             && container
                 .get_string(first_ifd, tags::MAKE)
                 .is_ok_and(|make| make.starts_with("Huron"))
@@ -53,10 +51,9 @@ impl TiffLayoutInterpreter for HuronInterpreter {
                     )));
                 }
             }
-            let ifd = container.ifd_by_id(ifd_id)?;
-            let compression = compression_from_tag(container.get_u32(ifd_id, tags::COMPRESSION)?);
-            ensure_supported_compression("Huron", compression)?;
-            if ifd.tags.contains_key(&tags::TILE_WIDTH) {
+            // Every IFD must be decodable, whether or not it is exposed.
+            let compression = supported_compression("Huron", container, ifd_id)?;
+            if is_tiled(container, ifd_id) {
                 tiled.push(tiled_ifd_descriptor(container, ifd_id, compression)?);
                 continue;
             }
@@ -71,11 +68,11 @@ impl TiffLayoutInterpreter for HuronInterpreter {
                 }
             };
             if let Some(name) = name {
-                insert_associated(
+                insert_stripped_associated(
+                    "Huron",
                     container,
                     ifd_id,
                     name,
-                    compression,
                     &mut associated_images,
                     &mut associated_sources,
                 )?;
@@ -87,32 +84,8 @@ impl TiffLayoutInterpreter for HuronInterpreter {
             ));
         }
 
-        let base_dims = (tiled[0].width, tiled[0].height);
-        let mut levels = Vec::with_capacity(tiled.len());
-        let mut tile_sources = HashMap::with_capacity(tiled.len());
-        for (index, ifd) in tiled.iter().enumerate() {
-            let downsample = if index == 0 {
-                1.0
-            } else {
-                averaged_downsample(base_dims, (ifd.width, ifd.height))
-            };
-            levels.push(regular_tiff_level(
-                "Huron",
-                ifd.width,
-                ifd.height,
-                ifd.tile_width,
-                ifd.tile_height,
-                downsample,
-            )?);
-            tile_sources.insert(
-                TileSourceKey::plane0(index as u32),
-                TileSource::TiledIfd {
-                    ifd_id: ifd.ifd_id,
-                    jpeg_tables: ifd.jpeg_tables.clone(),
-                    compression: ifd.compression,
-                },
-            );
-        }
+        let (levels, tile_sources) =
+            regular_pyramid("Huron", &tiled, |ifd| ifd.jpeg_tables.clone())?;
 
         let mut properties = parse_properties(description);
         add_tiff_resolution_properties(
@@ -140,47 +113,10 @@ impl TiffLayoutInterpreter for HuronInterpreter {
 fn parse_properties(description: &str) -> Properties {
     let mut properties = Properties::new();
     properties.insert("openslide.vendor", "huron");
-    for line in description.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        if !key.is_empty() {
-            properties.insert(format!("huron.{key}"), value.to_owned());
-        }
+    for (key, value) in key_value_entries(description.lines()) {
+        properties.insert(format!("huron.{key}"), value);
     }
     properties
-}
-
-fn insert_associated(
-    container: &TiffContainer,
-    ifd_id: IfdId,
-    name: &str,
-    compression: Compression,
-    images: &mut HashMap<String, AssociatedImage>,
-    sources: &mut HashMap<String, TileSource>,
-) -> Result<(), TiffParseError> {
-    let width = u32::try_from(container.get_u64(ifd_id, tags::IMAGE_WIDTH)?)
-        .map_err(|_| TiffParseError::Structure(format!("Huron {name} width exceeds u32")))?;
-    let height = u32::try_from(container.get_u64(ifd_id, tags::IMAGE_LENGTH)?)
-        .map_err(|_| TiffParseError::Structure(format!("Huron {name} height exceeds u32")))?;
-    if width == 0 || height == 0 {
-        return Ok(());
-    }
-    images.insert(
-        name.to_owned(),
-        AssociatedImage::new(
-            (width, height),
-            SampleType::Uint8,
-            associated_channels(container, ifd_id),
-        ),
-    );
-    sources.insert(
-        name.to_owned(),
-        stripped_tile_source(container, ifd_id, compression)?,
-    );
-    Ok(())
 }
 
 #[cfg(test)]

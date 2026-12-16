@@ -40,17 +40,7 @@ impl Properties {
 
     pub fn background_color(&self) -> [u8; 3] {
         self.get("openslide.background-color")
-            .and_then(|s| {
-                let s = s.trim_start_matches('#');
-                if s.len() == 6 {
-                    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-                    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-                    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-                    Some([r, g, b])
-                } else {
-                    None
-                }
-            })
+            .and_then(|s| parse_rgb_hex(s.trim_start_matches('#')))
             .unwrap_or([255, 255, 255])
     }
 
@@ -75,6 +65,16 @@ impl Properties {
     pub fn is_empty(&self) -> bool {
         self.raw.is_empty()
     }
+}
+
+/// Parses `RRGGBB`, six hex digits with no prefix, as a color. Any other
+/// text, including text that is not ASCII, is `None`.
+pub(crate) fn parse_rgb_hex(hex: &str) -> Option<[u8; 3]> {
+    if hex.len() != 6 {
+        return None;
+    }
+    let channel = |start: usize| u8::from_str_radix(hex.get(start..start + 2)?, 16).ok();
+    Some([channel(0)?, channel(2)?, channel(4)?])
 }
 
 #[cfg(test)]

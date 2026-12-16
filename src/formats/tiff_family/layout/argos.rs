@@ -9,10 +9,10 @@ use crate::formats::tiff_family::error::{IfdId, TiffParseError};
 use crate::properties::Properties;
 
 use super::common::{
-    add_tiff_resolution_properties, associated_channels, averaged_downsample, checked_tile_grid,
-    compression_from_tag, ensure_supported_compression, stripped_tile_source, tiled_ifd_descriptor,
+    add_tiff_resolution_properties, averaged_downsample, checked_tile_grid, tiled_ifd_descriptor,
     ResolutionStyle, SingleSceneTiffLayout, TiledIfdDescriptor as TiledIfd,
 };
+use super::ifd::{insert_stripped_associated, is_tiled, supported_compression};
 use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
 
 const ARGOS_METADATA_TAG: u16 = 65_000;
@@ -53,10 +53,7 @@ impl TiffLayoutInterpreter for ArgosInterpreter {
         let Some(&first_ifd) = container.top_ifds().first() else {
             return false;
         };
-        if !container
-            .ifd_by_id(first_ifd)
-            .is_ok_and(|ifd| ifd.tags.contains_key(&tags::TILE_WIDTH))
-        {
+        if !is_tiled(container, first_ifd) {
             return false;
         }
         let Ok(raw) = container.get_string(first_ifd, ARGOS_METADATA_TAG) else {
@@ -240,12 +237,10 @@ fn collect_leaf_properties(node: &XmlNode, prefix: &str, properties: &mut Proper
 fn collect_tiled_ifds(container: &TiffContainer) -> Result<Vec<TiledIfd>, TiffParseError> {
     let mut tiled = Vec::new();
     for &ifd_id in container.top_ifds() {
-        let ifd = container.ifd_by_id(ifd_id)?;
-        if !ifd.tags.contains_key(&tags::TILE_WIDTH) {
+        if !is_tiled(container, ifd_id) {
             continue;
         }
-        let compression = compression_from_tag(container.get_u32(ifd_id, tags::COMPRESSION)?);
-        ensure_supported_compression("ARGOS", compression)?;
+        let compression = supported_compression("ARGOS", container, ifd_id)?;
         tiled.push(tiled_ifd_descriptor(container, ifd_id, compression)?);
     }
     if tiled.is_empty() {
@@ -437,11 +432,7 @@ fn associated_images(container: &TiffContainer) -> Result<AssociatedImageSources
     let mut sources = HashMap::new();
     let count = container.top_ifds().len();
     for (index, &ifd_id) in container.top_ifds().iter().enumerate() {
-        if container
-            .ifd_by_id(ifd_id)?
-            .tags
-            .contains_key(&tags::TILE_WIDTH)
-        {
+        if is_tiled(container, ifd_id) {
             continue;
         }
         let name = match count.checked_sub(index) {
@@ -449,40 +440,9 @@ fn associated_images(container: &TiffContainer) -> Result<AssociatedImageSources
             Some(1) => "macro",
             _ => continue,
         };
-        insert_stripped_associated(container, ifd_id, name, &mut images, &mut sources)?;
+        insert_stripped_associated("ARGOS", container, ifd_id, name, &mut images, &mut sources)?;
     }
     Ok((images, sources))
-}
-
-fn insert_stripped_associated(
-    container: &TiffContainer,
-    ifd_id: IfdId,
-    name: &str,
-    images: &mut HashMap<String, AssociatedImage>,
-    sources: &mut HashMap<String, TileSource>,
-) -> Result<(), TiffParseError> {
-    let width = u32::try_from(container.get_u64(ifd_id, tags::IMAGE_WIDTH)?)
-        .map_err(|_| TiffParseError::Structure(format!("ARGOS {name} width exceeds u32")))?;
-    let height = u32::try_from(container.get_u64(ifd_id, tags::IMAGE_LENGTH)?)
-        .map_err(|_| TiffParseError::Structure(format!("ARGOS {name} height exceeds u32")))?;
-    if width == 0 || height == 0 {
-        return Ok(());
-    }
-    let compression = compression_from_tag(container.get_u32(ifd_id, tags::COMPRESSION)?);
-    ensure_supported_compression("ARGOS", compression)?;
-    images.insert(
-        name.to_owned(),
-        AssociatedImage::new(
-            (width, height),
-            SampleType::Uint8,
-            associated_channels(container, ifd_id),
-        ),
-    );
-    sources.insert(
-        name.to_owned(),
-        stripped_tile_source(container, ifd_id, compression)?,
-    );
-    Ok(())
 }
 
 #[cfg(test)]

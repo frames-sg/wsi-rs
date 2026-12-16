@@ -58,57 +58,48 @@ impl TiffPixelReader {
             req.row,
             "NDPI tile locations expect a WholeLevel tile layout",
         )?;
-        match source {
+        let (TileSource::NdpiJpeg {
+            ifd_id,
+            jpeg_header,
+            strip_offset,
+            strip_byte_count,
+            ..
+        }
+        | TileSource::NdpiFullDecode {
+            ifd_id,
+            jpeg_header,
+            strip_offset,
+            strip_byte_count,
+        }) = source
+        else {
+            return Err(WsiError::tile_read(req, "source is not an NDPI JPEG level"));
+        };
+        let restart = match source {
             TileSource::NdpiJpeg {
-                ifd_id,
-                jpeg_header,
                 mcu_starts_tag,
                 restart_interval,
-                strip_offset,
-                strip_byte_count,
                 ..
-            } => {
-                let restart =
-                    if ndpi_restart_segments_align_to_rows(level_w, vtw, *restart_interval) {
-                        self.ndpi_restart_framing(
-                            *ifd_id,
-                            jpeg_header,
-                            *mcu_starts_tag,
-                            *strip_offset,
-                            *strip_byte_count,
-                            (vtw, vth),
-                        )?
-                    } else {
-                        None
-                    };
-                Ok(NdpiParams {
-                    restart,
-                    strip: self.ndpi_strip_unit(
-                        *ifd_id,
-                        jpeg_header,
-                        *strip_offset,
-                        *strip_byte_count,
-                        (level_w, level_h),
-                    ),
-                })
-            }
-            TileSource::NdpiFullDecode {
-                ifd_id,
-                jpeg_header,
-                strip_offset,
-                strip_byte_count,
-            } => Ok(NdpiParams {
-                restart: None,
-                strip: self.ndpi_strip_unit(
+            } if ndpi_restart_segments_align_to_rows(level_w, vtw, *restart_interval) => self
+                .ndpi_restart_framing(
                     *ifd_id,
                     jpeg_header,
+                    *mcu_starts_tag,
                     *strip_offset,
                     *strip_byte_count,
-                    (level_w, level_h),
-                ),
-            }),
-            _ => Err(WsiError::tile_read(req, "source is not an NDPI JPEG level")),
-        }
+                    (vtw, vth),
+                )?,
+            _ => None,
+        };
+        Ok(NdpiParams {
+            restart,
+            strip: self.ndpi_strip_unit(
+                *ifd_id,
+                jpeg_header,
+                *strip_offset,
+                *strip_byte_count,
+                (level_w, level_h),
+            ),
+        })
     }
 
     /// The restart framing of a level, or `None` when the level header cannot
@@ -168,16 +159,6 @@ impl TiffPixelReader {
         }))
     }
 
-    pub(super) fn ndpi_tile_location(
-        &self,
-        req: &TileRequest,
-        source: &TileSource,
-        params: &NdpiParams,
-    ) -> Result<TileLocation, WsiError> {
-        self.ndpi_tile_location_kind(req, source, params)
-            .map(|(location, _)| location)
-    }
-
     /// Where `req` lies in its level's single JPEG, for tiles no restart
     /// interval serves; `None` when a restart interval does.
     pub(in super::super) fn ndpi_level_jpeg_location(
@@ -185,22 +166,21 @@ impl TiffPixelReader {
         req: &TileRequest,
     ) -> Result<Option<TileLocation>, WsiError> {
         let source = self.tile_source_for(req)?;
-        let params = self.location_params(req, source)?;
-        let SourceParams::Ndpi(params) = params.as_ref() else {
-            return Err(WsiError::tile_read(req, "NDPI source has tile parameters"));
-        };
-        let (location, restart) = self.ndpi_tile_location_kind(req, source, params)?;
+        let (location, restart) = self.ndpi_tile_location_kind(req, source)?;
         Ok((!restart).then_some(location))
     }
 
     /// The tile's location, and whether a restart interval serves it rather
     /// than the level's whole JPEG.
-    fn ndpi_tile_location_kind(
+    pub(super) fn ndpi_tile_location_kind(
         &self,
         req: &TileRequest,
         source: &TileSource,
-        params: &NdpiParams,
     ) -> Result<(TileLocation, bool), WsiError> {
+        let params = self.location_params(req, source)?;
+        let SourceParams::Ndpi(params) = params.as_ref() else {
+            return Err(WsiError::tile_read(req, "NDPI source has tile parameters"));
+        };
         let (level_w, level_h, vtw, vth) = self.ndpi_whole_level_geometry(
             req.scene,
             req.series,
@@ -288,8 +268,7 @@ impl TiffPixelReader {
                 .source_region(tile_region)
                 .tile_region(tile_region)
                 .build(self.locations.file_len)?;
-                let stored = StoredTile::new(width, height, vec![unit])?;
-                return Ok((TileLocation::Stored(stored), true));
+                return Ok((TileLocation::stored_unit(width, height, unit)?, true));
             }
         }
 
@@ -323,8 +302,7 @@ impl TiffPixelReader {
             builder = builder.prefix_suffix(strip.prefix.clone(), Arc::from(&[][..]));
         }
         let unit = builder.build(self.locations.file_len)?;
-        let stored = StoredTile::new(width, height, vec![unit])?;
-        Ok((TileLocation::Stored(stored), false))
+        Ok((TileLocation::stored_unit(width, height, unit)?, false))
     }
 }
 

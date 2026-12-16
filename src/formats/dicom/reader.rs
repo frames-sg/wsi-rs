@@ -53,6 +53,25 @@ impl SlideReader for DicomReader {
         &self.slide.dataset
     }
 
+    fn source_dependencies(&self) -> Vec<std::path::PathBuf> {
+        let mut paths = self
+            .slide
+            .levels
+            .iter()
+            .flat_map(|level| level.parts.iter())
+            .map(|image| image.frame_store.path.clone())
+            .chain(
+                self.slide
+                    .associated
+                    .values()
+                    .map(|image| image.frame_store.path.clone()),
+            )
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     fn tile_codec_kind(&self, req: &TileRequest) -> TileCodecKind {
         dicom_level_for_request(&self.slide, req)
             .map_or(TileCodecKind::Other, |level| level.tile_codec_kind(req))

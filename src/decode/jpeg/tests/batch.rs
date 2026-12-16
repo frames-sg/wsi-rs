@@ -76,27 +76,35 @@ fn j2k_batch_fast_path_reuses_default_color_plan_for_matching_overrides() {
 }
 
 #[test]
-fn j2k_batch_fast_path_rejects_mixed_effective_color_overrides() {
+fn j2k_prepared_batch_keeps_mixed_effective_color_overrides_per_tile() {
     let mut rgb = image::RgbImage::new(16, 16);
     for (idx, pixel) in rgb.pixels_mut().enumerate() {
         *pixel = image::Rgb([idx as u8, 100, 200]);
     }
     let jpeg_data = encode_test_jpeg(&rgb);
-    let jobs = [J2kColorTransform::ForceRgb, J2kColorTransform::ForceYCbCr]
-        .into_iter()
-        .map(|color_transform| JpegDecodeJob {
-            data: Cow::Borrowed(jpeg_data.as_slice()),
-            tables: None,
-            expected_width: 16,
-            expected_height: 16,
-            color_transform,
-            force_dimensions: false,
-            requested_size: None,
-        })
-        .collect::<Vec<_>>();
+    let mut gray_jpeg = Vec::new();
+    JpegEncoder::new(&mut gray_jpeg, 90)
+        .encode(&(0..=255).collect::<Vec<_>>(), 16, 16, JpegColorType::Luma)
+        .unwrap();
+    let jobs = [
+        (&jpeg_data, J2kColorTransform::ForceRgb),
+        (&jpeg_data, J2kColorTransform::ForceYCbCr),
+        (&gray_jpeg, J2kColorTransform::Auto),
+    ]
+    .into_iter()
+    .map(|(data, color_transform)| JpegDecodeJob {
+        data: Cow::Borrowed(data.as_slice()),
+        tables: None,
+        expected_width: 16,
+        expected_height: 16,
+        color_transform,
+        force_dimensions: false,
+        requested_size: None,
+    })
+    .collect::<Vec<_>>();
 
-    assert!(try_decode_batch_jpeg_with_j2k(&jobs).is_none());
-    let batch = decode_batch_jpeg(&jobs)
+    let batch = try_decode_batch_jpeg_with_j2k(&jobs)
+        .expect("full-size mixed-color jobs use the prepared batch API")
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();

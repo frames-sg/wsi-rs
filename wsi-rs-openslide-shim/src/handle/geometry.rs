@@ -18,12 +18,7 @@ impl OpenSlideGeometry {
     }
 
     pub(super) fn from_slide(slide: &Slide) -> Self {
-        let Some(series) = slide
-            .dataset()
-            .scenes
-            .first()
-            .and_then(|scene| scene.series.first())
-        else {
+        let Some(series) = super::primary_series(slide.dataset()) else {
             return Self::empty();
         };
         let mut geometry = Self {

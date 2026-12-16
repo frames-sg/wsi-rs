@@ -154,10 +154,10 @@ fn worker_paths_and_workspace_metadata_are_resolved_fail_closed() {
 
     let manifest = root.join("Cargo.toml");
     assert_eq!(
-        exact_library_path(&manifest, "fixture").expect("canonical fixture"),
+        canonical_file(&manifest, "fixture").expect("canonical fixture"),
         manifest.canonicalize().expect("canonical manifest")
     );
-    assert!(exact_library_path(Path::new("missing-library"), "fixture")
+    assert!(canonical_file(Path::new("missing-library"), "fixture")
         .unwrap_err()
         .contains("is not a file"));
     let missing = explicit_openslide_library_from(None).unwrap_err();

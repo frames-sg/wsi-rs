@@ -70,12 +70,10 @@ pub(super) fn build_ndpi_retiled_dct_image(
     segments: &[NdpiDctRetileSegment],
 ) -> Result<JpegDctImage, WsiError> {
     let Some(first) = segments.first().map(|segment| &segment.image) else {
-        return Err(WsiError::TileRead {
-            col: req.col,
-            row: req.row,
-            level: req.level.get(),
-            reason: "NDPI raw JPEG retile found no source segments".into(),
-        });
+        return Err(WsiError::display_tile_read(
+            req,
+            "NDPI raw JPEG retile found no source segments",
+        ));
     };
     if first.coding_mode != JpegDctCodingMode::BaselineSequential {
         return Err(WsiError::Unsupported {
@@ -111,15 +109,13 @@ pub(super) fn build_ndpi_retiled_dct_image(
             .filter(|segment| segment.native_row == native_row)
             .collect::<Vec<_>>();
         if row_segments.len() != expected_segments_per_row as usize {
-            return Err(WsiError::TileRead {
-                col: req.col,
-                row: req.row,
-                level: req.level.get(),
-                reason: format!(
+            return Err(WsiError::display_tile_read(
+                req,
+                format!(
                     "NDPI raw JPEG retile row {native_row} has {} source segments, expected {expected_segments_per_row}",
                     row_segments.len()
                 ),
-            });
+            ));
         }
 
         for (component_idx, blocks) in component_blocks

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_INSTALL_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_INSTALL_MANIFEST_ENTRIES: usize = 3;
+const MANIFEST_FILE_NAME: &str = ".wsi-rs-openslide-shim-install.tsv";
 const LEGACY_LIBRARY_NAMES: [&str; 2] = ["libopenslide.4.dylib", "libopenslide.so.4"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +153,7 @@ pub fn execute_install_detailed(
         .iter()
         .map(|entry| stage_path(&entry.destination, stamp))
         .collect::<Vec<_>>();
-    let manifest = lib_dir.join(".wsi-rs-openslide-shim-install.tsv");
+    let manifest = lib_dir.join(MANIFEST_FILE_NAME);
     if path_entry_exists(&manifest)? {
         return Err(format!(
             "an installation manifest already exists; restore it first: {}",
@@ -160,7 +161,7 @@ pub fn execute_install_detailed(
         )
         .into());
     }
-    let temporary_manifest = manifest.with_extension("tsv.tmp");
+    let temporary_manifest = temporary_manifest_path(&manifest);
     if path_entry_exists(&temporary_manifest)? {
         return Err(format!(
             "manifest temporary path already exists: {}",
@@ -284,9 +285,12 @@ pub fn execute_restore(prefix: &Path, stamp: u64) -> Result<(), String> {
 }
 
 pub fn manifest_path(prefix: &Path) -> PathBuf {
-    prefix
-        .join("lib")
-        .join(".wsi-rs-openslide-shim-install.tsv")
+    prefix.join("lib").join(MANIFEST_FILE_NAME)
+}
+
+/// Where a manifest is written before it is renamed into place.
+fn temporary_manifest_path(manifest: &Path) -> PathBuf {
+    manifest.with_extension("tsv.tmp")
 }
 
 fn backup_path(destination: &Path, stamp: u64) -> PathBuf {
@@ -302,7 +306,7 @@ fn stage_path(destination: &Path, stamp: u64) -> PathBuf {
 }
 
 fn write_manifest(path: &Path, entries: &[RestoreEntry], state: &str) -> Result<(), String> {
-    let temporary = path.with_extension("tsv.tmp");
+    let temporary = temporary_manifest_path(path);
     let result = (|| {
         let mut file = fs::File::options()
             .create_new(true)

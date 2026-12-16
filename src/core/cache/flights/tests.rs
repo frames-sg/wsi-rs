@@ -89,6 +89,48 @@ fn completed_pixels_survive_eviction_only_for_active_waiters() {
 }
 
 #[test]
+fn a_settled_claim_is_ready_waits_for_its_producer_or_comes_back_for_decoding() {
+    let cache = TileCache::new(1024);
+    let tile =
+        Arc::new(CpuTile::from_u8_interleaved(1, 1, 3, ColorSpace::Rgb, vec![7; 3]).unwrap());
+
+    let Err(claim) = cache.claim_miss(&key(0)).settle() else {
+        panic!("a cold tile has to be decoded");
+    };
+    assert!(matches!(claim, TileClaim::Producer(_)));
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cache = &cache;
+        let waiter = scope.spawn(move || {
+            let claim = cache.claim_miss(&key(0));
+            assert!(matches!(claim, TileClaim::Waiter(_)));
+            tx.send(()).unwrap();
+            claim.settle().ok()
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        claim.complete(&tile);
+        let waited = waiter.join().unwrap().expect("the producer's tile");
+        assert!(Arc::ptr_eq(&tile, &waited));
+    });
+
+    // A claim that nobody waits on comes back too, and completing it does nothing.
+    let owner = producer(&cache, &key(1));
+    let Err(claim) = cache.claim_miss(&key(1)).settle() else {
+        panic!("the owner's second claim has to be decoded");
+    };
+    assert!(matches!(claim, TileClaim::Uncoalesced));
+    claim.complete(&tile);
+    drop(owner);
+
+    cache.put(key(2), tile.clone());
+    let Ok(ready) = cache.claim_miss(&key(2)).settle() else {
+        panic!("a cached tile needs no decode");
+    };
+    assert!(Arc::ptr_eq(&tile, &ready));
+    assert!(cache.flights.entries.lock().unwrap().is_empty());
+}
+
+#[test]
 fn recursion_pool_workers_and_unwinding_cannot_strand_a_flight() {
     let cache = TileCache::new(1024);
     let p = producer(&cache, &key(0));

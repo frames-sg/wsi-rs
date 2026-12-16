@@ -83,18 +83,7 @@ impl MiraxSlide {
     }
 
     pub(super) fn claim_image(&self, image: &MiraxImage) -> crate::core::cache::TileClaim<'_, u32> {
-        let cached = || {
-            self.decoded_images
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&image.id)
-                .cloned()
-        };
-        if let Some(tile) = cached() {
-            return crate::core::cache::TileClaim::Ready(tile);
-        }
-        self.probe.wait_before_miss();
-        self.source_flights.claim_miss(&image.id, cached)
+        self.decoded_images.claim(&image.id, &self.probe)
     }
 
     pub(super) fn resolve_image_claim(
@@ -102,33 +91,17 @@ impl MiraxSlide {
         image: &MiraxImage,
         claim: crate::core::cache::TileClaim<'_, u32>,
     ) -> Result<Arc<CpuTile>, WsiError> {
-        use crate::core::cache::TileClaim;
-        let producer = match claim {
-            TileClaim::Ready(tile) => return Ok(tile),
-            TileClaim::Waiter(flight) => {
-                if let Some(tile) = flight.wait() {
-                    return Ok(tile);
-                }
-                None
-            }
-            TileClaim::Producer(producer) => Some(producer),
-            TileClaim::Uncoalesced => None,
+        let claim = match claim.settle() {
+            Ok(decoded) => return Ok(decoded),
+            Err(claim) => claim,
         };
         self.probe.record_decode();
-        let decoded = Arc::new(self.decode_record_to_sample_buffer(
+        let decoded = self.decode_record_to_sample_buffer(
             &image.record,
             image.format,
             Some((image.expected_width, image.expected_height)),
-        )?);
-        let retained_bytes = u64::try_from(decoded.data.byte_size()).unwrap_or(u64::MAX);
-        self.decoded_images
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(image.id, decoded.clone(), retained_bytes);
-        if let Some(producer) = producer {
-            producer.complete(decoded.clone());
-        }
-        Ok(decoded)
+        )?;
+        Ok(self.decoded_images.publish(image.id, decoded, claim))
     }
 
     pub(super) fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
@@ -137,24 +110,12 @@ impl MiraxSlide {
             .associated
             .get(name)
             .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
-        if let Some(buffer) = self
-            .associated_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .cloned()
-        {
+        if let Some(image) = self.associated_cache.get(name) {
             execution_telemetry::record(Event::MiraxAssociatedCacheHits, 1);
-            return Ok((*buffer).clone());
+            return Ok(image);
         }
-        let decoded =
-            Arc::new(self.decode_record_to_sample_buffer(record, MiraxImageFormat::Jpeg, None)?);
-        let retained_bytes = u64::try_from(decoded.data.byte_size()).unwrap_or(u64::MAX);
-        self.associated_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(name.to_string(), decoded.clone(), retained_bytes);
-        Ok((*decoded).clone())
+        let decoded = self.decode_record_to_sample_buffer(record, MiraxImageFormat::Jpeg, None)?;
+        Ok(self.associated_cache.insert(name, decoded))
     }
 
     fn decode_record_to_sample_buffer(

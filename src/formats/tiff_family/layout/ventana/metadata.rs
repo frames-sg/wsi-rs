@@ -17,21 +17,13 @@ pub(super) fn has_iscan_xmp(container: &TiffContainer, ifd_id: IfdId) -> bool {
 
 // ── XMP parsing ─────────────────────────────────────────────────────
 
-/// Find the first XMP tag across all top-level IFDs and return it as a string.
-pub(super) fn find_xmp_string(container: &TiffContainer) -> Result<Option<String>, TiffParseError> {
-    for &ifd_id in container.top_ifds() {
-        if let Ok(s) = container.get_string(ifd_id, tags::XMP) {
-            if let Some(xmp) = extract_iscan_fragment(s) {
-                return Ok(Some(xmp));
-            }
-        }
-        if let Ok(bytes) = container.get_bytes(ifd_id, tags::XMP) {
-            if let Some(xmp) = extract_iscan_fragment_bytes(bytes) {
-                return Ok(Some(xmp));
-            }
-        }
-    }
-    Ok(None)
+/// The iScan element of the first top-level IFD whose XMP tag holds one.
+/// The tag is searched as raw bytes whatever its type: an ASCII tag's text is
+/// a prefix of them, so it yields the same element start and attributes.
+pub(super) fn find_xmp_string(container: &TiffContainer) -> Option<String> {
+    container.top_ifds().iter().find_map(|&ifd_id| {
+        extract_iscan_fragment_bytes(container.get_bytes(ifd_id, tags::XMP).ok()?)
+    })
 }
 
 /// Parse iScan attributes into vendor properties.
@@ -128,53 +120,18 @@ pub(super) fn find_encode_info_xml(container: &TiffContainer) -> Result<String, 
 
 /// Extract `<EncodeInfo ...>...</EncodeInfo>` from raw tag bytes.
 pub(super) fn extract_encode_info_bytes(bytes: &[u8]) -> Option<String> {
-    extract_xml_fragment_bytes(bytes, b"<EncodeInfo", b"</EncodeInfo>")
-}
-
-/// Extract `<iScan .../>` or `<iScan ...></iScan>` from a larger string.
-fn extract_iscan_fragment(s: &str) -> Option<String> {
-    extract_xml_fragment_with_optional_self_closing(s, "<iScan", "</iScan>")
+    const END_TAG: &[u8] = b"</EncodeInfo>";
+    let fragment = &bytes[memmem::find(bytes, b"<EncodeInfo")?..];
+    let end = memmem::find(fragment, END_TAG)? + END_TAG.len();
+    Some(String::from_utf8_lossy(&fragment[..end]).into_owned())
 }
 
 /// Extract `<iScan .../>` or `<iScan ...></iScan>` from raw tag bytes.
 pub(super) fn extract_iscan_fragment_bytes(bytes: &[u8]) -> Option<String> {
-    extract_xml_fragment_with_optional_self_closing_bytes(bytes, b"<iScan", b"</iScan>")
-}
-
-fn extract_xml_fragment_bytes(
-    bytes: &[u8],
-    start_tag_prefix: &[u8],
-    end_tag: &[u8],
-) -> Option<String> {
-    let start = memmem::find(bytes, start_tag_prefix)?;
-    let end = memmem::find(&bytes[start..], end_tag)? + start + end_tag.len();
-    Some(String::from_utf8_lossy(&bytes[start..end]).into_owned())
-}
-
-fn extract_xml_fragment_with_optional_self_closing(
-    s: &str,
-    start_tag_prefix: &str,
-    end_tag: &str,
-) -> Option<String> {
-    let start = s.find(start_tag_prefix)?;
-    let fragment = &s[start..];
-    let end = fragment.find("/>").map(|pos| start + pos + 2).or_else(|| {
-        fragment
-            .find(end_tag)
-            .map(|pos| start + pos + end_tag.len())
-    })?;
-    Some(s[start..end].to_string())
-}
-
-fn extract_xml_fragment_with_optional_self_closing_bytes(
-    bytes: &[u8],
-    start_tag_prefix: &[u8],
-    end_tag: &[u8],
-) -> Option<String> {
-    let start = memmem::find(bytes, start_tag_prefix)?;
-    let fragment = &bytes[start..];
+    const END_TAG: &[u8] = b"</iScan>";
+    let fragment = &bytes[memmem::find(bytes, b"<iScan")?..];
     let end = memmem::find(fragment, b"/>")
-        .map(|pos| start + pos + 2)
-        .or_else(|| memmem::find(fragment, end_tag).map(|pos| start + pos + end_tag.len()))?;
-    Some(String::from_utf8_lossy(&bytes[start..end]).into_owned())
+        .map(|pos| pos + 2)
+        .or_else(|| memmem::find(fragment, END_TAG).map(|pos| pos + END_TAG.len()))?;
+    Some(String::from_utf8_lossy(&fragment[..end]).into_owned())
 }

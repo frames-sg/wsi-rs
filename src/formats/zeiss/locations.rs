@@ -166,15 +166,11 @@ impl ZeissSlide {
     /// are built rather than stored, so the subblock preflight does not
     /// bound them.
     fn within_encoded_unit(&self, tile: RawCompressedTile) -> Result<RawCompressedTile, WsiError> {
-        let limit = self.limits.encoded_unit_bytes();
-        let requested = tile.data().len() as u64;
-        if requested > limit {
-            return Err(WsiError::ResourceLimit {
-                resource: "encoded tile/frame unit",
-                requested,
-                limit,
-            });
-        }
+        ensure_within(
+            "encoded tile/frame unit",
+            tile.data().len() as u64,
+            self.limits.encoded_unit_bytes(),
+        )?;
         Ok(tile)
     }
 

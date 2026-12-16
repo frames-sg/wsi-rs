@@ -207,9 +207,9 @@ move a codec to the GPU where measurements show a win.
 ## Pre-decoded Cache Files
 
 Decoding JPEG and JPEG 2000 is most of the work of reading a slide. A `.svcache` file stores every
-level of a slide's default plane (first Z plane, channel and time point) already decoded and
-compressed with zstd, plus the associated images, so reads skip that decoding. Build one next to the
-slide:
+level of every plane of a slide (each Z plane, channel and time point) already decoded and
+compressed with zstd, plus the associated images and their display metadata, so reads skip that
+decoding while retaining ICC profiles and channel wavelengths. Build one next to the slide:
 
 ```sh
 cargo run --release --bin svcache -- build sample.svs
@@ -225,8 +225,11 @@ it:
 | `SvcachePolicy::RequireFresh`  | Use a cache file that matches the slide; otherwise return an error. |
 
 wsi-rs looks for the cache file next to the slide and in `~/.cache/wsi-rs/svcache/`. Checking that a
-cache file matches its slide hashes the whole slide file with SHA-256, which takes a while for large
-slides.
+cache file matches its slide hashes the entry file and every companion file of a multi-file slide
+with SHA-256, which takes a while for large slides. A single-plane schema 4 cache still opens
+directly as a saved snapshot. Automatic selection also requires evidence that the source is fresh,
+which schema 4 provides only for single-file slides. Schema 5 caches made before display metadata
+was retained are treated as stale when the source has ICC profiles or channel wavelengths.
 
 ## Logging
 

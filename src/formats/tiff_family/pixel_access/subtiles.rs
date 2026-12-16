@@ -83,10 +83,7 @@ impl TiffPixelReader {
             },
             tile_error,
         );
-        let stored = stored.map_err(|err| match err {
-            WsiError::TileRead { .. } => err,
-            other => tile_error(other.to_string()),
-        })?;
+        let stored = stored.map_err(|err| err.or_tile_read(req))?;
 
         let scale = f64::from(subtiles_per_tile);
         let extent = (

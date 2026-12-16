@@ -120,14 +120,12 @@ impl TiffPixelReader {
                 req.row,
                 "NDPI raw JPEG retile expects WholeLevel tile layout",
             )?;
+        let tile_req = req.source_tile();
+        let tile_error = |reason: &str| WsiError::tile_read(&tile_req, reason);
         if virtual_tile_width == 0 || virtual_tile_height == 0 {
-            return Err(WsiError::TileRead {
-                col: req.col,
-                row: req.row,
-                level: req.level.get(),
-                reason: "NDPI raw JPEG retile requires nonzero WholeLevel virtual tile dimensions"
-                    .into(),
-            });
+            return Err(tile_error(
+                "NDPI raw JPEG retile requires nonzero WholeLevel virtual tile dimensions",
+            ));
         }
         if !ndpi_restart_segments_align_to_rows(level_w, virtual_tile_width, restart_interval) {
             return Err(WsiError::Unsupported {
@@ -140,42 +138,22 @@ impl TiffPixelReader {
         let tile_origin_x = req
             .col
             .checked_mul(i64::from(req.tile_width))
-            .ok_or_else(|| WsiError::TileRead {
-                col: req.col,
-                row: req.row,
-                level: req.level.get(),
-                reason: "NDPI raw JPEG retile tile x offset overflow".into(),
-            })?;
+            .ok_or_else(|| tile_error("NDPI raw JPEG retile tile x offset overflow"))?;
         let tile_origin_y = req
             .row
             .checked_mul(i64::from(req.tile_height))
-            .ok_or_else(|| WsiError::TileRead {
-                col: req.col,
-                row: req.row,
-                level: req.level.get(),
-                reason: "NDPI raw JPEG retile tile y offset overflow".into(),
-            })?;
+            .ok_or_else(|| tile_error("NDPI raw JPEG retile tile y offset overflow"))?;
         if tile_origin_x < 0
             || tile_origin_y < 0
             || tile_origin_x >= level_w as i64
             || tile_origin_y >= level_h as i64
         {
-            return Err(WsiError::TileRead {
-                col: req.col,
-                row: req.row,
-                level: req.level.get(),
-                reason: "NDPI raw JPEG retile origin out of bounds".into(),
-            });
+            return Err(tile_error("NDPI raw JPEG retile origin out of bounds"));
         }
         let content_width = req.tile_width.min((level_w as i64 - tile_origin_x) as u32);
         let content_height = req.tile_height.min((level_h as i64 - tile_origin_y) as u32);
         if content_width == 0 || content_height == 0 {
-            return Err(WsiError::TileRead {
-                col: req.col,
-                row: req.row,
-                level: req.level.get(),
-                reason: "NDPI raw JPEG retile requested empty frame".into(),
-            });
+            return Err(tile_error("NDPI raw JPEG retile requested empty frame"));
         }
 
         let mut segments = Vec::new();
@@ -198,7 +176,7 @@ impl TiffPixelReader {
                 let strip_req = TileRequest {
                     col: i64::from(native_col),
                     row: i64::from(native_row),
-                    ..req.source_tile()
+                    ..tile_req
                 };
                 let raw = self.read_ndpi_raw_jpeg_tile(
                     &strip_req,

@@ -91,11 +91,7 @@ impl MiraxReader {
         }
         let (width, height) = entry.dimensions;
         let unit = self.slide.encoded_unit(tile, width, height)?;
-        Ok(TileLocation::Stored(StoredTile::new(
-            width,
-            height,
-            vec![unit],
-        )?))
+        TileLocation::stored_unit(width, height, unit)
     }
 
     pub(super) fn raw_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
@@ -111,10 +107,7 @@ impl MiraxReader {
                 ),
             });
         }
-        let whole_image = tile.src_x == 0.0
-            && tile.src_y == 0.0
-            && entry.dimensions == (image.expected_width, image.expected_height);
-        match (image.format, whole_image) {
+        match (image.format, tile.is_whole_image(entry.dimensions)) {
             (MiraxImageFormat::Jpeg, true) => self.raw_whole_jpeg(image, entry.dimensions),
             (MiraxImageFormat::Jpeg, false) => {
                 let budget = self.jpeg_crop_budget(entry, tile).ok_or_else(|| {
@@ -214,10 +207,10 @@ impl MiraxReader {
 /// worst-case output.
 pub(super) fn jpeg_crop_reservation(entry: &TileEntry, tile: &MiraxTile) -> Option<u64> {
     let image = &tile.image;
-    let whole_image = tile.src_x == 0.0
-        && tile.src_y == 0.0
-        && entry.dimensions == (image.expected_width, image.expected_height);
-    if image.format != MiraxImageFormat::Jpeg || image.resample || whole_image {
+    if image.format != MiraxImageFormat::Jpeg
+        || image.resample
+        || tile.is_whole_image(entry.dimensions)
+    {
         return None;
     }
     let source_len = image.record.len;

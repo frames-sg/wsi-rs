@@ -1,5 +1,6 @@
 use super::slide::*;
 use super::*;
+use crate::core::cache::CacheConfig;
 use crate::core::execution_telemetry::{test_count, Event};
 
 use std::env;
@@ -17,6 +18,22 @@ mod subblock_cache;
 mod tile_cases;
 
 static ZEISS_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+impl ZeissSlide {
+    pub(super) fn parse(path: &Path) -> Result<Self, WsiError> {
+        Self::parse_with_cache_config(path, CacheConfig::deterministic())
+    }
+
+    pub(super) fn parse_with_cache_config(
+        path: &Path,
+        cache_config: CacheConfig,
+    ) -> Result<Self, WsiError> {
+        Self::parse_with_config(
+            path,
+            BackendOpenConfig::new(cache_config, crate::SlideLimits::default()),
+        )
+    }
+}
 
 fn zeiss_uncompressed_fixture() -> PathBuf {
     env::var_os("WSI_RS_ZEISS_CZI_PATH")

@@ -26,12 +26,10 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
         // stripped level reader decodes. An Olympus VSI file that reached
         // here lacks its companion pixel folder; opening its strip-based
         // overview would pass a thumbnail off as the slide.
-        let has_tiled_ifd = container.top_ifds().iter().any(|&ifd_id| {
-            container
-                .ifd_by_id(ifd_id)
-                .map(|ifd| ifd.tags.contains_key(&tags::TILE_WIDTH))
-                .unwrap_or(false)
-        });
+        let has_tiled_ifd = container
+            .top_ifds()
+            .iter()
+            .any(|&ifd_id| is_tiled(container, ifd_id));
         has_tiled_ifd
             || (!crate::formats::olympus_vsi::is_vsi_path(container.path())
                 && primary_stripped_ifd(container)
@@ -44,47 +42,20 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
 
         // Phase 1: Walk all top-level IFDs and classify.
         for &ifd_id in container.top_ifds() {
-            let ifd = container.ifd_by_id(ifd_id)?;
-
-            let width = match container.get_u64(ifd_id, tags::IMAGE_WIDTH) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let height = match container.get_u64(ifd_id, tags::IMAGE_LENGTH) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if width == 0 || height == 0 {
+            let Some((width, height)) = nonzero_dimensions(container, ifd_id) else {
                 continue;
-            }
+            };
 
-            if ifd.tags.contains_key(&tags::TILE_WIDTH) {
+            if is_tiled(container, ifd_id) {
                 // Tiled IFD: pyramid level.
-                let compression_val = container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1);
-                tiled_ifds.push(tiled_ifd_descriptor(
-                    container,
-                    ifd_id,
-                    compression_from_tag(compression_val),
-                )?);
+                let compression = compression_or_none(container, ifd_id);
+                tiled_ifds.push(tiled_ifd_descriptor(container, ifd_id, compression)?);
             } else {
                 // Stripped IFD: associated image.
-                let compression_val = container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1);
-                let strip_offsets = container
-                    .get_u64_array(ifd_id, tags::STRIP_OFFSETS)
-                    .map(|values| values.to_vec())
-                    .unwrap_or_default();
-                let strip_byte_counts = container
-                    .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)
-                    .map(|values| values.to_vec())
-                    .unwrap_or_default();
-
                 stripped_ifds.push(StrippedIfd {
                     ifd_id,
                     width,
                     height,
-                    compression: compression_from_tag(compression_val),
-                    strip_offsets,
-                    strip_byte_counts,
                 });
             }
         }
@@ -109,52 +80,14 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
         // Phase 2: Sort tiled IFDs by area descending (largest = level 0).
         tiled_ifds.sort_by_key(|ifd| Reverse(level_area(ifd.width, ifd.height)));
 
-        let (base_w, base_h) = if let Some(first) = tiled_ifds.first() {
-            (first.width, first.height)
-        } else {
-            let stripped = &stripped_ifds[stripped_level_index.unwrap()];
-            (stripped.width, stripped.height)
-        };
-
-        // Phase 3: JPEG tables (tag 347) are read per level; a level without
-        // its own tables falls back to level 0's.
-        let base_jpeg_tables = tiled_ifds
-            .first()
-            .and_then(|first| first.jpeg_tables.clone());
-
-        // Phase 4: Build levels and tile sources.
-        let mut levels = Vec::with_capacity(tiled_ifds.len());
-        let mut tile_sources = HashMap::new();
-
-        for (level_idx, tifd) in tiled_ifds.iter().enumerate() {
-            let downsample = if level_idx == 0 {
-                1.0
-            } else {
-                averaged_downsample((base_w, base_h), (tifd.width, tifd.height))
-            };
-
-            levels.push(regular_tiff_level(
-                "Generic TIFF",
-                tifd.width,
-                tifd.height,
-                tifd.tile_width,
-                tifd.tile_height,
-                downsample,
-            )?);
-
-            let key = TileSourceKey::plane0(level_idx as u32);
-            tile_sources.insert(
-                key,
-                TileSource::TiledIfd {
-                    ifd_id: tifd.ifd_id,
-                    jpeg_tables: tifd
-                        .jpeg_tables
-                        .clone()
-                        .or_else(|| base_jpeg_tables.clone()),
-                    compression: tifd.compression,
-                },
-            );
-        }
+        // Phase 3: Build levels and tile sources. JPEG tables (tag 347) are
+        // read per level; a level without its own tables falls back to level
+        // 0's.
+        let (mut levels, mut tile_sources) = regular_pyramid("Generic TIFF", &tiled_ifds, |ifd| {
+            ifd.jpeg_tables
+                .clone()
+                .or_else(|| tiled_ifds[0].jpeg_tables.clone())
+        })?;
 
         if let Some(index) = stripped_level_index {
             let stripped = &stripped_ifds[index];
@@ -176,23 +109,21 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
                 STRIPPED_LEVEL_TILE_SIZE,
                 1.0,
             )?);
+            let (strip_offsets, strip_byte_counts) = strip_tables(container, stripped.ifd_id);
             tile_sources.insert(
                 TileSourceKey::plane0(0),
                 TileSource::StrippedLevel {
                     ifd_id: stripped.ifd_id,
-                    compression: stripped.compression,
-                    jpeg_tables: container
-                        .get_bytes(stripped.ifd_id, tags::JPEG_TABLES)
-                        .ok()
-                        .map(<[u8]>::to_vec),
+                    compression: compression_or_none(container, stripped.ifd_id),
+                    jpeg_tables: jpeg_tables(container, stripped.ifd_id),
                     rows_per_strip,
-                    strip_offsets: stripped.strip_offsets.clone(),
-                    strip_byte_counts: stripped.strip_byte_counts.clone(),
+                    strip_offsets,
+                    strip_byte_counts,
                 },
             );
         }
 
-        // Phase 5: Build associated images from stripped IFDs.
+        // Phase 4: Build associated images from stripped IFDs.
         let mut associated_images: HashMap<String, AssociatedImage> = HashMap::new();
         let mut associated_sources: HashMap<String, TileSource> = HashMap::new();
 
@@ -201,39 +132,25 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
                 continue;
             }
             let name = format!("image_{}", i);
-            let jpeg_tables = if sifd.compression == Compression::Jpeg {
-                container
-                    .get_bytes(sifd.ifd_id, tags::JPEG_TABLES)
-                    .ok()
-                    .map(<[u8]>::to_vec)
-            } else {
-                None
-            };
+            let compression = compression_or_none(container, sifd.ifd_id);
+            let tables = (compression == Compression::Jpeg)
+                .then(|| jpeg_tables(container, sifd.ifd_id))
+                .flatten();
             associated_images.insert(
                 name.clone(),
-                AssociatedImage {
-                    dimensions: (
-                        u32::try_from(sifd.width).unwrap_or(u32::MAX),
-                        u32::try_from(sifd.height).unwrap_or(u32::MAX),
-                    ),
-                    sample_type: SampleType::Uint8,
-                    channels: 3,
-                    icc_profile: Vec::new(),
-                },
+                AssociatedImage::new(
+                    saturating_dimensions((sifd.width, sifd.height)),
+                    SampleType::Uint8,
+                    3,
+                ),
             );
             associated_sources.insert(
                 name,
-                TileSource::Stripped {
-                    ifd_id: sifd.ifd_id,
-                    jpeg_tables,
-                    compression: sifd.compression,
-                    strip_offsets: sifd.strip_offsets.clone(),
-                    strip_byte_counts: sifd.strip_byte_counts.clone(),
-                },
+                lenient_stripped_source(container, sifd.ifd_id, compression, tables),
             );
         }
 
-        // Phase 6: Properties.
+        // Phase 5: Properties.
         let mut properties = Properties::new();
         properties.insert("openslide.vendor", "generic-tiff");
 
@@ -254,12 +171,12 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
             );
         }
 
-        // Phase 7: Dataset identity from TIFF quickhash-compatible content hashing.
+        // Phase 6: Dataset identity from TIFF quickhash-compatible content hashing.
         let property_ifd = *container
             .top_ifds()
             .first()
             .ok_or_else(|| TiffParseError::Structure("No IFDs in generic TIFF container".into()))?;
-        // Phase 8: Assemble Dataset with single Scene, single Series.
+        // Phase 7: Assemble Dataset with single Scene, single Series.
         let (lowest_resolution_ifd, source_icc_ifds) = if let Some(index) = stripped_level_index {
             let ifd_id = stripped_ifds[index].ifd_id;
             (ifd_id, vec![ifd_id])
@@ -289,7 +206,4 @@ struct StrippedIfd {
     ifd_id: IfdId,
     width: u64,
     height: u64,
-    compression: Compression,
-    strip_offsets: Vec<u64>,
-    strip_byte_counts: Vec<u64>,
 }

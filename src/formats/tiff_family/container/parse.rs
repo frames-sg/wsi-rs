@@ -3,12 +3,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
 use tracing::debug;
 
+use crate::core::limits::{ensure_within, entry_bytes};
 use crate::core::registry::OpenBudget;
 
-use super::super::error::{IfdId, TiffParseError};
+use super::super::error::{optional_tag, IfdId, TiffParseError};
+use super::access::{read_u16, read_u32, read_u64};
 use super::model::{tags, Endian, Ifd, TagEntry, TiffContainer, TiffType};
 use super::ndpi_offsets::{fix_offset_ndpi, is_ndpi_extension, repair_ndpi_first_ifd_offset};
 
@@ -43,27 +44,22 @@ impl ParseReader {
     }
 
     pub(super) fn read_u16(&mut self) -> Result<u16, TiffParseError> {
-        let val = match self.endian {
-            Endian::Little => self.reader.read_u16::<LittleEndian>()?,
-            Endian::Big => self.reader.read_u16::<BigEndian>()?,
-        };
-        Ok(val)
+        Ok(read_u16(self.endian, &self.read_array::<2>()?))
     }
 
     pub(super) fn read_u32(&mut self) -> Result<u32, TiffParseError> {
-        let val = match self.endian {
-            Endian::Little => self.reader.read_u32::<LittleEndian>()?,
-            Endian::Big => self.reader.read_u32::<BigEndian>()?,
-        };
-        Ok(val)
+        Ok(read_u32(self.endian, &self.read_array::<4>()?))
     }
 
     pub(super) fn read_u64(&mut self) -> Result<u64, TiffParseError> {
-        let val = match self.endian {
-            Endian::Little => self.reader.read_u64::<LittleEndian>()?,
-            Endian::Big => self.reader.read_u64::<BigEndian>()?,
-        };
-        Ok(val)
+        Ok(read_u64(self.endian, &self.read_array::<8>()?))
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], TiffParseError> {
+        use std::io::Read;
+        let mut bytes = [0u8; N];
+        self.reader.read_exact(&mut bytes)?;
+        Ok(bytes)
     }
 
     pub(super) fn read_bytes(&mut self, len: usize) -> Result<Vec<u8>, TiffParseError> {
@@ -231,11 +227,7 @@ impl TiffContainer {
             let ifd_owner_bytes = self.reserve_ifd_slot()?;
             self.top_ifds
                 .try_reserve(1)
-                .map_err(|_| TiffParseError::ResourceLimit {
-                    resource: "TIFF IFD index",
-                    requested: ifd_owner_bytes,
-                    limit: self.open_budget.limits().tile_index_bytes(),
-                })?;
+                .map_err(|_| self.index_allocation_failed("TIFF IFD index", ifd_owner_bytes))?;
 
             let (ifd, next_offset) = self.parse_ifd(reader, ifd_offset)?;
 
@@ -259,27 +251,20 @@ impl TiffContainer {
     /// ignored, matching how pyramidal OME-TIFF writers use the tag.
     fn walk_sub_ifds(&mut self, reader: &mut ParseReader) -> Result<(), TiffParseError> {
         for parent in self.top_ifds.clone() {
-            let offsets = match self.get_u64_array(parent, tags::SUB_IFDS) {
-                Ok(offsets) => offsets.to_vec(),
-                Err(TiffParseError::TagNotFound { .. }) => continue,
-                Err(err) => return Err(err),
+            let Some(offsets) = optional_tag(self.get_u64_array(parent, tags::SUB_IFDS))? else {
+                continue;
             };
+            let offsets = offsets.to_vec();
             if offsets.is_empty() {
                 continue;
             }
 
-            let children_bytes = u64::try_from(offsets.len())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(u64::try_from(std::mem::size_of::<IfdId>()).unwrap_or(u64::MAX));
+            let children_bytes = entry_bytes::<IfdId>(offsets.len());
             self.open_budget.retain_index(children_bytes)?;
             let mut children = Vec::new();
-            children.try_reserve_exact(offsets.len()).map_err(|_| {
-                TiffParseError::ResourceLimit {
-                    resource: "TIFF SubIFD index",
-                    requested: children_bytes,
-                    limit: self.open_budget.limits().tile_index_bytes(),
-                }
-            })?;
+            children
+                .try_reserve_exact(offsets.len())
+                .map_err(|_| self.index_allocation_failed("TIFF SubIFD index", children_bytes))?;
 
             for offset in offsets {
                 check_ifd_count(self.ifds.len())?;
@@ -308,12 +293,18 @@ impl TiffContainer {
         self.open_budget.retain_index(ifd_owner_bytes)?;
         self.ifds
             .try_reserve(1)
-            .map_err(|_| TiffParseError::ResourceLimit {
-                resource: "TIFF IFD index",
-                requested: ifd_owner_bytes,
-                limit: self.open_budget.limits().tile_index_bytes(),
-            })?;
+            .map_err(|_| self.index_allocation_failed("TIFF IFD index", ifd_owner_bytes))?;
         Ok(ifd_owner_bytes)
+    }
+
+    /// The error for a failed allocation of `requested` bytes of `resource`,
+    /// which the open budget had admitted.
+    fn index_allocation_failed(&self, resource: &'static str, requested: u64) -> TiffParseError {
+        TiffParseError::ResourceLimit {
+            resource,
+            requested,
+            limit: self.open_budget.limits().tile_index_bytes(),
+        }
     }
 
     /// Parse a single IFD at the given offset. Returns the Ifd and the next-IFD offset.
@@ -350,18 +341,12 @@ impl TiffContainer {
         }
 
         let slot_size: u64 = if self.bigtiff { 8 } else { 4 };
-        let tags_index_bytes = entry_count.saturating_mul(
-            u64::try_from(std::mem::size_of::<(u16, TagEntry)>()).unwrap_or(u64::MAX),
-        );
+        let tags_index_bytes = entry_bytes::<(u16, TagEntry)>(entry_count);
         self.open_budget.retain_index(tags_index_bytes)?;
         let mut tags_map = HashMap::new();
         tags_map
             .try_reserve(usize::try_from(entry_count).unwrap_or(usize::MAX))
-            .map_err(|_| TiffParseError::ResourceLimit {
-                resource: "TIFF tag index",
-                requested: tags_index_bytes,
-                limit: self.open_budget.limits().tile_index_bytes(),
-            })?;
+            .map_err(|_| self.index_allocation_failed("TIFF tag index", tags_index_bytes))?;
 
         for _ in 0..entry_count {
             let tag_id = reader.read_u16()?;
@@ -397,34 +382,19 @@ impl TiffContainer {
                 }
             })?;
 
-            let configured_value_limit = if is_tiff_index_tag(tag_id) {
-                self.open_budget.limits().tile_index_bytes()
+            let limits = self.open_budget.limits();
+            let is_index = is_tiff_index_tag(tag_id);
+            let (resource, configured_value_limit) = if is_index {
+                ("tile/frame index", limits.tile_index_bytes())
             } else {
-                self.open_budget.limits().metadata_value_bytes()
+                ("individual metadata value", limits.metadata_value_bytes())
             };
-            let value_limit = MAX_TAG_PAYLOAD.min(configured_value_limit);
-            if total_bytes > value_limit {
-                return Err(TiffParseError::ResourceLimit {
-                    resource: if is_tiff_index_tag(tag_id) {
-                        "tile/frame index"
-                    } else {
-                        "individual metadata value"
-                    },
-                    requested: total_bytes,
-                    limit: value_limit,
-                });
-            }
-            if total_bytes > MAX_TAG_PAYLOAD {
-                return Err(TiffParseError::InvalidTag {
-                    ifd_offset: offset,
-                    tag: tag_id,
-                    message: format!(
-                        "tag payload {} bytes exceeds {} byte limit",
-                        total_bytes, MAX_TAG_PAYLOAD
-                    ),
-                });
-            }
-            if is_tiff_index_tag(tag_id) {
+            ensure_within(
+                resource,
+                total_bytes,
+                MAX_TAG_PAYLOAD.min(configured_value_limit),
+            )?;
+            if is_index {
                 self.open_budget.retain_index(total_bytes)?;
             } else {
                 self.open_budget.retain_metadata(total_bytes)?;
@@ -453,18 +423,9 @@ impl TiffContainer {
             } else {
                 // Out-of-line: interpret slot as offset
                 let data_offset = if self.bigtiff {
-                    let mut c = std::io::Cursor::new(&slot_bytes);
-                    match self.endian {
-                        Endian::Little => c.read_u64::<LittleEndian>()?,
-                        Endian::Big => c.read_u64::<BigEndian>()?,
-                    }
+                    read_u64(self.endian, &slot_bytes)
                 } else {
-                    let mut c = std::io::Cursor::new(&slot_bytes);
-                    let raw = match self.endian {
-                        Endian::Little => c.read_u32::<LittleEndian>()?,
-                        Endian::Big => c.read_u32::<BigEndian>()?,
-                    };
-                    let off = raw as u64;
+                    let off = read_u32(self.endian, &slot_bytes) as u64;
                     // Apply NDPI fixup for out-of-line classic TIFF offsets
                     if self.ndpi {
                         fix_offset_ndpi(offset, off)
@@ -479,11 +440,8 @@ impl TiffContainer {
             tags_map.insert(tag_id, entry);
         }
 
-        // Read next IFD offset
-        let next_offset = if self.ndpi && !self.bigtiff {
-            // NDPI: read 8-byte next-IFD pointers even in classic TIFF
-            reader.read_u64()?
-        } else if self.bigtiff {
+        // Read next IFD offset. NDPI stores 8-byte pointers even in classic TIFF.
+        let next_offset = if self.bigtiff || self.ndpi {
             reader.read_u64()?
         } else {
             reader.read_u32()? as u64

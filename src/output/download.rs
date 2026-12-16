@@ -1,5 +1,6 @@
 //! Checked materialization of tightly packed device readback bytes.
 
+use crate::core::limits::{ensure_within, reserved_vec};
 use crate::{error::WsiError, CpuTile, CpuTileData, CpuTileLayout, PixelFormat};
 
 pub(super) const MAX_DEVICE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
@@ -9,14 +10,21 @@ pub(super) fn enforce_download_limit(
     resource: &'static str,
 ) -> Result<(), WsiError> {
     let requested = u64::try_from(byte_len).unwrap_or(u64::MAX);
-    if requested > MAX_DEVICE_DOWNLOAD_BYTES {
-        return Err(WsiError::ResourceLimit {
-            resource,
-            requested,
-            limit: MAX_DEVICE_DOWNLOAD_BYTES,
-        });
-    }
-    Ok(())
+    ensure_within(resource, requested, MAX_DEVICE_DOWNLOAD_BYTES).map(drop)
+}
+
+/// An empty buffer with room for `byte_len` readback bytes. An allocation
+/// that fails is reported against the download limit, naming `resource`.
+pub(super) fn try_reserve_download(
+    byte_len: usize,
+    resource: &'static str,
+) -> Result<Vec<u8>, WsiError> {
+    reserved_vec(
+        byte_len,
+        resource,
+        u64::try_from(byte_len).unwrap_or(u64::MAX),
+        MAX_DEVICE_DOWNLOAD_BYTES,
+    )
 }
 
 /// Rejects a device surface whose row pitch cannot hold one logical row.
@@ -158,6 +166,24 @@ mod tests {
                 reason,
                 format!("{backend} surface pitch 5 is smaller than its 6-byte row")
             );
+        }
+    }
+
+    #[test]
+    fn readback_reservation_is_empty_and_reports_failure_against_the_download_limit() {
+        for resource in ["CUDA host tile download", "Metal host tile download"] {
+            let bytes = try_reserve_download(12, resource).expect("small readback buffer");
+            assert!(bytes.is_empty() && bytes.capacity() >= 12);
+            let error = try_reserve_download(usize::MAX, resource)
+                .expect_err("an impossible allocation must fail without aborting");
+            assert!(matches!(
+                error,
+                WsiError::ResourceLimit {
+                    resource: actual,
+                    requested,
+                    limit: MAX_DEVICE_DOWNLOAD_BYTES,
+                } if actual == resource && requested == usize::MAX as u64
+            ));
         }
     }
 

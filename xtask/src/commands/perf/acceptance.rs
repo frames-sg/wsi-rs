@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::capture::{alternate_order, CaptureEngine};
 use super::checksum::{validate_cross_capture_checksums, validate_declared_capture_plan};
-use super::comparison::{capture_library, comparison_summaries, P99_MIN_SAMPLE_COUNT};
+use super::comparison::{comparison_summaries, P99_MIN_SAMPLE_COUNT};
 use super::process_metrics::PEAK_RSS_METRIC;
 use super::schema::CaptureDocument;
 
@@ -29,11 +29,10 @@ pub(super) struct OpenSlideAcceptance {
 }
 
 pub(super) fn evaluate_openslide_acceptance(
-    openslide: &Value,
-    wsi_rs: &Value,
+    openslide: &CaptureDocument,
+    wsi_rs: &CaptureDocument,
 ) -> Result<OpenSlideAcceptance, String> {
-    if capture_library(openslide) != Some("openslide") || capture_library(wsi_rs) != Some("wsi_rs")
-    {
+    if openslide.library() != "openslide" || wsi_rs.library() != "wsi_rs" {
         return Err("OpenSlide acceptance requires openslide and wsi_rs captures".into());
     }
     validate_declared_capture_plan(openslide)?;
@@ -60,7 +59,7 @@ pub(super) fn evaluate_openslide_acceptance(
     }
     if [openslide, wsi_rs]
         .iter()
-        .any(|capture| !has_complete_positive_run_metric(capture, PEAK_RSS_METRIC))
+        .any(|capture| !has_complete_peak_rss(capture))
     {
         failures.push(
             "peak RSS measurements are missing or invalid; OpenSlide memory acceptance cannot pass"
@@ -149,8 +148,7 @@ fn headline_viewer_ratio(
     Ok((geometric_mean(&per_group)?, headline_cells))
 }
 
-fn validate_mandatory_acceptance_matrix(capture: &Value) -> Result<(), String> {
-    let capture = CaptureDocument::parse(capture)?;
+fn validate_mandatory_acceptance_matrix(capture: &CaptureDocument) -> Result<(), String> {
     let manifest = &capture.slide_manifest;
     if manifest.is_empty() {
         return Err("capture JSON missing slide_manifest".into());
@@ -227,9 +225,8 @@ fn validate_mandatory_acceptance_matrix(capture: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_paired_run_order(capture: &Value) -> Result<(), String> {
-    let capture = CaptureDocument::parse(capture)?;
-    let library = capture.metadata.benchmark.library.as_str();
+fn validate_paired_run_order(capture: &CaptureDocument) -> Result<(), String> {
+    let library = capture.library();
     let mut engine_count = None;
     for run in &capture.runs {
         let repeat = run
@@ -276,8 +273,7 @@ fn validate_paired_run_order(capture: &Value) -> Result<(), String> {
 /// Ordinary reads decode on the CPU in every build, with or without a GPU
 /// feature. Each cell must therefore report zero GPU decodes, and a run that
 /// reports no `device_decode` telemetry at all fails closed.
-fn validate_cpu_decode_evidence(capture: &Value) -> Result<(), String> {
-    let capture = CaptureDocument::parse(capture)?;
+fn validate_cpu_decode_evidence(capture: &CaptureDocument) -> Result<(), String> {
     for run in &capture.runs {
         let mut reported = false;
         for workload in &run.workloads {
@@ -323,11 +319,8 @@ fn validate_cpu_decode_evidence(capture: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_mandatory_viewer_metrics(capture: &Value) -> Result<(), String> {
-    if capture.get("runs").and_then(Value::as_array).is_none() {
-        return Err("capture JSON missing runs array".into());
-    }
-    let capture = CaptureDocument::parse(capture)?;
+fn validate_mandatory_viewer_metrics(capture: &CaptureDocument) -> Result<(), String> {
+    capture.require_runs()?;
     for run in &capture.runs {
         let alias = run.alias.as_deref().unwrap_or("unknown");
         for workload in &run.workloads {
@@ -356,9 +349,10 @@ fn validate_mandatory_viewer_metrics(capture: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn validate_comparison_context(first: &Value, second: &Value) -> Result<(), String> {
-    let first = CaptureDocument::parse(first)?;
-    let second = CaptureDocument::parse(second)?;
+pub(super) fn validate_comparison_context(
+    first: &CaptureDocument,
+    second: &CaptureDocument,
+) -> Result<(), String> {
     let first_host = &first.metadata.host;
     let second_host = &second.metadata.host;
     if first_host.is_null() || second_host.is_null() {
@@ -417,9 +411,8 @@ fn viewer_workloads() -> &'static [&'static str] {
     &wsi_rs_perf::CAPTURE_WORKLOAD_NAMES[1..8]
 }
 
-fn codec_thread_budget_enforced(capture: &Value) -> Option<bool> {
-    CaptureDocument::parse(capture)
-        .ok()?
+fn codec_thread_budget_enforced(capture: &CaptureDocument) -> Option<bool> {
+    capture
         .metadata
         .benchmark
         .internal_codec_thread_budget
@@ -427,12 +420,9 @@ fn codec_thread_budget_enforced(capture: &Value) -> Option<bool> {
         .as_bool()
 }
 
-fn has_complete_positive_run_metric(capture: &Value, field: &str) -> bool {
-    let Ok(capture) = CaptureDocument::parse(capture) else {
-        return false;
-    };
-    field == PEAK_RSS_METRIC
-        && !capture.runs.is_empty()
+/// Whether the capture has runs and each reports a positive peak RSS.
+fn has_complete_peak_rss(capture: &CaptureDocument) -> bool {
+    !capture.runs.is_empty()
         && capture
             .runs
             .iter()

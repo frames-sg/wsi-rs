@@ -4,9 +4,9 @@ use crate::core::types::{
     Dataset, IccProfileProvenance, SceneId, SeriesId, SourceIccProfile, SourceIccProfileKey,
 };
 use crate::formats::tiff_family::container::{tags, TiffContainer};
-use crate::formats::tiff_family::error::{IfdId, TiffParseError};
+use crate::formats::tiff_family::error::{optional_tag, IfdId, TiffParseError};
 
-pub(crate) fn source_icc_profile_from_ifds<I>(
+fn source_icc_profile_from_ifds<I>(
     container: &TiffContainer,
     ifds: I,
     scene: usize,
@@ -16,43 +16,41 @@ where
     I: IntoIterator,
     I::Item: Borrow<IfdId>,
 {
-    let mut profile: Option<SourceIccProfile> = None;
+    // The first profile found and the IFD that holds it.
+    let mut found: Option<(IfdId, SourceIccProfile)> = None;
 
     for ifd in ifds {
         let ifd_id = *ifd.borrow();
-        let bytes = match container.get_bytes(ifd_id, tags::ICC_PROFILE) {
-            Ok(bytes) => bytes.to_vec(),
-            Err(TiffParseError::TagNotFound { .. }) => continue,
-            Err(err) => return Err(err),
+        let Some(bytes) = optional_tag(container.get_bytes(ifd_id, tags::ICC_PROFILE))? else {
+            continue;
         };
 
-        if let Some(existing) = &profile {
+        if let Some((first_ifd, existing)) = &found {
             if existing.bytes != bytes {
                 return Err(TiffParseError::Structure(format!(
-                    "TIFF source contains multiple different TIFF ICC profiles in one logical series ({} vs {})",
-                    source_icc_profile_location(existing),
-                    source_icc_profile_location_ifd(ifd_id)
+                    "TIFF source contains multiple different TIFF ICC profiles in one logical series ({first_ifd} vs {ifd_id})"
                 )));
             }
             continue;
         }
 
-        profile = Some(SourceIccProfile {
+        let profile = SourceIccProfile {
             key: SourceIccProfileKey {
                 scene: SceneId::new(scene),
                 series: SeriesId::new(series),
                 optical_path: None,
                 channel: None,
             },
-            bytes,
+            bytes: bytes.to_vec(),
             provenance: IccProfileProvenance::TiffTag {
                 ifd_id: ifd_id.0,
                 tag: tags::ICC_PROFILE,
             },
-        });
+        };
+        found = Some((ifd_id, profile));
     }
 
-    Ok(profile)
+    Ok(found.map(|(_, profile)| profile))
 }
 
 pub(crate) fn attach_source_icc_profile<I>(
@@ -74,17 +72,6 @@ where
         })?;
     }
     Ok(())
-}
-
-fn source_icc_profile_location(profile: &SourceIccProfile) -> String {
-    match profile.provenance {
-        IccProfileProvenance::TiffTag { ifd_id, .. } => format!("IFD@{ifd_id}"),
-        _ => "unknown provenance".to_string(),
-    }
-}
-
-fn source_icc_profile_location_ifd(ifd_id: IfdId) -> String {
-    format!("IFD@{}", ifd_id.0)
 }
 
 #[cfg(test)]

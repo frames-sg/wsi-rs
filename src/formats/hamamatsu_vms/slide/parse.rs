@@ -15,7 +15,7 @@ struct VmsSources {
     base_images: Vec<Arc<VmsJpeg>>,
     map_image: Arc<VmsJpeg>,
     num_cols: u32,
-    num_rows: u32,
+    source_dependencies: Vec<PathBuf>,
 }
 
 struct VmsDatasetParts {
@@ -25,6 +25,7 @@ struct VmsDatasetParts {
     levels: Vec<VmsLevel>,
     dataset_levels: Vec<Level>,
     properties: Properties,
+    source_dependencies: Vec<PathBuf>,
 }
 
 impl VmsSlide {
@@ -66,14 +67,12 @@ fn load_vms_sources(
         .unwrap_or(u64::MAX)
         .saturating_mul(64);
     budget.retain_index(image_index_bytes)?;
-    let mut image_paths = Vec::new();
-    image_paths
-        .try_reserve_exact(image_count)
-        .map_err(|_| WsiError::ResourceLimit {
-            resource: "tile/frame index",
-            requested: image_index_bytes,
-            limit: budget.limits().tile_index_bytes(),
-        })?;
+    let mut image_paths = crate::core::limits::reserved_vec(
+        image_count,
+        "tile/frame index",
+        image_index_bytes,
+        budget.limits().tile_index_bytes(),
+    )?;
     image_paths.resize(image_count, None);
     for (key, value) in &group {
         if !key.starts_with(KEY_IMAGE_FILE) {
@@ -142,6 +141,10 @@ fn load_vms_sources(
         .map(|image_path| VmsJpeg::read_header(image_path))
         .collect::<Result<Vec<_>, _>>()?;
     let opt_offsets = parse_vms_opt_offsets(opt_path.as_deref(), &headers)?;
+    let mut source_dependencies = image_paths.clone();
+    source_dependencies.push(map_path.clone());
+    source_dependencies.extend(macro_path.iter().cloned());
+    source_dependencies.extend(opt_path.iter().cloned());
 
     let mut base_images = Vec::with_capacity(image_paths.len());
     for ((image_path, header), row_starts) in image_paths.iter().zip(headers).zip(opt_offsets) {
@@ -169,7 +172,7 @@ fn load_vms_sources(
         base_images,
         map_image,
         num_cols,
-        num_rows,
+        source_dependencies,
     })
 }
 
@@ -177,58 +180,19 @@ fn build_levels_and_properties(
     path: &Path,
     sources: VmsSources,
 ) -> Result<VmsDatasetParts, WsiError> {
-    let mut properties = Properties::new();
-    properties.insert("openslide.vendor", "hamamatsu");
-    properties.insert("openslide.quickhash-1", sources.quickhash);
-    for (key, value) in &sources.group {
-        properties.insert(format!("hamamatsu.{key}"), value.clone());
-    }
-    if let Some(first_comment) = sources
-        .base_images
+    let base_level = VmsLevel::new(path, sources.base_images, sources.num_cols, 1)?;
+    let map_level = VmsLevel::new(path, vec![sources.map_image], 1, 1)?;
+    let mut properties = key_file_properties(
+        &sources.group,
+        sources.quickhash,
+        base_level_dimensions(&base_level),
+    );
+    if let Some(first_comment) = base_level
+        .jpegs
         .first()
         .and_then(|image| image.comment.as_deref())
     {
         properties.insert("openslide.comment", first_comment);
-    }
-    if let Some(source_lens) = sources.group.get(KEY_SOURCE_LENS) {
-        properties.insert("openslide.objective-power", source_lens.clone());
-    }
-
-    let base_level = VmsLevel::new(
-        path,
-        sources.base_images,
-        sources.num_cols,
-        sources.num_rows,
-        1,
-    )?;
-    let map_level = VmsLevel::new(path, vec![sources.map_image], 1, 1, 1)?;
-    if let Some(width_nm) = sources
-        .group
-        .get(KEY_PHYSICAL_WIDTH)
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-    {
-        properties.insert(
-            "openslide.mpp-x",
-            format!(
-                "{}",
-                width_nm as f64 / (1000.0 * base_level_dimensions(&base_level).0 as f64)
-            ),
-        );
-    }
-    if let Some(height_nm) = sources
-        .group
-        .get(KEY_PHYSICAL_HEIGHT)
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-    {
-        properties.insert(
-            "openslide.mpp-y",
-            format!(
-                "{}",
-                height_nm as f64 / (1000.0 * base_level_dimensions(&base_level).1 as f64)
-            ),
-        );
     }
 
     let levels = expanded_levels(base_level, map_level);
@@ -261,6 +225,7 @@ fn build_levels_and_properties(
         levels,
         dataset_levels,
         properties,
+        source_dependencies: sources.source_dependencies,
     })
 }
 
@@ -300,7 +265,7 @@ fn assemble_slide(mut parts: VmsDatasetParts) -> Result<VmsSlide, WsiError> {
         );
     }
 
-    let associated_cache = PrivateCache::new(parts.private_cache_budget.allocate_share());
+    let associated_cache = AssociatedImageCache::new(parts.private_cache_budget.allocate_share());
 
     let dataset = Dataset {
         id: parts.dataset_id,
@@ -323,9 +288,10 @@ fn assemble_slide(mut parts: VmsDatasetParts) -> Result<VmsSlide, WsiError> {
 
     Ok(VmsSlide {
         dataset,
+        source_dependencies: parts.source_dependencies,
         levels: parts.levels,
         associated_files,
-        associated_cache: Mutex::new(associated_cache),
+        associated_cache,
         encoded_unit_bytes,
     })
 }

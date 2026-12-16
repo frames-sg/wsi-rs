@@ -2,6 +2,9 @@
 use super::*;
 use crate::core::limits::ensure_within;
 
+/// Resource name of a tile's or associated image's estimated decoded size.
+pub(super) const ESTIMATED_OUTPUT: &str = "decoded tile/associated output";
+
 impl Slide {
     pub(super) fn estimate_tile_output_bytes(&self, req: &TileRequest) -> Result<u64, WsiError> {
         let (_, series, level) = self.dataset().level(req.scene, req.series, req.level)?;
@@ -22,32 +25,31 @@ impl Slide {
                 .ok_or_else(|| WsiError::tile_read(req, "tile not found"))?,
         };
         let channels = u64::try_from(series.channels.len().max(4)).unwrap_or(u64::MAX);
-        let output_bytes = u64::from(dimensions.0)
-            .checked_mul(u64::from(dimensions.1))
-            .and_then(|pixels| pixels.checked_mul(channels))
-            .and_then(|samples| samples.checked_mul(series.sample_type.byte_size() as u64))
-            .ok_or(WsiError::ResourceLimit {
-                resource: "decoded tile/associated output",
-                requested: u64::MAX,
-                limit: self.limits.decoded_output_bytes(),
-            })?;
-        self.check_output_limit(output_bytes, "decoded tile/associated output")?;
-        Ok(output_bytes)
+        self.checked_output_estimate(
+            u64::from(dimensions.0)
+                .checked_mul(u64::from(dimensions.1))
+                .and_then(|pixels| pixels.checked_mul(channels))
+                .and_then(|samples| samples.checked_mul(series.sample_type.byte_size() as u64)),
+        )
     }
 
     pub(super) fn estimate_associated_output_bytes(&self, name: &str) -> Result<u64, WsiError> {
         let Some(image) = self.dataset().associated_images.get(name) else {
             return Ok(0);
         };
-        u64::from(image.dimensions.0)
-            .checked_mul(u64::from(image.dimensions.1))
-            .and_then(|pixels| pixels.checked_mul(u64::from(image.channels)))
-            .and_then(|samples| samples.checked_mul(image.sample_type.byte_size() as u64))
-            .ok_or(WsiError::ResourceLimit {
-                resource: "decoded tile/associated output",
-                requested: u64::MAX,
-                limit: self.limits.decoded_output_bytes(),
-            })
+        self.checked_output_estimate(image.decoded_bytes())
+    }
+
+    /// An estimated decoded size, when its arithmetic did not overflow and it
+    /// fits the decoded-output limit.
+    fn checked_output_estimate(&self, bytes: Option<u64>) -> Result<u64, WsiError> {
+        let bytes = bytes.ok_or(WsiError::ResourceLimit {
+            resource: ESTIMATED_OUTPUT,
+            requested: u64::MAX,
+            limit: self.limits.decoded_output_bytes(),
+        })?;
+        self.check_output_limit(bytes, ESTIMATED_OUTPUT)?;
+        Ok(bytes)
     }
 
     pub(super) fn check_region_output(&self, req: &RegionRequest) -> Result<u64, WsiError> {
@@ -158,14 +160,21 @@ pub(super) fn checked_rgba_bytes(
         })
 }
 
-pub(super) fn check_subpixel_offset(offset_px: (f64, f64)) -> Result<(), WsiError> {
+/// `req`'s origin moved by `offset_px`, which must be finite and in `[0, 1)`
+/// on both axes.
+pub(super) fn subpixel_origin(
+    req: &RegionRequest,
+    offset_px: (f64, f64),
+) -> Result<(f64, f64), WsiError> {
     let valid = |value: f64| value.is_finite() && (0.0..1.0).contains(&value);
-    if valid(offset_px.0) && valid(offset_px.1) {
-        Ok(())
-    } else {
-        Err(WsiError::DisplayConversion(format!(
+    if !(valid(offset_px.0) && valid(offset_px.1)) {
+        return Err(WsiError::DisplayConversion(format!(
             "subpixel offset must be finite and in [0, 1), got ({}, {})",
             offset_px.0, offset_px.1
-        )))
+        )));
     }
+    Ok((
+        req.origin_px.0 as f64 + offset_px.0,
+        req.origin_px.1 as f64 + offset_px.1,
+    ))
 }

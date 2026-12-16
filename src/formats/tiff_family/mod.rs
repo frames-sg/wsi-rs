@@ -10,7 +10,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::core::cache::CacheConfig;
 use crate::core::file_identity::FileIdentity;
 use crate::core::registry::{
     BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, ConfiguredProbeCache,
@@ -100,11 +99,7 @@ impl ConfiguredFormatProbe for TiffFamilyBackend {
                 if matches!(err, error::TiffParseError::ResourceLimit { .. }) {
                     return Err(err.into_wsi_error(path));
                 }
-                if path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ndpi"))
-                {
+                if container::is_ndpi_extension(path) {
                     return Err(err.into_wsi_error(path));
                 }
                 return Ok(ProbeResult::not_detected(""));
@@ -126,8 +121,15 @@ impl ConfiguredFormatProbe for TiffFamilyBackend {
     }
 }
 
-impl TiffFamilyBackend {
-    fn open_configured(
+impl DatasetReader for TiffFamilyBackend {
+    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
+        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
+        Ok(reader)
+    }
+}
+
+impl ConfiguredDatasetReader for TiffFamilyBackend {
+    fn open_with_config(
         &self,
         path: &Path,
         config: BackendOpenConfig,
@@ -176,25 +178,6 @@ impl TiffFamilyBackend {
         // Build pixel reader
         let reader = TiffPixelReader::new_with_cache_config(container, layout, config.cache_config);
         Ok(Box::new(reader))
-    }
-}
-
-impl DatasetReader for TiffFamilyBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        Ok(self.open_configured(
-            path,
-            BackendOpenConfig::new(CacheConfig::deterministic(), crate::SlideLimits::default()),
-        )?)
-    }
-}
-
-impl ConfiguredDatasetReader for TiffFamilyBackend {
-    fn open_with_config(
-        &self,
-        path: &Path,
-        config: BackendOpenConfig,
-    ) -> Result<Box<dyn ManagedSlideReader>, WsiError> {
-        self.open_configured(path, config)
     }
 }
 

@@ -246,10 +246,10 @@ fn region_batches_preserve_pixels_and_fit_staging_and_encoded_bounds() {
             let expected = if offset == (0.0, 0.0) {
                 composite_region_from_source(&source, None, &req, 1024)
             } else {
-                composition::RegionReadPlan::fractional(
+                composition::RegionReadPlan::new(
                     source.dataset(),
                     &req,
-                    (1.0 + offset.0, 1.0 + offset.1),
+                    Some((1.0 + offset.0, 1.0 + offset.1)),
                     1024,
                 )
                 .and_then(|plan| {
@@ -688,6 +688,30 @@ fn cached_dense_regions_write_argb32_like_the_composed_path() {
                 .read_cached_region_argb32_into(request, offset, &mut untouched)
                 .unwrap());
             assert!(untouched.iter().all(|&pixel| pixel == u32::MAX));
+        }
+    }
+}
+
+#[test]
+fn cached_argb32_regions_have_nothing_to_write_for_an_empty_region() {
+    for irregular in [false, true] {
+        let slide = Slide::from_source(
+            Box::new(IrregularGridSource::new(ColorSpace::Rgb, irregular)),
+            Arc::new(TileCache::new(1 << 20)),
+        );
+        // Cache the tiles an empty region at the same origin still hits.
+        let dense = RegionRequest::new(0usize, 0usize, 0u32, (5, 9), (70, 50));
+        slide.read_region_subpixel(&dense, (0.0, 0.0)).unwrap();
+
+        // A region without height always succeeded; one without width
+        // divided the destination into zero-length rows and panicked.
+        for size in [(0, 50), (70, 0), (0, 0)] {
+            let empty = RegionRequest::new(0usize, 0usize, 0u32, (5, 9), size);
+            let outcome = slide.read_cached_region_argb32_into(&empty, (0.0, 0.0), &mut []);
+            assert!(
+                matches!(outcome, Ok(true)),
+                "size {size:?}, irregular {irregular}: {outcome:?}"
+            );
         }
     }
 }

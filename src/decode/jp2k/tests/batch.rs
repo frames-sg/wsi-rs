@@ -36,24 +36,21 @@ fn j2k_cpu_batch_fast_path_decodes_in_submission_order() {
 
 #[test]
 fn materialize_jp2k_batch_outputs_preserves_order_and_converts_ycbcr() {
-    let prepared = vec![
-        PreparedJp2kBatchJob {
+    let prepared =
+        [Jp2kColorSpace::YCbCr, Jp2kColorSpace::Rgb].map(|output_colorspace| PreparedJp2kJob {
+            input: &[],
             decoded_width: 1,
             decoded_height: 1,
             expected_width: 1,
             expected_height: 1,
-            output_colorspace: Jp2kColorSpace::YCbCr,
-        },
-        PreparedJp2kBatchJob {
-            decoded_width: 1,
-            decoded_height: 1,
-            expected_width: 1,
-            expected_height: 1,
-            output_colorspace: Jp2kColorSpace::Rgb,
-        },
-    ];
+            output_colorspace,
+            row_bytes: 3,
+            output_len: 3,
+            backend: J2kBackendRequest::Cpu,
+            request: j2k::DecodeRequest::Full,
+        });
     let outputs = vec![vec![128, 128, 128], vec![10, 20, 30]];
-    let decoded = materialize_jp2k_batch_outputs(prepared, outputs).unwrap();
+    let decoded = materialize_jp2k_batch_outputs(&prepared, outputs).unwrap();
 
     assert_eq!(decoded.len(), 2);
     assert_eq!(decoded[0].data.as_u8().unwrap(), &[128, 128, 128]);
@@ -133,4 +130,34 @@ fn decode_batch_jp2k_reports_malformed_tile_without_losing_good_tiles() {
     assert_eq!(decoded.len(), 2);
     assert!(decoded[0].is_ok());
     assert!(decoded[1].is_err());
+}
+
+#[test]
+fn decode_batch_jp2k_reports_tile_failures_as_j2k_codec_errors_at_every_batch_size() {
+    let good = rgb_job(J2kBackendRequest::Cpu);
+    let mut malformed = good.clone();
+    malformed.data = Cow::Borrowed(b"not j2k");
+    let mut device = good.clone();
+    device.backend = J2kBackendRequest::Metal;
+
+    // One, two and three jobs take the three CPU batch routes.
+    for count in 1..=3 {
+        for (failing, reason) in [(&malformed, None), (&device, Some("device backend"))] {
+            let mut jobs = vec![good.clone(); count];
+            jobs[count - 1] = failing.clone();
+            let mut decoded = decode_batch_jp2k(&jobs);
+            assert_eq!(decoded.len(), count);
+            let Err(WsiError::Codec {
+                codec: "j2k",
+                source,
+            }) = decoded.pop().unwrap()
+            else {
+                panic!("a failed tile of {count} must be a j2k codec error");
+            };
+            if let Some(reason) = reason {
+                assert!(source.to_string().contains(reason), "{source}");
+            }
+            assert!(decoded.iter().all(Result::is_ok), "{count} jobs");
+        }
+    }
 }

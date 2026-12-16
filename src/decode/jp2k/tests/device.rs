@@ -4,18 +4,6 @@ use j2k_core::BackendRequest as J2kBackendRequest;
 
 use super::*;
 
-fn rgb_job(backend: J2kBackendRequest) -> Jp2kDecodeJob<'static> {
-    let codestream = include_bytes!("../../../../tests/fixtures/jp2k/rgb_nomct.j2k");
-    let header = parse_codestream_header(codestream).expect("fixture header");
-    Jp2kDecodeJob {
-        data: Cow::Borrowed(codestream),
-        expected_width: header.image_width,
-        expected_height: header.image_height,
-        rgb_color_space: true,
-        backend,
-    }
-}
-
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 #[test]
 fn device_windows_count_four_bytes_per_pixel_and_at_most_sixteen_images() {
@@ -58,6 +46,34 @@ fn strict_metal_decode_returns_resident_tile_with_cpu_download_parity() {
     assert_eq!(tile.format, PixelFormat::Rgb8);
     let downloaded = tile.download_cpu().expect("Metal readback");
     assert_eq!(downloaded.as_u8(), expected.as_u8());
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn strict_metal_single_decode_crops_then_converts_ycbcr() {
+    let Some(sessions) = metal_sessions() else {
+        return;
+    };
+    let mut job = rgb_job(J2kBackendRequest::Metal);
+    job.rgb_color_space = false;
+    job.expected_width -= 1;
+    job.expected_height -= 2;
+    let mut cpu_job = job.clone();
+    cpu_job.backend = J2kBackendRequest::Cpu;
+    let expected = decode_batch_jp2k(&[cpu_job])
+        .pop()
+        .expect("CPU result")
+        .expect("CPU decode");
+
+    let tile = decode_one_jp2k_metal(&job, &sessions).expect("strict Metal decode");
+    assert_eq!(
+        (tile.width, tile.height),
+        (job.expected_width, job.expected_height)
+    );
+    assert_eq!(
+        tile.download_cpu().expect("Metal readback").as_u8(),
+        expected.as_u8()
+    );
 }
 
 #[cfg(feature = "metal")]

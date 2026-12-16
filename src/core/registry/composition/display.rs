@@ -132,12 +132,10 @@ fn compose_display_tile_fallback<T: SlideReader + ?Sized>(
     let level_w = level_dimensions.0 as i64;
     let level_h = level_dimensions.1 as i64;
     if region_request.origin_px.0 >= level_w || region_request.origin_px.1 >= level_h {
-        return Err(WsiError::TileRead {
-            col: req.col,
-            row: req.row,
-            level: req.level.get(),
-            reason: "display tile origin out of bounds".into(),
-        });
+        return Err(WsiError::display_tile_read(
+            req,
+            "display tile origin out of bounds",
+        ));
     }
 
     let clipped = RegionRequest {

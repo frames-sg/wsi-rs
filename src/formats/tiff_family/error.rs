@@ -52,6 +52,18 @@ pub(crate) enum TiffParseError {
     TagNotFound { ifd_offset: u64, tag: u16 },
 }
 
+/// `Ok(None)` when a tag read failed only because the IFD has no such tag.
+/// Any other error stays an error.
+pub(crate) fn optional_tag<T>(
+    result: Result<T, TiffParseError>,
+) -> Result<Option<T>, TiffParseError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(TiffParseError::TagNotFound { .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 impl From<std::io::Error> for TiffParseError {
     fn from(e: std::io::Error) -> Self {
         let kind = e.kind();

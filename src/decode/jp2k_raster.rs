@@ -1,5 +1,5 @@
 use crate::core::types::ycbcr::ycbcr_to_rgb_u8;
-use crate::core::types::{ColorSpace, CpuTile, CpuTileData, CpuTileLayout};
+use crate::core::types::CpuTile;
 use crate::decode::jp2k::Jp2kColorSpace;
 use crate::decode::jp2k_backend::DecodedInterleavedImage;
 use crate::error::WsiError;
@@ -16,14 +16,11 @@ pub(crate) fn interleaved_image_to_sample_buffer(
         }
     }
 
-    Ok(CpuTile {
-        width: image.width as u32,
-        height: image.height as u32,
-        channels: 3,
-        color_space: ColorSpace::Rgb,
-        layout: CpuTileLayout::Interleaved,
-        data: CpuTileData::u8(pixels),
-    })
+    Ok(CpuTile::rgb_u8(
+        image.width as u32,
+        image.height as u32,
+        pixels,
+    ))
 }
 
 fn validate_image_len(image: &DecodedInterleavedImage) -> Result<(), WsiError> {
@@ -80,14 +77,7 @@ pub(crate) fn interleaved_image_to_cropped_sample_buffer(
         }
     }
 
-    Ok(CpuTile {
-        width,
-        height,
-        channels: 3,
-        color_space: ColorSpace::Rgb,
-        layout: CpuTileLayout::Interleaved,
-        data: CpuTileData::u8(pixels),
-    })
+    Ok(CpuTile::rgb_u8(width, height, pixels))
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::limits::entry_bytes;
 use std::hash::Hash;
 
 // ── FullDecodeCache ───────────────────────────────────────────────
@@ -19,8 +20,6 @@ pub(super) const DEFAULT_NDPI_MCU_STARTS_CACHE_BYTES: u64 = 1024 * 1024;
 /// full-decode, NDPI-strip, and MCU-offset caches, defaults total 32 MiB.
 pub(super) const DEFAULT_SYNTHETIC_LEVEL_CACHE_BYTES: u64 = 7 * 1024 * 1024;
 pub(super) const SYNTHETIC_LEVEL_CACHE_BYTES_ENV: &str = "WSI_RS_SYNTHETIC_LEVEL_CACHE_BYTES";
-pub(super) const NDPI_DISPLAY_WIDE_STRIP_BATCH: usize = 4;
-pub(super) const NDPI_DISPLAY_NARROW_STRIP_BATCH: usize = 8;
 
 type NdpiMcuStartsKey = (IfdId, u16, u64, u64);
 
@@ -46,10 +45,7 @@ impl NdpiMcuStartsCache {
     }
 
     pub(super) fn put(&mut self, key: NdpiMcuStartsKey, value: Arc<Vec<u64>>) {
-        let retained_bytes = u64::try_from(value.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(std::mem::size_of::<u64>() as u64)
-            .saturating_add(64);
+        let retained_bytes = entry_bytes::<u64>(value.len()).saturating_add(64);
         self.entries
             .put(key, NdpiMcuStartsEntry::Normalized(value), retained_bytes);
     }
@@ -59,7 +55,6 @@ impl NdpiMcuStartsCache {
         self.entries.put(key, NdpiMcuStartsEntry::Relative, 128);
     }
 }
-pub(super) const NDPI_DISPLAY_WIDE_STRIP_WIDTH: u32 = 1024;
 
 pub(super) struct NdpiJpegTilePayload {
     pub(super) jpeg: Vec<u8>,
@@ -80,12 +75,7 @@ where
             entries: WeightedLru::new(max_bytes),
         }
     }
-}
 
-impl<K> ByteSizedTileCache<K>
-where
-    K: Eq + Hash,
-{
     pub(super) fn get(&mut self, key: &K) -> Option<Arc<CpuTile>> {
         self.entries.get(key).cloned()
     }

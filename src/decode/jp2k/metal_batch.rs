@@ -2,27 +2,22 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use j2k::{
-    BatchColor, BatchDecodeOptions, BatchItemError, BatchLayout, EncodedImage, NativeSampleType,
-};
+use j2k::{BatchColor, BatchItemError, BatchLayout, EncodedImage, NativeSampleType};
 use j2k_metal::MetalBatchDecoder;
 
-use super::device::{DeviceWindow, DEVICE_WINDOW_TARGET_BYTES};
-use super::metal_backend::{decode_prepared_jp2k_metal, resident_metal_jp2k_tile};
+use super::device::DeviceWindow;
+use super::metal_backend::{cropped_metal_jp2k_tile, decode_prepared_jp2k_metal};
 use super::prepare::{prepare_jp2k_job, PreparedJp2kJob};
-use super::{Jp2kColorSpace, Jp2kDecodeJob};
+use super::{codec_error, Jp2kColorSpace, Jp2kDecodeJob};
 use crate::core::execution_telemetry::{record, Event};
 use crate::output::metal::{MetalBackendSessions, MetalDeviceTile};
 use crate::WsiError;
 
 type TileResult = Result<MetalDeviceTile, WsiError>;
 
-pub(super) fn decode_jobs(
-    jobs: &[Jp2kDecodeJob<'_>],
-    sessions: &MetalBackendSessions,
-) -> Vec<TileResult> {
-    decode_jobs_bounded(jobs, sessions, DEVICE_WINDOW_TARGET_BYTES)
-}
+/// A prepared job with the index of its request, which is also its place in
+/// the output.
+type Slot<'a> = (usize, PreparedJp2kJob<'a>);
 
 pub(super) fn decode_jobs_bounded(
     jobs: &[Jp2kDecodeJob<'_>],
@@ -31,6 +26,7 @@ pub(super) fn decode_jobs_bounded(
 ) -> Vec<TileResult> {
     decode_prepared_bounded(
         jobs.iter().map(prepare_jp2k_job).collect(),
+        None,
         sessions,
         output_target,
     )
@@ -40,58 +36,67 @@ pub(super) fn decode_jobs_bounded(
 /// bytes, keeping job order.
 pub(super) fn decode_prepared_bounded(
     jobs: Vec<Result<PreparedJp2kJob<'_>, WsiError>>,
+    source: Option<(&j2k::PreparedImage, &[(j2k_core::Rect, u8)])>,
     sessions: &MetalBackendSessions,
     output_target: u64,
 ) -> Vec<TileResult> {
-    let mut metadata = Vec::with_capacity(jobs.len());
     let mut output = Vec::with_capacity(jobs.len());
-    let mut inputs = Vec::new();
-    let mut slots = Vec::new();
-    // Duplicate requests sharing immutable input bytes share their owned codec
-    // input too, as do regions of one codestream. Pointer identity is valid
-    // only within this borrowing operation.
-    let mut owned = HashMap::new();
+    let mut prepared = Vec::with_capacity(jobs.len());
     for (slot, job) in jobs.into_iter().enumerate() {
         match job {
-            Ok(prepared) => {
-                let key = (prepared.input.as_ptr(), prepared.input.len());
-                let bytes = owned
-                    .entry(key)
-                    .or_insert_with(|| Arc::<[u8]>::from(prepared.input));
-                inputs.push(EncodedImage::new(bytes.clone(), prepared.request));
-                slots.push(slot);
-                metadata.push(Some(prepared));
+            Ok(job) => {
+                prepared.push((slot, job));
                 output.push(None);
             }
-            Err(error) => {
-                metadata.push(None);
-                output.push(Some(Err(error)));
-            }
+            Err(error) => output.push(Some(Err(error))),
         }
     }
-    let mut inputs = inputs.into_iter();
+    // The borrow is valid for the entire read, so identical input slices can
+    // share one immutable codec buffer across device windows.
+    let mut owned = HashMap::new();
     let mut start = 0;
-    while start < slots.len() {
-        let end = bounded_end(&metadata, &slots, start, output_target);
-        let group_slots = &slots[start..end];
-        let result = decode_groups(
-            inputs.by_ref().take(end - start).collect(),
-            group_slots,
-            &metadata,
-            &mut output,
-            sessions,
-        );
+    while start < prepared.len() {
+        let end = bounded_end(&prepared, start, output_target);
+        let window = &prepared[start..end];
+        let batch = match source {
+            Some((image, regions)) if !sessions.cooperative_requested() => MetalInputs::Regions(
+                window
+                    .iter()
+                    .map(|&(slot, _)| {
+                        let (rect, reduction) = regions[slot];
+                        j2k::PreparedImageOperation::new(image, rect, reduction)
+                    })
+                    .collect(),
+            ),
+            _ => MetalInputs::Tiles(
+                window
+                    .iter()
+                    .map(|(_, job)| {
+                        // Cooperative execution uses the codec's prepared-batch API.
+                        let bytes = match source {
+                            Some((image, _)) => image.bytes().clone(),
+                            None => owned
+                                .entry((job.input.as_ptr(), job.input.len()))
+                                .or_insert_with(|| Arc::<[u8]>::from(job.input))
+                                .clone(),
+                        };
+                        EncodedImage::new(bytes, job.request)
+                    })
+                    .collect(),
+            ),
+        };
+        let result = decode_groups(batch, window, &mut output, sessions);
         if let Err(error) = result {
             let reason = error.to_string();
-            for slot in group_slots {
-                if output[*slot].is_none() {
-                    output[*slot] = Some(Err(WsiError::Jp2k(reason.clone())));
+            for &(slot, _) in window {
+                if output[slot].is_none() {
+                    output[slot] = Some(Err(WsiError::Jp2k(reason.clone())));
                 }
             }
         }
         start = end;
     }
-    convert_outputs(&metadata, &mut output, sessions);
+    convert_outputs(&prepared, &mut output, sessions);
     output
         .into_iter()
         .map(|tile| {
@@ -105,52 +110,48 @@ pub(super) fn decode_prepared_bounded(
         .collect()
 }
 
-fn decode_groups(
-    inputs: Vec<EncodedImage>,
-    slots: &[usize],
-    metadata: &[Option<PreparedJp2kJob<'_>>],
-    output: &mut [Option<TileResult>],
-    sessions: &MetalBackendSessions,
-) -> Result<(), WsiError> {
-    let mut options = BatchDecodeOptions::default();
-    options.layout = BatchLayout::Nhwc;
-    options.workers = std::num::NonZeroUsize::new(crate::core::batch::cpu_worker_count());
-    let mut decoder =
-        MetalBatchDecoder::with_backend_session_and_options(sessions.j2k().clone(), options);
-    let prepared = decoder
-        .prepare(inputs)
-        .map_err(|error| WsiError::Jp2k(error.to_string()))?;
-    execute_groups(&prepared, slots, metadata, output, sessions, &mut decoder)
+enum MetalInputs<'a> {
+    Tiles(Vec<EncodedImage>),
+    Regions(Vec<j2k::PreparedImageOperation<'a>>),
 }
 
-pub(super) fn execute_groups(
-    prepared: &j2k::PreparedBatch,
-    slots: &[usize],
-    metadata: &[Option<PreparedJp2kJob<'_>>],
+/// Decodes one window, `inputs[i]` being the input of `window[i]`, and writes
+/// each tile's result to its slot of `output`.
+fn decode_groups(
+    inputs: MetalInputs<'_>,
+    window: &[Slot<'_>],
     output: &mut [Option<TileResult>],
     sessions: &MetalBackendSessions,
-    decoder: &mut MetalBatchDecoder,
 ) -> Result<(), WsiError> {
+    let mut decoder = MetalBatchDecoder::with_backend_session_and_options(
+        sessions.j2k().clone(),
+        super::source::options(),
+    );
     record(Event::MetalBatchSubmissions, 1);
-    let result = if let Some((workers, _slot)) = sessions.try_cooperative_decode() {
-        record(Event::MetalCompletionWaits, 1);
-        decoder.decode_prepared_cooperative(prepared, workers)
-    } else {
-        let pending = decoder
-            .submit_prepared(prepared)
-            .map_err(|error| WsiError::Jp2k(error.to_string()))?;
-        record(Event::MetalCompletionWaits, 1);
-        pending.wait()
+    let result = match inputs {
+        MetalInputs::Regions(operations) => {
+            record(Event::MetalCompletionWaits, 1);
+            decoder.decode_operations(&operations)
+        }
+        MetalInputs::Tiles(inputs) => {
+            let prepared = decoder.prepare(inputs).map_err(codec_error)?;
+            if let Some((workers, _slot)) = sessions.try_cooperative_decode() {
+                record(Event::MetalCompletionWaits, 1);
+                decoder.decode_prepared_cooperative(&prepared, workers)
+            } else {
+                let pending = decoder.submit_prepared(&prepared).map_err(codec_error)?;
+                record(Event::MetalCompletionWaits, 1);
+                pending.wait()
+            }
+        }
     }
-    .map_err(|error| WsiError::Jp2k(error.to_string()))?;
+    .map_err(codec_error)?;
     record(
         Event::MetalBatchGroups,
-        decoder
-            .submissions()
-            .map_err(|error| WsiError::Jp2k(error.to_string()))? as usize,
+        decoder.submissions().map_err(codec_error)? as usize,
     );
     let (groups, errors, group_errors) = result.into_parts();
-    apply_indexed_errors(&errors, slots, metadata, output, sessions);
+    apply_indexed_errors(&errors, window, output, sessions);
     for error in group_errors {
         let (indices, error) = error.into_parts();
         let capability_rejection = matches!(
@@ -159,14 +160,11 @@ pub(super) fn execute_groups(
                 | j2k_metal::Error::MetalDirectFallback { .. }
         );
         for index in indices {
-            let slot = slots[index];
-            output[slot] = Some(if capability_rejection {
-                strict_single_without_conversion(
-                    metadata[slot].as_ref().expect("validated input"),
-                    sessions,
-                )
+            let (slot, job) = &window[index];
+            output[*slot] = Some(if capability_rejection {
+                strict_single_without_conversion(job, sessions)
             } else {
-                Err(WsiError::Jp2k(error.to_string()))
+                Err(codec_error(&error))
             });
         }
     }
@@ -184,19 +182,15 @@ pub(super) fn execute_groups(
             || indices.len() != surfaces.len()
         {
             for index in indices {
-                output[slots[index]] = Some(Err(WsiError::Jp2k(
+                output[window[index].0] = Some(Err(WsiError::Jp2k(
                     "Metal batch violated unsigned NHWC RGB8 output contract".into(),
                 )));
             }
             continue;
         }
         for (index, surface) in indices.into_iter().zip(surfaces) {
-            let slot = slots[index];
-            let job = metadata[slot].as_ref().expect("validated input");
-            output[slot] = Some(
-                resident_metal_jp2k_tile(surface)
-                    .and_then(|tile| tile.crop_top_left(job.expected_width, job.expected_height)),
-            );
+            let (slot, job) = &window[index];
+            output[*slot] = Some(cropped_metal_jp2k_tile(surface, job));
         }
     }
     #[cfg(feature = "route-telemetry")]
@@ -204,46 +198,34 @@ pub(super) fn execute_groups(
     Ok(())
 }
 
-fn bounded_end(
-    metadata: &[Option<PreparedJp2kJob<'_>>],
-    slots: &[usize],
-    start: usize,
-    output_target: u64,
-) -> usize {
+/// The end of the device window that starts at `prepared[start]`.
+fn bounded_end(prepared: &[Slot<'_>], start: usize, output_target: u64) -> usize {
     let mut window = DeviceWindow::new(output_target);
-    let mut end = start;
-    while end < slots.len() {
-        let job = metadata[slots[end]].as_ref().expect("validated input");
-        if !window.admit(job.decoded_width, job.decoded_height) {
-            break;
-        }
-        end += 1;
-    }
-    end
+    let admitted = prepared[start..]
+        .iter()
+        .take_while(|(_, job)| window.admit(job.decoded_width, job.decoded_height))
+        .count();
+    start + admitted
 }
 
 fn apply_indexed_errors(
     errors: &[j2k::IndexedBatchError],
-    slots: &[usize],
-    metadata: &[Option<PreparedJp2kJob<'_>>],
+    window: &[Slot<'_>],
     output: &mut [Option<TileResult>],
     sessions: &MetalBackendSessions,
 ) {
     for error in errors {
-        let slot = slots[error.index];
-        output[slot] = Some(
+        let (slot, job) = &window[error.index];
+        output[*slot] = Some(
             if matches!(
                 error.source,
                 BatchItemError::NonRepresentableBatchOutput { .. }
             ) {
                 // Only representability rejection may use the strict single-image
                 // Metal path. Parse/decode failures retain their per-input error.
-                strict_single_without_conversion(
-                    metadata[slot].as_ref().expect("validated input"),
-                    sessions,
-                )
+                strict_single_without_conversion(job, sessions)
             } else {
-                Err(WsiError::Jp2k(error.to_string()))
+                Err(codec_error(error))
             },
         );
     }
@@ -259,20 +241,18 @@ fn strict_single_without_conversion(
     decode_prepared_jp2k_metal(&raw, sessions)
 }
 
-pub(super) fn convert_outputs(
-    metadata: &[Option<PreparedJp2kJob<'_>>],
+/// Converts every decoded YCbCr tile to RGB in one Metal submission.
+fn convert_outputs(
+    prepared: &[Slot<'_>],
     output: &mut [Option<TileResult>],
     sessions: &MetalBackendSessions,
 ) {
     let mut indices = Vec::new();
     let mut tiles = Vec::new();
-    for (index, (job, result)) in metadata.iter().zip(output.iter()).enumerate() {
-        if job
-            .as_ref()
-            .is_some_and(|job| job.output_colorspace == Jp2kColorSpace::YCbCr)
-        {
-            if let Some(Ok(tile)) = result {
-                indices.push(index);
+    for (slot, job) in prepared {
+        if job.output_colorspace == Jp2kColorSpace::YCbCr {
+            if let Some(Ok(tile)) = &output[*slot] {
+                indices.push(*slot);
                 tiles.push(tile.clone());
             }
         }

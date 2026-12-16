@@ -39,11 +39,7 @@ impl ZviSlide {
             .source_region(window)
             .tile_region(PixelRect::new(0, 0, window.width, window.height))
             .build(self.source_identity.length())?;
-        Ok(TileLocation::Stored(StoredTile::new(
-            window.width,
-            window.height,
-            vec![unit],
-        )?))
+        TileLocation::stored_unit(window.width, window.height, unit)
     }
 
     /// The tile's stored payload or exact samples; see
@@ -155,14 +151,12 @@ impl ZviSlide {
         .map_err(invalid)?;
         let range_bytes = std::mem::size_of::<ByteRange>() as u64;
         let mut retained = 0u64;
-        let mut planes = Vec::new();
-        planes
-            .try_reserve_exact(self.planes.len())
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "ZVI payload location index",
-                requested: self.planes.len() as u64,
-                limit: self.location_index_limit,
-            })?;
+        let mut planes = reserved_vec(
+            self.planes.len(),
+            "ZVI payload location index",
+            self.planes.len() as u64,
+            self.location_index_limit,
+        )?;
         for plane in &self.planes {
             let stream_len = plane
                 .payload_offset
@@ -178,13 +172,11 @@ impl ZviSlide {
                 .map_err(invalid)?;
             retained =
                 retained.saturating_add((ranges.len() as u64 + 2).saturating_mul(range_bytes));
-            if retained > self.location_index_limit {
-                return Err(WsiError::ResourceLimit {
-                    resource: "ZVI payload location index",
-                    requested: retained,
-                    limit: self.location_index_limit,
-                });
-            }
+            ensure_within(
+                "ZVI payload location index",
+                retained,
+                self.location_index_limit,
+            )?;
             planes.push(ranges);
         }
         Ok(planes)

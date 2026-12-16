@@ -1,5 +1,17 @@
 use super::*;
 
+/// Annotates a run written as JSON, as these tests build it. Anything that
+/// is not a run is left unchanged.
+fn annotate_run_resource_usage(run: &mut serde_json::Value, stderr: &[u8]) {
+    let Ok(mut typed) = serde_json::from_value::<CaptureRun>(run.clone()) else {
+        return;
+    };
+    super::annotate_run_resource_usage(&mut typed, stderr);
+    if let Ok(value) = serde_json::to_value(typed) {
+        *run = value;
+    }
+}
+
 #[test]
 fn resource_usage_parsers_capture_cpu_time_on_both_benchmark_hosts() {
     assert_eq!(

@@ -44,7 +44,7 @@ pub(super) fn changed(args: Vec<String>) -> Result<(), String> {
     let coverage = read_lcov(&options.lcov_path, &repo_root)?;
     let summary = summarize_changed_coverage(&coverage, &changed_lines);
     for (path, (hit, found)) in &summary.files {
-        let file_percent = *hit as f64 * 100.0 / *found as f64;
+        let file_percent = lcov::percent(*hit, *found);
         println!("  {:6.2}% ({hit}/{found}) {}", file_percent, path.display());
     }
     let percent = summary.percent();

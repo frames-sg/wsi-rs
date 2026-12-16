@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::core::limits::ensure_within;
 use crate::error::WsiError;
 
 use super::model::DicomFragmentRef;
@@ -39,12 +40,9 @@ pub(in super::super) fn preflight_compressed_frame_with_limit(
                 "DICOM fragment payload offset does not follow its Item header",
             ));
         }
-        fragment
-            .payload_offset
-            .checked_add(u64::from(fragment.len))
-            .ok_or_else(|| {
-                WsiError::invalid_slide(path, "DICOM fragment payload offset overflow")
-            })?;
+        fragment.payload_end().ok_or_else(|| {
+            WsiError::invalid_slide(path, "DICOM fragment payload offset overflow")
+        })?;
     }
     preflight_compressed_lengths_with_limit(
         path,
@@ -63,23 +61,11 @@ fn preflight_compressed_lengths_with_limit(
         let length = u64::try_from(length).map_err(|_| {
             WsiError::invalid_slide(path, "DICOM compressed fragment length overflow")
         })?;
-        if length > limit {
-            return Err(WsiError::ResourceLimit {
-                resource: "compressed DICOM frame",
-                requested: length,
-                limit,
-            });
-        }
+        ensure_within("compressed DICOM frame", length, limit)?;
         total = total.checked_add(length).ok_or_else(|| {
             WsiError::invalid_slide(path, "DICOM compressed frame length overflow")
         })?;
-        if total > limit {
-            return Err(WsiError::ResourceLimit {
-                resource: "compressed DICOM frame",
-                requested: total,
-                limit,
-            });
-        }
+        ensure_within("compressed DICOM frame", total, limit)?;
     }
     usize::try_from(total)
         .map_err(|_| WsiError::invalid_slide(path, "DICOM compressed frame is not addressable"))

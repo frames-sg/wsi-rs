@@ -11,6 +11,28 @@ pub(super) struct TiffJpegDecodeOptions {
     pub(super) color_transform: J2kColorTransform,
 }
 
+impl TiffJpegDecodeOptions {
+    /// The decode job for `data`, a `width` x `height` JPEG that takes any
+    /// tables it lacks from the IFD's shared `tables`.
+    pub(super) fn job<'a>(
+        self,
+        data: Cow<'a, [u8]>,
+        tables: Option<&'a [u8]>,
+        width: u32,
+        height: u32,
+    ) -> JpegDecodeJob<'a> {
+        JpegDecodeJob {
+            data,
+            tables: tables.map(Cow::Borrowed),
+            expected_width: width,
+            expected_height: height,
+            color_transform: self.color_transform,
+            force_dimensions: self.force_dimensions,
+            requested_size: None,
+        }
+    }
+}
+
 pub(super) fn decode_one_jpeg(job: JpegDecodeJob<'_>) -> Result<CpuTile, WsiError> {
     crate::core::batch::exactly_one(decode_batch_jpeg(&[job]), "TIFF JPEG decode")?
 }

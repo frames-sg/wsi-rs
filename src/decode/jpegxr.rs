@@ -3,7 +3,7 @@ use jxr::{
     AlphaMode, ChannelLayout, ColorFormat, DecodeLimits, DecodeRequest, DecodedSamples, JxrView,
 };
 
-use crate::core::limits::{checked_product_to_usize, SlideLimits};
+use crate::core::limits::{checked_product_to_usize, ensure_within, SlideLimits};
 use crate::{ColorSpace, CpuTile, CpuTileData, CpuTileLayout, SampleType, WsiError};
 
 pub(crate) fn decode_jpegxr(
@@ -18,13 +18,11 @@ pub(crate) fn decode_jpegxr(
         codec: "jpeg-xr",
         source: Box::new(source),
     };
-    if data.len() as u64 > limits.encoded_unit_bytes() {
-        return Err(WsiError::ResourceLimit {
-            resource: "encoded JPEG XR tile",
-            requested: data.len() as u64,
-            limit: limits.encoded_unit_bytes(),
-        });
-    }
+    ensure_within(
+        "encoded JPEG XR tile",
+        data.len() as u64,
+        limits.encoded_unit_bytes(),
+    )?;
     let layout = match channels {
         1 => ChannelLayout::Luma,
         3 => ChannelLayout::Rgb,

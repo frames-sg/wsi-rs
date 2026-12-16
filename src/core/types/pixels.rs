@@ -296,6 +296,20 @@ impl CpuTile {
         )
     }
 
+    /// An interleaved 8-bit RGB tile holding `pixels`, which the caller has
+    /// sized to `width * height * 3`. Nothing here checks that length; use
+    /// [`CpuTile::from_u8_interleaved`] for pixels not known to fit.
+    pub(crate) fn rgb_u8(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            channels: 3,
+            color_space: ColorSpace::Rgb,
+            layout: CpuTileLayout::Interleaved,
+            data: CpuTileData::u8(pixels),
+        }
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }

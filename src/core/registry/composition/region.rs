@@ -10,7 +10,7 @@ use super::integral::{
 };
 use super::output::{
     checked_region_pixels_usize, checked_total_samples, metadata_probe_coordinate,
-    zero_sample_buffer_from_series, zero_sample_buffer_from_template,
+    zero_sample_buffer_from_series, zero_sample_buffer_from_template, zero_sample_data,
 };
 use super::plan::RegionReadPlan;
 use super::resolution::RegionTileResolver;
@@ -21,7 +21,7 @@ pub(crate) fn composite_region_from_source<T: SlideReader + ?Sized>(
     req: &RegionRequest,
     max_region_pixels: u64,
 ) -> Result<CpuTile, WsiError> {
-    let plan = RegionReadPlan::integral(source.dataset(), req, max_region_pixels)?;
+    let plan = RegionReadPlan::new(source.dataset(), req, None, max_region_pixels)?;
     compose_resolved_region(source, cache, req, plan)
 }
 
@@ -47,7 +47,7 @@ pub(crate) fn composite_region_from_source_in_batches<T: SlideReader + ?Sized>(
     max_region_pixels: u64,
     batch_size: usize,
 ) -> Result<CpuTile, WsiError> {
-    let plan = RegionReadPlan::integral(source.dataset(), req, max_region_pixels)?;
+    let plan = RegionReadPlan::new(source.dataset(), req, None, max_region_pixels)?;
     let dataset_id = source.dataset().id;
     let cached = cache
         .is_some_and(|cache| cache.contains_keys(plan_cache_keys(dataset_id, req, &plan.hits)));
@@ -78,18 +78,8 @@ fn compose_resolved_region<T: SlideReader + ?Sized>(
     if plan.hits.is_empty() {
         return compose_empty_region(&resolver, req, &plan);
     }
-    if let [hit] = plan.hits.as_slice() {
-        let tile = resolver.resolve_one(hit.col, hit.row)?;
-        return compose_region_tiles(
-            &plan.hits,
-            &[tile],
-            plan.output_width,
-            plan.output_height,
-            plan.preserve_alpha,
-        );
-    }
 
-    let hit_tiles = resolver.resolve_hits(&plan.hits)?;
+    let hit_tiles = resolver.resolve(&plan.hits)?;
     compose_region_tiles(
         &plan.hits,
         &hit_tiles,
@@ -157,15 +147,7 @@ pub(in crate::core::registry) fn composite_region_from_plan<T: SlideReader + ?Si
     let mut start = 0;
     for &end in batch_ends {
         let hits = &plan.hits[start..end];
-        let single;
-        let batch;
-        let tiles: &[Arc<CpuTile>] = if hits.len() == 1 {
-            single = [resolver.resolve_one(hits[0].col, hits[0].row)?];
-            &single
-        } else {
-            batch = resolver.resolve_hits(hits)?;
-            &batch
-        };
+        let tiles = resolver.resolve(hits)?;
         if composer.is_none() {
             composer = Some(RegionComposer::new(
                 plan.output_width,
@@ -176,7 +158,7 @@ pub(in crate::core::registry) fn composite_region_from_plan<T: SlideReader + ?Si
             )?);
         }
         let composer = composer.as_mut().expect("first batch initialized composer");
-        for (hit, tile) in hits.iter().zip(tiles) {
+        for (hit, tile) in hits.iter().zip(&tiles) {
             composer.blit(hit, tile.as_ref())?;
         }
         start = end;
@@ -398,11 +380,7 @@ impl RegionComposer {
             channels: usize::from(channels),
         };
         let total_samples = checked_total_samples(width, height, channels)?;
-        let out_data = match &template.data {
-            CpuTileData::U8(_) => CpuTileData::u8(vec![0u8; total_samples]),
-            CpuTileData::U16(_) => CpuTileData::u16(vec![0u16; total_samples]),
-            CpuTileData::F32(_) => CpuTileData::f32(vec![0.0f32; total_samples]),
-        };
+        let out_data = zero_sample_data(total_samples, template.data.sample_type());
         let alpha_buffer = if !direct_rgba
             && matches!(&out_data, CpuTileData::U8(_))
             && hits.iter().any(needs_fractional_blit)

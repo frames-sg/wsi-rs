@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 JPEG = (ROOT / "tests/fixtures/jpeg/baseline_420_16x16.jpg").read_bytes()
 SECOND_JPEG = JPEG[:2] + b"\xff\xfe\x00\x08second" + JPEG[2:]
 J2K = (ROOT / "tests/fixtures/jp2k/rgb_rct.j2k").read_bytes()
+WINDOWED_J2K = (ROOT / "tests/fixtures/jp2k/wide_rgb_4100x1.j2k").read_bytes()
 
 
 def write_tiff(path, payloads, *, compression=7, photometric=6, tile_size=(16, 16), tables=None, extra_tags=None):
@@ -150,6 +151,22 @@ class ReaderTests(unittest.TestCase):
         write_tiff(self.path, [J2K], compression=33004, photometric=2, tile_size=(16, 12))
         tile = wsi_rs.Slide(self.path).read_tiles_compressed([(0, 0)])[0]
         self.assertEqual((tile.codec, tile.color_transform, tile.data), ("jpeg2000", "auto", J2K))
+
+    def test_raw_jpeg2000_windows_share_one_python_bytes_owner(self):
+        path = Path(self.tmp.name) / "windowed.j2k"
+        path.write_bytes(WINDOWED_J2K)
+        slide = wsi_rs.Slide(path)
+        tiles = slide.read_tiles_compressed([(1, 0), (0, 0), (4, 0), (1, 0)])
+
+        self.assertEqual([tile.coords for tile in tiles], [(1, 0), (0, 0), (4, 0), (1, 0)])
+        self.assertEqual(
+            [tile.tile_region for tile in tiles],
+            [(1024, 0, 1024, 1), (0, 0, 1024, 1), (4096, 0, 4, 1), (1024, 0, 1024, 1)],
+        )
+        payload = tiles[0].data
+        self.assertTrue(all(tile.data is payload for tile in tiles))
+        del slide
+        self.assertEqual(payload, WINDOWED_J2K)
 
     def test_invalid_selections_and_batch_errors_are_explicit(self):
         slide = wsi_rs.Slide(self.path)

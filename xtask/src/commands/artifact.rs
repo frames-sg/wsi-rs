@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use serde::Deserialize;
+use wsi_rs_test_support::corpus::is_sha256_hex;
 
 use super::process::{capture, run_quiet};
 
@@ -156,12 +157,7 @@ fn validate_metadata(library: &Path, metadata_path: &Path) -> Result<(), String>
     if metadata.target.trim().is_empty() || metadata.gpu_feature.trim().is_empty() {
         return Err("artifact metadata target and gpu_feature must be nonempty".into());
     }
-    if metadata.sha256.len() != 64
-        || !metadata
-            .sha256
-            .chars()
-            .all(|character| character.is_ascii_hexdigit())
-    {
+    if !is_sha256_hex(&metadata.sha256) {
         return Err("artifact metadata SHA-256 is malformed".into());
     }
     let actual_sha256 = wsi_rs_perf::sha256_file(library)?;
@@ -180,18 +176,19 @@ fn validate_metadata(library: &Path, metadata_path: &Path) -> Result<(), String>
     Ok(())
 }
 
+/// The stdout of the binary inspection tool `program`, run with `flags` on
+/// `library`.
+fn inspect(program: &str, flags: &[&str], library: &Path) -> Result<String, String> {
+    capture(
+        program,
+        flags.iter().map(OsStr::new).chain([library.as_os_str()]),
+    )
+}
+
 fn validate_linux(library: &Path, expected_architecture: &str) -> Result<(), String> {
-    let header = capture("readelf", [OsStr::new("-h"), library.as_os_str()])?;
-    let dynamic = capture("readelf", [OsStr::new("-d"), library.as_os_str()])?;
-    let exports = capture(
-        "nm",
-        [
-            OsStr::new("-D"),
-            OsStr::new("--defined-only"),
-            OsStr::new("--extern-only"),
-            library.as_os_str(),
-        ],
-    )?;
+    let header = inspect("readelf", &["-h"], library)?;
+    let dynamic = inspect("readelf", &["-d"], library)?;
+    let exports = inspect("nm", &["-D", "--defined-only", "--extern-only"], library)?;
     validate_linux_output(&header, &dynamic, &exports, expected_architecture)
 }
 
@@ -225,11 +222,11 @@ fn validate_linux_output(
 }
 
 fn validate_macos(library: &Path, expected_architecture: &str) -> Result<(), String> {
-    let architectures = capture("lipo", [OsStr::new("-archs"), library.as_os_str()])?;
-    let identity = capture("otool", [OsStr::new("-D"), library.as_os_str()])?;
-    let dependencies = capture("otool", [OsStr::new("-L"), library.as_os_str()])?;
-    let load_commands = capture("otool", [OsStr::new("-l"), library.as_os_str()])?;
-    let exports = capture("nm", [OsStr::new("-gU"), library.as_os_str()])?;
+    let architectures = inspect("lipo", &["-archs"], library)?;
+    let identity = inspect("otool", &["-D"], library)?;
+    let dependencies = inspect("otool", &["-L"], library)?;
+    let load_commands = inspect("otool", &["-l"], library)?;
+    let exports = inspect("nm", &["-gU"], library)?;
     validate_macos_output(
         &architectures,
         &identity,
@@ -291,9 +288,9 @@ fn validate_macos_output(
 }
 
 fn validate_windows(library: &Path, expected_architecture: &str) -> Result<(), String> {
-    let headers = capture("dumpbin", [OsStr::new("/headers"), library.as_os_str()])?;
-    let dependencies = capture("dumpbin", [OsStr::new("/dependents"), library.as_os_str()])?;
-    let exports = capture("dumpbin", [OsStr::new("/exports"), library.as_os_str()])?;
+    let headers = inspect("dumpbin", &["/headers"], library)?;
+    let dependencies = inspect("dumpbin", &["/dependents"], library)?;
+    let exports = inspect("dumpbin", &["/exports"], library)?;
     validate_windows_output(&headers, &dependencies, &exports, expected_architecture)
 }
 

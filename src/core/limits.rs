@@ -1,6 +1,7 @@
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::hash::Hash;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
@@ -205,6 +206,53 @@ pub(crate) fn ensure_within(
         });
     }
     Ok(requested)
+}
+
+/// Saturating size in memory of `count` entries of `T`.
+pub(crate) fn entry_bytes<T>(count: impl TryInto<u64>) -> u64 {
+    count
+        .try_into()
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(std::mem::size_of::<T>()).unwrap_or(u64::MAX))
+}
+
+/// An empty vector with room for exactly `count` items. A failed allocation
+/// is the [`WsiError::ResourceLimit`] of `resource`, `requested` and `limit`,
+/// which the caller supplies because an allocation has no limit of its own.
+pub(crate) fn reserved_vec<T>(
+    count: usize,
+    resource: &'static str,
+    requested: u64,
+    limit: u64,
+) -> Result<Vec<T>, WsiError> {
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(count)
+        .map_err(|_| WsiError::ResourceLimit {
+            resource,
+            requested,
+            limit,
+        })?;
+    Ok(items)
+}
+
+/// An empty map with room for at least `count` entries. A failed allocation
+/// is reported as [`reserved_vec`] reports one.
+pub(crate) fn reserved_map<K: Eq + Hash, V>(
+    count: usize,
+    resource: &'static str,
+    requested: u64,
+    limit: u64,
+) -> Result<HashMap<K, V>, WsiError> {
+    let mut entries = HashMap::new();
+    entries
+        .try_reserve(count)
+        .map_err(|_| WsiError::ResourceLimit {
+            resource,
+            requested,
+            limit,
+        })?;
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

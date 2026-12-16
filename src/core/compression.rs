@@ -9,16 +9,23 @@ use j2k_tilecodec::{
 
 /// Inflates a zlib-wrapped (or raw DEFLATE) stream of at most `max_len` decoded bytes.
 pub(crate) fn decode_zlib_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>, TileCodecError> {
-    let mut out = vec![0; max_len];
-    let written = DeflateCodec::decompress_into(&mut DeflatePool::new(), input, &mut out)?;
-    out.truncate(written);
-    Ok(out)
+    decode_bounded::<DeflateCodec>(DeflatePool::new(), input, max_len)
 }
 
 /// Decodes a Zstandard frame of at most `max_len` decoded bytes.
 pub(crate) fn decode_zstd_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>, TileCodecError> {
+    decode_bounded::<ZstdCodec>(ZstdPool::new(), input, max_len)
+}
+
+/// Decodes `input` with codec `C` into one buffer of `max_len` bytes, cut to
+/// the decoded length.
+fn decode_bounded<C: TileDecompress>(
+    mut pool: C::Pool,
+    input: &[u8],
+    max_len: usize,
+) -> Result<Vec<u8>, C::Error> {
     let mut out = vec![0; max_len];
-    let written = ZstdCodec::decompress_into(&mut ZstdPool::new(), input, &mut out)?;
+    let written = C::decompress_into(&mut pool, input, &mut out)?;
     out.truncate(written);
     Ok(out)
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::formats::tiff_family::test_support::{build_tiff, SyntheticTag};
+use crate::formats::tiff_family::test_support::{build_bigtiff, build_tiff, SyntheticTag};
 
 fn tiled(width: u32, height: u32, offset: u32, byte_count: u32) -> Vec<SyntheticTag> {
     vec![
@@ -298,4 +298,80 @@ fn full_or_empty_sparse_extents_do_not_publish_bounds() {
             assert_eq!(layout.dataset.properties.get(name), None, "{name}");
         }
     }
+}
+
+#[test]
+fn associated_images_reject_oversized_or_unsupported_ifds_and_skip_empty_ones() {
+    let xml = metadata(0, 0);
+    let stripped = |width: SyntheticTag, height: SyntheticTag, compression: u16| {
+        vec![
+            width,
+            height,
+            SyntheticTag::short(tags::COMPRESSION, compression),
+            SyntheticTag::long(tags::STRIP_OFFSETS, 8),
+            SyntheticTag::long(tags::STRIP_BYTE_COUNTS, 1),
+        ]
+    };
+    let small = |tag| SyntheticTag::long(tag, 16);
+    let huge = |tag| SyntheticTag::long8(tag, 1 << 32);
+    let cases = [
+        (
+            stripped(huge(tags::IMAGE_WIDTH), small(tags::IMAGE_LENGTH), 1),
+            stripped(small(tags::IMAGE_WIDTH), small(tags::IMAGE_LENGTH), 1),
+            "ARGOS thumbnail width exceeds u32",
+        ),
+        (
+            stripped(small(tags::IMAGE_WIDTH), small(tags::IMAGE_LENGTH), 1),
+            stripped(small(tags::IMAGE_WIDTH), huge(tags::IMAGE_LENGTH), 1),
+            "ARGOS macro height exceeds u32",
+        ),
+        (
+            stripped(small(tags::IMAGE_WIDTH), small(tags::IMAGE_LENGTH), 99),
+            stripped(small(tags::IMAGE_WIDTH), small(tags::IMAGE_LENGTH), 1),
+            "ARGOS uses unsupported TIFF compression",
+        ),
+    ];
+    for (thumbnail, macro_image, expected) in cases {
+        let file = build_bigtiff(&[
+            with_metadata(tiled(64, 32, 8, 1), &xml),
+            thumbnail,
+            macro_image,
+        ]);
+        let container = TiffContainer::open(file.path()).unwrap();
+        let error = ArgosInterpreter.interpret(&container).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    // An empty image is skipped before its compression is read.
+    let file = build_tiff(&[
+        with_metadata(tiled(64, 32, 8, 1), &xml),
+        vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, 0),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 16),
+        ],
+        stripped(small(tags::IMAGE_WIDTH), small(tags::IMAGE_LENGTH), 1),
+    ]);
+    let container = TiffContainer::open(file.path()).unwrap();
+    let layout = ArgosInterpreter.interpret(&container).unwrap();
+    assert_eq!(layout.dataset.associated_images.len(), 1);
+    assert_eq!(layout.associated_sources.len(), 1);
+    let macro_image = &layout.dataset.associated_images["macro"];
+    assert_eq!(
+        (
+            macro_image.dimensions,
+            macro_image.sample_type,
+            macro_image.channels
+        ),
+        ((16, 16), SampleType::Uint8, 3)
+    );
+    assert!(matches!(
+        &layout.associated_sources["macro"],
+        TileSource::Stripped {
+            jpeg_tables: None,
+            compression: Compression::None,
+            strip_offsets,
+            strip_byte_counts,
+            ..
+        } if strip_offsets == &[8] && strip_byte_counts == &[1]
+    ));
 }

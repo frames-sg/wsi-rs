@@ -14,7 +14,11 @@ use crate::formats::tiff_family::container::{tags, TiffContainer};
 use crate::formats::tiff_family::error::{IfdId, TiffParseError};
 use crate::properties::Properties;
 
-use super::common::{compression_from_tag, level_area, SingleSceneTiffLayout};
+use super::common::{level_area, SingleSceneTiffLayout};
+use super::ifd::{
+    compression_or_none, jpeg_tables, lenient_stripped_source, nonzero_dimensions,
+    saturating_dimensions, tiled_source,
+};
 use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
 
 // ── VentanaInterpreter ──────────────────────────────────────────────

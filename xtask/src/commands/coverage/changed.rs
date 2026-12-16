@@ -169,23 +169,12 @@ pub(super) fn changed_rust_lines(base: &str) -> Result<HashMap<PathBuf, BTreeSet
     let declaration_only = lines
         .iter()
         .map(|(path, changed_lines)| {
-            let source_path = if path.is_absolute() {
-                path.clone()
-            } else {
-                repo_root.join(path)
-            };
-            std::fs::read_to_string(&source_path)
-                .map(|source| {
-                    (!source_has_function_definition(&source)
-                        || changed_lines_are_declaration_only(&source, changed_lines))
-                    .then(|| path.clone())
-                })
-                .map_err(|err| {
-                    format!(
-                        "failed to read changed file {}: {err}",
-                        source_path.display()
-                    )
-                })
+            // Joining an absolute path yields that path unchanged.
+            read_changed_file(&repo_root.join(path)).map(|source| {
+                (!source_has_function_definition(&source)
+                    || changed_lines_are_declaration_only(&source, changed_lines))
+                .then(|| path.clone())
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     for path in declaration_only.into_iter().flatten() {
@@ -329,12 +318,8 @@ pub(super) fn add_repo_file_lines(
     repo_root: &Path,
     path: &Path,
 ) -> Result<(), String> {
-    let source_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        repo_root.join(path)
-    };
-    add_file_lines_from(lines, path, &source_path)
+    // Joining an absolute path yields that path unchanged.
+    add_file_lines_from(lines, path, &repo_root.join(path))
 }
 
 fn add_file_lines_from(
@@ -342,12 +327,7 @@ fn add_file_lines_from(
     key: &Path,
     source_path: &Path,
 ) -> Result<(), String> {
-    let contents = std::fs::read_to_string(source_path).map_err(|err| {
-        format!(
-            "failed to read changed file {}: {err}",
-            source_path.display()
-        )
-    })?;
+    let contents = read_changed_file(source_path)?;
     for (index, _) in contents.lines().enumerate() {
         lines
             .entry(key.to_path_buf())
@@ -355,4 +335,13 @@ fn add_file_lines_from(
             .insert(index as u32 + 1);
     }
     Ok(())
+}
+
+fn read_changed_file(source_path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(source_path).map_err(|err| {
+        format!(
+            "failed to read changed file {}: {err}",
+            source_path.display()
+        )
+    })
 }

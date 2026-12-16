@@ -26,6 +26,43 @@ fn raw_compressed_tile_builder_sets_payload_metadata() {
 }
 
 #[test]
+fn raw_compressed_tile_moves_owned_payload_out_without_copying() {
+    let data = vec![9, 8, 7, 6];
+    let pointer = data.as_ptr();
+    let tile = RawCompressedTile::builder(Compression::Jpeg)
+        .dimensions(1, 1)
+        .bits_allocated(8)
+        .samples_per_pixel(3)
+        .photometric_interpretation(EncodedTilePhotometricInterpretation::Rgb)
+        .data(data)
+        .build()
+        .unwrap();
+
+    let moved = tile.into_data();
+    assert_eq!(moved.as_ptr(), pointer);
+    assert_eq!(moved, [9, 8, 7, 6]);
+}
+
+#[test]
+fn raw_compressed_tile_shared_payload_survives_other_results() {
+    let shared: Arc<[u8]> = vec![1, 3, 5, 7].into();
+    let tile = RawCompressedTile::builder(Compression::Jp2kRgb)
+        .dimensions(2, 2)
+        .bits_allocated(8)
+        .samples_per_pixel(3)
+        .photometric_interpretation(EncodedTilePhotometricInterpretation::Rgb)
+        .shared_data(shared.clone())
+        .build()
+        .unwrap();
+    let clone = tile.clone();
+
+    drop(shared);
+    assert_eq!(tile.data(), [1, 3, 5, 7]);
+    assert_eq!(tile, clone);
+    assert_eq!(clone.into_data(), [1, 3, 5, 7]);
+}
+
+#[test]
 fn raw_compressed_tile_builder_reports_missing_required_fields() {
     assert_eq!(
         RawCompressedTile::builder(Compression::Jpeg).build(),

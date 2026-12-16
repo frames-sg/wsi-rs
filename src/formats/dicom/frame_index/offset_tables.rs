@@ -44,27 +44,11 @@ pub(in super::super) fn build_encapsulated_frame_index(
     offset_table: Vec<u32>,
     number_of_frames: u32,
 ) -> Result<DicomEncapsulatedFrames, WsiError> {
-    build_encapsulated_frame_index_with_extended_offsets(
-        path,
-        fragments,
-        offset_table,
-        None,
-        number_of_frames,
-    )
-}
-
-fn build_encapsulated_frame_index_with_extended_offsets(
-    path: &Path,
-    fragments: Vec<DicomFragmentRef>,
-    offset_table: Vec<u32>,
-    extended_offset_tables: Option<&DicomExtendedOffsetTables>,
-    number_of_frames: u32,
-) -> Result<DicomEncapsulatedFrames, WsiError> {
     build_encapsulated_frame_index_with_mapping(
         path,
         fragments,
         offset_table,
-        extended_offset_tables,
+        None,
         number_of_frames,
     )
     .map(|index| index.frames)
@@ -320,8 +304,7 @@ fn validate_extended_frame_length(
     })?;
     let minimum_len = payload_len.saturating_sub(frame_fragments.len() as u64);
     let physical_end = last
-        .payload_offset
-        .checked_add(u64::from(last.len))
+        .payload_end()
         .ok_or_else(|| WsiError::invalid_slide(path, "DICOM extended frame end offset overflow"))?;
     let maximum_len = physical_end
         .checked_sub(first.item_offset)

@@ -1,5 +1,33 @@
 use super::*;
-use serde_json::json;
+use serde_json::{json, Value};
+
+// These tests build captures as JSON. Each adapter parses it the way
+// `perf-compare` does before it validates a capture.
+fn validate_capture_checksums(capture: &Value) -> Result<(), String> {
+    super::validate_capture_checksums(&CaptureDocument::parse(capture)?)
+}
+
+fn validate_cross_capture_checksums(before: &Value, after: &Value) -> Result<(), String> {
+    super::validate_cross_capture_checksums(
+        &CaptureDocument::parse(before)?,
+        &CaptureDocument::parse(after)?,
+    )
+}
+
+fn validate_declared_capture_plan(capture: &Value) -> Result<(), String> {
+    super::validate_declared_capture_plan(&CaptureDocument::parse(capture)?)
+}
+
+fn validate_worker_run(
+    run: &Value,
+    expected_engine: &str,
+    slide: &Path,
+    repeat: u32,
+) -> Result<(), String> {
+    let run = serde_json::from_value::<CaptureRun>(run.clone())
+        .map_err(|error| format!("invalid performance worker JSON: {error}"))?;
+    super::validate_worker_run(&run, expected_engine, slide, repeat)
+}
 
 #[test]
 fn capture_checksum_validation_fails_on_nondeterministic_repeat() {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use super::pixel::{CompressionMode, PixelType};
 
@@ -30,23 +30,6 @@ impl Dimension {
         Self::V,
         Self::B,
     ];
-
-    pub(in crate::formats::zeiss) fn as_str(self) -> &'static str {
-        match self {
-            Self::Z => "Z",
-            Self::C => "C",
-            Self::T => "T",
-            Self::R => "R",
-            Self::S => "S",
-            Self::I => "I",
-            Self::H => "H",
-            Self::V => "V",
-            Self::B => "B",
-            Self::X => "X",
-            Self::Y => "Y",
-            Self::M => "M",
-        }
-    }
 
     pub(in crate::formats::zeiss) fn from_code(code: &str) -> Option<Self> {
         match code.trim().to_ascii_uppercase().as_str() {
@@ -116,21 +99,6 @@ impl DimBounds {
             }
         }
     }
-
-    pub(in crate::formats::zeiss) fn iter(
-        &self,
-    ) -> impl Iterator<Item = (Dimension, Interval)> + '_ {
-        self.intervals
-            .iter()
-            .map(|(dimension, interval)| (*dimension, *interval))
-    }
-
-    #[allow(dead_code)]
-    pub(in crate::formats::zeiss) fn to_size_map(&self) -> HashMap<String, usize> {
-        self.iter()
-            .map(|(dimension, interval)| (dimension.as_str().to_owned(), interval.size))
-            .collect()
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,22 +143,33 @@ impl IntRect {
         self.w >= 0 && self.h >= 0
     }
 
+    fn right(self) -> i64 {
+        i64::from(self.x) + i64::from(self.w)
+    }
+
+    fn bottom(self) -> i64 {
+        i64::from(self.y) + i64::from(self.h)
+    }
+
+    /// The rectangle between these edges, when its origin and size fit `i32`.
+    fn from_edges(left: i64, top: i64, right: i64, bottom: i64) -> Option<Self> {
+        Some(Self::new(
+            i32::try_from(left).ok()?,
+            i32::try_from(top).ok()?,
+            i32::try_from(right - left).ok()?,
+            i32::try_from(bottom - top).ok()?,
+        ))
+    }
+
     pub(in crate::formats::zeiss) fn intersect(self, other: Self) -> Option<Self> {
-        let x1 = i64::from(self.x.max(other.x));
-        let y1 = i64::from(self.y.max(other.y));
-        let x2 =
-            (i64::from(self.x) + i64::from(self.w)).min(i64::from(other.x) + i64::from(other.w));
-        let y2 =
-            (i64::from(self.y) + i64::from(self.h)).min(i64::from(other.y) + i64::from(other.h));
-        if x2 <= x1 || y2 <= y1 {
+        let left = i64::from(self.x.max(other.x));
+        let top = i64::from(self.y.max(other.y));
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        if right <= left || bottom <= top {
             return None;
         }
-        Some(Self::new(
-            i32::try_from(x1).ok()?,
-            i32::try_from(y1).ok()?,
-            i32::try_from(x2 - x1).ok()?,
-            i32::try_from(y2 - y1).ok()?,
-        ))
+        Self::from_edges(left, top, right, bottom)
     }
 
     pub(in crate::formats::zeiss) fn checked_union(self, other: Self) -> Option<Self> {
@@ -200,18 +179,12 @@ impl IntRect {
         if !other.is_valid() {
             return Some(self);
         }
-        let x1 = i64::from(self.x.min(other.x));
-        let y1 = i64::from(self.y.min(other.y));
-        let x2 =
-            (i64::from(self.x) + i64::from(self.w)).max(i64::from(other.x) + i64::from(other.w));
-        let y2 =
-            (i64::from(self.y) + i64::from(self.h)).max(i64::from(other.y) + i64::from(other.h));
-        Some(Self::new(
-            i32::try_from(x1).ok()?,
-            i32::try_from(y1).ok()?,
-            i32::try_from(x2 - x1).ok()?,
-            i32::try_from(y2 - y1).ok()?,
-        ))
+        Self::from_edges(
+            i64::from(self.x.min(other.x)),
+            i64::from(self.y.min(other.y)),
+            self.right().max(other.right()),
+            self.bottom().max(other.bottom()),
+        )
     }
 }
 
@@ -314,9 +287,8 @@ pub(in crate::formats::zeiss) struct AttachmentBlob {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::formats::zeiss) struct RawSubBlock {
     pub(in crate::formats::zeiss) info: DirectorySubBlockInfo,
-    pub(in crate::formats::zeiss) metadata: Vec<u8>,
+    /// The stored image stream.
     pub(in crate::formats::zeiss) data: Vec<u8>,
-    pub(in crate::formats::zeiss) attachment: Vec<u8>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -22,12 +22,15 @@ use image::ImageFormat;
 
 use crate::core::file_identity::FileIdentity;
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
+use crate::core::limits::{ensure_within, entry_bytes, reserved_map, reserved_vec};
 use crate::core::registry::{
     BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, ConservativeManagedReader,
     DatasetReader, FormatProbe, ManagedSlideReader, OpenBudget, ProbeConfidence, ProbeResult,
     SlideReader,
 };
 use crate::core::types::*;
+use crate::decode::jpeg::decode_jpeg_rgb_region;
+#[cfg(test)]
 use crate::decode::jpeg::{decode_batch_jpeg, JpegDecodeJob};
 use crate::error::WsiError;
 use crate::properties::Properties;

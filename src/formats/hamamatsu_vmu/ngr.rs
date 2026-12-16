@@ -3,6 +3,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::core::limits::ensure_within;
 use crate::core::positioned_file::PositionedFile;
 use crate::core::types::*;
 use crate::error::WsiError;
@@ -195,13 +196,7 @@ impl Ngr {
     fn read_tile_bytes(&self, req: &TileRequest, limit: u64) -> Result<Vec<u8>, WsiError> {
         let (x, y, width, height) = self.tile_dimensions(req)?;
         let bytes = u64::from(width) * u64::from(height) * PIXEL_BYTES;
-        if bytes > limit {
-            return Err(WsiError::ResourceLimit {
-                resource: "encoded tile/frame unit",
-                requested: bytes,
-                limit,
-            });
-        }
+        ensure_within("encoded tile/frame unit", bytes, limit)?;
         // Maximum 256 × 64 RGB16 pixels, independent of whole-slide size.
         let row_bytes = width as usize * PIXEL_BYTES as usize;
         let mut data = vec![0u8; row_bytes * height as usize];

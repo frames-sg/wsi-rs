@@ -3,7 +3,7 @@
 //! Where tiles' encoded bytes are stored, for byte-range references.
 
 use pyo3::{
-    exceptions::{PyMemoryError, PyValueError},
+    exceptions::PyValueError,
     prelude::*,
     pybacked::PyBackedBytes,
     types::{PyBytes, PyDict, PyList, PySequence, PyTuple},
@@ -14,7 +14,7 @@ use wsi_rs::{
 };
 
 use super::tiles::{codec_name, photometric_name};
-use super::wsi_error;
+use super::{extract_items, wsi_error};
 
 type Region = (u32, u32, u32, u32);
 
@@ -209,19 +209,7 @@ impl PyEncodedUnit {
                 "encoded unit has {expected} segments, but {count} were supplied"
             )));
         }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(count)
-            .map_err(|e| PyMemoryError::new_err(e.to_string()))?;
-        for index in 0..count {
-            let part = parts
-                .get_item(index)
-                .and_then(|item| item.extract::<PyBackedBytes>().map_err(PyErr::from))
-                .map_err(|error| {
-                    PyErr::from_type(error.get_type(py), format!("segment {index}: {error}"))
-                })?;
-            bytes.push(part);
-        }
+        let bytes = extract_items::<PyBackedBytes>(parts, count, "segment")?;
         let stream = py
             .detach(|| self.inner.assemble(bytes.iter().map(|part| &part[..])))
             .map_err(wsi_error)?;

@@ -50,7 +50,7 @@ impl ManagedSlideReader for DicomReader {
     }
     fn tile_batch_encoded_upper_bound(&self, reqs: &[TileRequest]) -> Result<u64, WsiError> {
         let mut seen = std::collections::HashSet::with_capacity(reqs.len());
-        let mut images: Vec<(Arc<DicomImage>, Vec<u32>)> = Vec::new();
+        let mut frames = Vec::new();
         let mut unknown = false;
         for req in reqs {
             let key = (
@@ -65,22 +65,14 @@ impl ManagedSlideReader for DicomReader {
                 continue;
             }
             match self.frame_for_request(req) {
-                FrameLookup::Frame(image, frame_index) => {
-                    match images
-                        .iter_mut()
-                        .find(|(known, _)| Arc::ptr_eq(known, &image))
-                    {
-                        Some((_, frames)) => frames.push(frame_index),
-                        None => images.push((image, vec![frame_index])),
-                    }
-                }
+                FrameLookup::Frame(image, frame_index) => frames.push((image, frame_index)),
                 FrameLookup::Gap => {}
                 FrameLookup::Unknown => unknown = true,
             }
         }
         let mut bytes = 0_u64;
-        for (image, frame_indices) in &images {
-            match image.known_batch_read_bytes(frame_indices, self.slide.encoded_unit_bytes) {
+        for (image, frame_indices) in super::batch_plan::group_by_image(frames) {
+            match image.known_batch_read_bytes(&frame_indices, self.slide.encoded_unit_bytes) {
                 Some(image_bytes) => bytes = bytes.saturating_add(image_bytes),
                 None => unknown = true,
             }
@@ -127,10 +119,9 @@ impl DicomReader {
             return FrameLookup::Unknown;
         };
         level
-            .image_for_tile(col, row)
-            .and_then(|image| image.frame_index(col, row).map(|index| (image, index)))
+            .frame_for_tile(col, row)
             .map_or(FrameLookup::Gap, |(image, index)| {
-                FrameLookup::Frame(image, index)
+                FrameLookup::Frame(image.clone(), index)
             })
     }
 }

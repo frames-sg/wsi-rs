@@ -2,6 +2,16 @@
 
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- J2K and JXR come from crates.io, J2K 0.14 and JXR 0.5.3, instead of
+  following their `main` branches. Every build uses the committed
+  `Cargo.lock`: the `cargo latest` alias and the CI step that ran it are
+  removed. cargo-vet exempts the locked J2K and JXR versions, which are
+  reviewed in their own repositories.
+
 ## [0.9.2] - 2026-11-01
 
 Internal cleanup of the tile-location and lossless raw-read code added in

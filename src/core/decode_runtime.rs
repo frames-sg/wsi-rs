@@ -53,16 +53,15 @@ pub(crate) struct DecodeRuntime {
 }
 
 impl DecodeRuntime {
-    pub(crate) fn arc_for_options(options: DecodeExecutionOptions) -> Result<Arc<Self>, WsiError> {
+    /// The process-wide runtime for `options`, one per acceleration policy.
+    pub(crate) fn arc_for_options(options: DecodeExecutionOptions) -> Arc<Self> {
         static AUTO_RUNTIME: OnceLock<Arc<DecodeRuntime>> = OnceLock::new();
         static CPU_ONLY_RUNTIME: OnceLock<Arc<DecodeRuntime>> = OnceLock::new();
         let runtime = match options.acceleration {
-            DecodeAcceleration::Auto => AUTO_RUNTIME.get_or_init(|| Arc::new(Self::build(options))),
-            DecodeAcceleration::CpuOnly => {
-                CPU_ONLY_RUNTIME.get_or_init(|| Arc::new(Self::build(options)))
-            }
+            DecodeAcceleration::Auto => &AUTO_RUNTIME,
+            DecodeAcceleration::CpuOnly => &CPU_ONLY_RUNTIME,
         };
-        Ok(Arc::clone(runtime))
+        Arc::clone(runtime.get_or_init(|| Arc::new(Self::build(options))))
     }
 
     fn build(options: DecodeExecutionOptions) -> Self {
@@ -71,7 +70,6 @@ impl DecodeRuntime {
 
     pub(crate) fn default_arc() -> Arc<Self> {
         Self::arc_for_options(DecodeExecutionOptions::default())
-            .expect("constructing the default decode runtime is infallible")
     }
 
     pub(crate) fn install_codec_cpu<R: Send>(&self, operation: impl FnOnce() -> R + Send) -> R {

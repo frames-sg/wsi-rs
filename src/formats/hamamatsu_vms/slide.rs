@@ -23,6 +23,10 @@ impl SlideReader for VmsReader {
         &self.slide.dataset
     }
 
+    fn source_dependencies(&self) -> Vec<PathBuf> {
+        self.slide.source_dependencies.clone()
+    }
+
     fn tile_codec_kind(&self, req: &TileRequest) -> TileCodecKind {
         match self.resolve_tile(req) {
             Ok(tile) if tile.level.scale_denom == 1 => TileCodecKind::Jpeg,
@@ -34,10 +38,7 @@ impl SlideReader for VmsReader {
         let tile = self.resolve_tile(req)?;
         tile.jpeg
             .decode_tile(tile.tile_index, tile.level.scale_denom)
-            .map_err(|err| match err {
-                WsiError::TileRead { .. } => err,
-                other => WsiError::tile_read(req, other.to_string()),
-            })
+            .map_err(|err| err.or_tile_read(req))
     }
 
     fn read_raw_compressed_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
@@ -87,15 +88,8 @@ impl SlideReader for VmsReader {
     }
 
     fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-        if let Some(cached) = self
-            .slide
-            .associated_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .cloned()
-        {
-            return Ok(cached.as_ref().clone());
+        if let Some(cached) = self.slide.associated_cache.get(name) {
+            return Ok(cached);
         }
         let file = self
             .slide
@@ -107,16 +101,8 @@ impl SlideReader for VmsReader {
         let data =
             read_to_end_bounded(source, self.slide.encoded_unit_bytes, "VMS associated JPEG")
                 .map_err(|source| WsiError::io_with_path(&file.path, source))?;
-        crate::decode::jpeg::decode_standalone_jpeg(&data).map(|tile| {
-            let tile = Arc::new(tile);
-            let retained_bytes = u64::try_from(tile.data.byte_size()).unwrap_or(u64::MAX);
-            self.slide
-                .associated_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put(name.to_string(), tile.clone(), retained_bytes);
-            tile.as_ref().clone()
-        })
+        let tile = crate::decode::jpeg::decode_standalone_jpeg(&data)?;
+        Ok(self.slide.associated_cache.insert(name, tile))
     }
 }
 

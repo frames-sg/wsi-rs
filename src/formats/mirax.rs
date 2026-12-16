@@ -13,7 +13,6 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::core::cache::{CacheConfig, PrivateCache};
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
 use crate::core::registry::{
     cairo_subtile_surface_u8, crop_rgb_interleaved_u8_buffer, BackendOpenConfig,
@@ -24,6 +23,7 @@ use crate::core::types::*;
 use crate::decode::jpeg::jpeg_dimensions;
 use crate::decode::jpeg::{decode_batch_jpeg, JpegDecodeJob};
 use crate::error::WsiError;
+use crate::formats::caches::{AssociatedImageCache, SourceBlockCache};
 use crate::formats::companion_path::resolve_companion_file;
 use crate::formats::ini::ParsedIni;
 use crate::properties::Properties;
@@ -85,68 +85,23 @@ impl MiraxBackend {
     pub(crate) fn new() -> Self {
         Self
     }
-
-    fn parse_with_cache_config(
-        &self,
-        path: &Path,
-        cache_config: CacheConfig,
-    ) -> Result<Arc<MiraxSlide>, WsiError> {
-        Ok(Arc::new(MiraxSlide::parse_with_cache_config(
-            path,
-            cache_config,
-        )?))
-    }
-
-    fn parse_with_config(
-        &self,
-        path: &Path,
-        config: BackendOpenConfig,
-    ) -> Result<Arc<MiraxSlide>, WsiError> {
-        Ok(Arc::new(MiraxSlide::parse_with_config(path, config)?))
-    }
-
-    fn open_parsed(
-        &self,
-        path: &Path,
-        cache_config: CacheConfig,
-    ) -> Result<Box<dyn SlideReader>, WsiError> {
-        let slide = self.parse_with_cache_config(path, cache_config)?;
-        Ok(Box::new(MiraxReader { slide }))
-    }
-
-    fn open_parsed_with_config(
-        &self,
-        path: &Path,
-        config: BackendOpenConfig,
-    ) -> Result<Box<dyn ManagedSlideReader>, WsiError> {
-        let slide = self.parse_with_config(path, config)?;
-        Ok(Box::new(MiraxReader { slide }))
-    }
 }
 
 impl FormatProbe for MiraxBackend {
     fn probe(&self, path: &Path) -> Result<ProbeResult, WsiError> {
-        self.probe_with_config(path, BackendOpenConfig::deterministic())
-    }
-}
-
-impl ConfiguredFormatProbe for MiraxBackend {
-    fn probe_with_config(
-        &self,
-        path: &Path,
-        config: BackendOpenConfig,
-    ) -> Result<ProbeResult, WsiError> {
         if !looks_like_mirax(path) {
             return Ok(ProbeResult::not_detected(""));
         }
-        let _ = config;
         Ok(ProbeResult::detected("mirax", ProbeConfidence::Definite))
     }
 }
 
+impl ConfiguredFormatProbe for MiraxBackend {}
+
 impl DatasetReader for MiraxBackend {
     fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        self.open_parsed(path, CacheConfig::deterministic())
+        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
+        Ok(reader)
     }
 }
 
@@ -156,7 +111,8 @@ impl ConfiguredDatasetReader for MiraxBackend {
         path: &Path,
         config: BackendOpenConfig,
     ) -> Result<Box<dyn ManagedSlideReader>, WsiError> {
-        self.open_parsed_with_config(path, config)
+        let slide = Arc::new(MiraxSlide::parse_with_config(path, config)?);
+        Ok(Box::new(MiraxReader { slide }))
     }
 }
 
@@ -216,6 +172,10 @@ impl ManagedSlideReader for MiraxReader {
 impl SlideReader for MiraxReader {
     fn dataset(&self) -> &Dataset {
         &self.slide.shared.dataset
+    }
+
+    fn source_dependencies(&self) -> Vec<PathBuf> {
+        self.slide.shared.source_dependencies.clone()
     }
 
     fn tile_codec_kind(&self, req: &TileRequest) -> TileCodecKind {
@@ -371,9 +331,9 @@ struct MiraxSlide {
     probe: crate::core::test_hooks::SourceProbe,
     limits: crate::SlideLimits,
     shared: Arc<MiraxShared>,
-    decoded_images: Mutex<PrivateCache<u32, Arc<CpuTile>>>,
-    source_flights: crate::core::cache::TileFlights<u32>,
-    associated_cache: Mutex<PrivateCache<String, Arc<CpuTile>>>,
+    /// Decoded stored images by [`MiraxImage::id`].
+    decoded_images: SourceBlockCache<u32>,
+    associated_cache: AssociatedImageCache,
     open_files: Mutex<HashMap<PathBuf, Arc<crate::core::positioned_file::PositionedFile>>>,
     encoded_unit_bytes: u64,
 }
@@ -383,6 +343,7 @@ struct MiraxSlide {
 /// caches and open files stay per handle.
 struct MiraxShared {
     dataset: Dataset,
+    source_dependencies: Vec<PathBuf>,
     levels: Vec<MiraxLevel>,
     associated: HashMap<String, MiraxRecord>,
     /// Each data file's identity when the slide was opened. Data files open
@@ -417,6 +378,14 @@ struct MiraxTile {
 }
 
 impl MiraxTile {
+    /// Whether a tile of `dimensions` is all of its stored image at the
+    /// image's declared size, not a part of it.
+    fn is_whole_image(&self, dimensions: (u32, u32)) -> bool {
+        self.src_x == 0.0
+            && self.src_y == 0.0
+            && dimensions == (self.image.expected_width, self.image.expected_height)
+    }
+
     /// The logical tile of `dimensions` cut from its decoded source image.
     fn extract(&self, decoded: &CpuTile, dimensions: (u32, u32)) -> Result<CpuTile, WsiError> {
         if self.image.resample {
@@ -485,14 +454,7 @@ enum MiraxImageFormat {
 }
 
 fn looks_like_mirax(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case(MRXS_EXT))
-        .unwrap_or(false)
-        && slide_dir_from_entry(path)
-            .ok()
-            .map(|dir| dir.join(SLIDEDAT_INI).is_file())
-            .unwrap_or(false)
+    slide_dir_from_entry(path).is_ok_and(|dir| dir.join(SLIDEDAT_INI).is_file())
 }
 
 fn slide_dir_from_entry(path: &Path) -> Result<PathBuf, WsiError> {

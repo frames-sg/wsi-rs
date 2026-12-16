@@ -406,6 +406,32 @@ fn synthetic_ndpi_display_tile_materializes_cacheable_level_for_reuse() {
 }
 
 #[test]
+fn synthetic_ndpi_display_tile_left_of_the_level_is_zero_filled_at_any_distance() {
+    let reader = build_synthetic_ndpi_reader(8, 8, &[(4, 4, 2)]);
+    // One tile left of the level, one whose origin is exactly 2^32 pixels
+    // from the level's right edge, and the lowest column.
+    for col in [-1, 2 - (1i64 << 31), i64::MIN] {
+        let tile = reader
+            .read_display_tile(&TileViewRequest {
+                scene: 0usize.into(),
+                series: 0usize.into(),
+                level: 1u32.into(),
+                plane: PlaneSelection::default().into(),
+                col,
+                row: 0,
+                tile_width: 2,
+                tile_height: 2,
+            })
+            .unwrap();
+        assert_eq!((tile.width, tile.height), (2, 2), "column {col}");
+        assert!(
+            tile.data.as_u8().unwrap().iter().all(|&sample| sample == 0),
+            "column {col}"
+        );
+    }
+}
+
+#[test]
 fn synthetic_ndpi_subregion_fastpath_zero_fills_negative_origin() {
     let reader = build_synthetic_ndpi_reader(8, 8, &[(4, 4, 2)]);
     let tile = read_synthetic_ndpi_region(&reader, -1, -1, 3, 3);

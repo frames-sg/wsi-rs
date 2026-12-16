@@ -4,14 +4,21 @@ use j2k::{
     decode_tiles_into as j2k_decode_jp2k_tiles_into, CpuDecodeParallelism,
     TileBatchOptions as J2kTileBatchOptions, TileDecodeJob as J2kJp2kTileDecodeJob,
 };
-use j2k_core::{BackendRequest as J2kBackendRequest, PixelFormat as J2kPixelFormat};
+use j2k_core::PixelFormat as J2kPixelFormat;
 
-use super::cpu::decode_prepared_jp2k_job;
-use super::output::sample_buffer_from_rgb8_bytes;
+use super::cpu::{decode_one_jp2k_job_with_parallelism, decode_prepared_jp2k_job, is_cpu_backend};
 use super::prepare::{prepare_jp2k_job, PreparedJp2kJob};
-use super::{Jp2kColorSpace, Jp2kDecodeJob};
+use super::Jp2kDecodeJob;
 use crate::core::types::CpuTile;
 use crate::error::WsiError;
+
+/// A tile's CPU decode failure as batch callers receive it.
+fn tile_error(error: WsiError) -> WsiError {
+    WsiError::Codec {
+        codec: "j2k",
+        source: Box::new(error),
+    }
+}
 
 pub(crate) fn decode_batch_jp2k(jobs: &[Jp2kDecodeJob<'_>]) -> Vec<Result<CpuTile, WsiError>> {
     if jobs.is_empty() {
@@ -31,10 +38,8 @@ pub(crate) fn decode_batch_jp2k(jobs: &[Jp2kDecodeJob<'_>]) -> Vec<Result<CpuTil
             use rayon::prelude::*;
             jobs.par_iter()
                 .map(|job| {
-                    super::cpu::decode_one_jp2k_job_with_parallelism(
-                        job,
-                        CpuDecodeParallelism::Serial,
-                    )
+                    decode_one_jp2k_job_with_parallelism(job, CpuDecodeParallelism::Serial)
+                        .map_err(tile_error)
                 })
                 .collect()
         });
@@ -42,15 +47,17 @@ pub(crate) fn decode_batch_jp2k(jobs: &[Jp2kDecodeJob<'_>]) -> Vec<Result<CpuTil
     decode_prepared_jobs(jobs.iter().map(prepare_jp2k_job).collect())
 }
 
-pub(super) fn decode_prepared_jobs(
+fn decode_prepared_jobs(
     prepared: Vec<Result<PreparedJp2kJob<'_>, WsiError>>,
 ) -> Vec<Result<CpuTile, WsiError>> {
-    if prepared.len() > 2 && prepared.iter().all(Result::is_ok) {
-        let prepared_jobs = prepared
+    if prepared.len() > 2 {
+        let all_prepared = prepared
             .iter()
-            .map(|result| *result.as_ref().expect("all preparation results checked"))
-            .collect::<Vec<_>>();
-        if let Some(decoded) = try_decode_prepared_batch_jp2k_with_j2k(&prepared_jobs) {
+            .map(|job| job.as_ref().ok().copied())
+            .collect::<Option<Vec<_>>>();
+        if let Some(decoded) =
+            all_prepared.and_then(|jobs| try_decode_prepared_batch_jp2k_with_j2k(&jobs))
+        {
             return decoded.into_iter().map(Ok).collect();
         }
     }
@@ -63,36 +70,16 @@ pub(super) fn decode_prepared_jobs(
                 .and_then(|prepared| {
                     decode_prepared_jp2k_job(&prepared, CpuDecodeParallelism::Serial)
                 })
-                .map_err(|error| WsiError::Codec {
-                    codec: "j2k",
-                    source: Box::new(error),
-                })
+                .map_err(tile_error)
         })
         .collect()
-}
-
-pub(super) struct PreparedJp2kBatchJob {
-    pub(super) decoded_width: u32,
-    pub(super) decoded_height: u32,
-    pub(super) expected_width: u32,
-    pub(super) expected_height: u32,
-    pub(super) output_colorspace: Jp2kColorSpace,
 }
 
 pub(super) fn try_decode_prepared_batch_jp2k_with_j2k(
     prepared: &[PreparedJp2kJob<'_>],
 ) -> Option<Vec<CpuTile>> {
-    if prepared.len() <= 1 {
+    if prepared.len() <= 1 || !prepared.iter().all(|job| is_cpu_backend(job.backend)) {
         return None;
-    }
-
-    for job in prepared {
-        if !matches!(
-            job.backend,
-            J2kBackendRequest::Auto | J2kBackendRequest::Cpu
-        ) {
-            return None;
-        }
     }
 
     let mut outputs = prepared
@@ -119,37 +106,19 @@ pub(super) fn try_decode_prepared_batch_jp2k_with_j2k(
     .ok()?;
     drop(batch_jobs);
 
-    let materialization = prepared
-        .iter()
-        .map(|job| PreparedJp2kBatchJob {
-            decoded_width: job.decoded_width,
-            decoded_height: job.decoded_height,
-            expected_width: job.expected_width,
-            expected_height: job.expected_height,
-            output_colorspace: job.output_colorspace,
-        })
-        .collect();
-    materialize_jp2k_batch_outputs(materialization, outputs).ok()
+    materialize_jp2k_batch_outputs(prepared, outputs).ok()
 }
 
+/// Each job's CPU tile from its decoded output, in job order.
 pub(super) fn materialize_jp2k_batch_outputs(
-    prepared: Vec<PreparedJp2kBatchJob>,
+    prepared: &[PreparedJp2kJob<'_>],
     outputs: Vec<Vec<u8>>,
 ) -> Result<Vec<CpuTile>, WsiError> {
     use rayon::prelude::*;
 
     prepared
-        .into_par_iter()
-        .zip(outputs.into_par_iter())
-        .map(|(job, pixels)| {
-            sample_buffer_from_rgb8_bytes(
-                pixels,
-                job.decoded_width,
-                job.decoded_height,
-                job.expected_width,
-                job.expected_height,
-                job.output_colorspace,
-            )
-        })
+        .par_iter()
+        .zip(outputs)
+        .map(|(job, pixels)| job.cpu_tile(pixels))
         .collect()
 }

@@ -13,6 +13,26 @@ fn svcache_tile_selection_constructor_defaults_to_origin_plane() {
     assert_eq!(selection.plane.get(), PlaneSelection::new(6, 7, 8));
 }
 
+/// A complete build stores a level's planes in the order it enumerates them,
+/// and a read finds a plane by its index, so the two must agree.
+#[test]
+fn planes_are_enumerated_in_plane_index_order() {
+    let axes = AxesMeta { z: 2, c: 3, t: 4 };
+    let planes = axes.planes().collect::<Vec<_>>();
+
+    assert_eq!(u64::try_from(planes.len()).ok(), axes.plane_count());
+    assert_eq!(planes[1], PlaneSelection::new(1, 0, 0));
+    assert_eq!(planes[2], PlaneSelection::new(0, 1, 0));
+    assert_eq!(planes[6], PlaneSelection::new(0, 0, 1));
+    for (index, plane) in planes.into_iter().enumerate() {
+        assert_eq!(
+            axes.plane_index(plane),
+            Some(u64::try_from(index).unwrap()),
+            "{plane:?}"
+        );
+    }
+}
+
 #[test]
 fn svcache_rejects_incoherent_tile_metadata_before_reading_payload() {
     fn assert_rejected(source: &std::path::Path, tile: TileMeta, expected: &str) {
@@ -147,6 +167,7 @@ fn svcache_rejects_incoherent_container_metadata_before_payload_reads() {
         name: "label".into(),
         dimensions: (2, 1),
         tile: valid_tile(),
+        icc_profile_blob: None,
     }];
     assert_rejected(invalid, &[0], "dimensions do not match its tile");
 
@@ -155,6 +176,7 @@ fn svcache_rejects_incoherent_container_metadata_before_payload_reads() {
         name: "label".into(),
         dimensions: (1, 1),
         tile: valid_tile(),
+        icc_profile_blob: None,
     }];
     assert_rejected(invalid, &[0], "payload ranges overlap");
 
@@ -178,6 +200,24 @@ fn svcache_rejects_incoherent_container_metadata_before_payload_reads() {
         .unwrap()
         .width = 0;
     assert_rejected(invalid, &[0], "tile dimensions must be positive");
+
+    let mut invalid = base();
+    invalid.icc_profile_blobs = vec![vec![1, 2, 3]];
+    invalid.icc_profiles = vec![IccProfileMeta {
+        scene: 0,
+        series: 0,
+        blob: 1,
+    }];
+    assert_rejected(invalid, &[0], "ICC profile reference is invalid");
+
+    let mut invalid = base();
+    invalid.icc_profile_blobs = vec![vec![1, 2, 3]];
+    invalid.icc_profiles = vec![IccProfileMeta {
+        scene: 1,
+        series: 0,
+        blob: 0,
+    }];
+    assert_rejected(invalid, &[0], "ICC profile key is out of range");
 }
 
 #[test]
@@ -224,12 +264,17 @@ fn svcache_policy_parsing_and_legacy_metadata_default_are_stable() {
 
     let source = tempfile::NamedTempFile::new().unwrap();
     let metadata = SvcacheMetadata {
+        metadata_sha256: None,
         schema_version: SCHEMA_VERSION,
         complete: true,
         source: fingerprint_source(source.path()).unwrap(),
+        source_dependencies: Vec::new(),
         properties: Vec::new(),
         scenes: Vec::new(),
         associated: Vec::new(),
+        icc_profile_blobs: Vec::new(),
+        icc_profiles: Vec::new(),
+        source_icc_profiles: Vec::new(),
     };
     let mut value = serde_json::to_value(metadata).unwrap();
     value.as_object_mut().unwrap().remove("complete");

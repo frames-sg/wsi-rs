@@ -62,11 +62,7 @@ impl VmsReader {
         let unit = tile
             .jpeg
             .tile_unit(tile.tile_index, tile.width, tile.height)?;
-        Ok(TileLocation::Stored(StoredTile::new(
-            tile.width,
-            tile.height,
-            vec![unit],
-        )?))
+        TileLocation::stored_unit(tile.width, tile.height, unit)
     }
 
     /// The full-resolution level that a DCT-scaled level decodes from.

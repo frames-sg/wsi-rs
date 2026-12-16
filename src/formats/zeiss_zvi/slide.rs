@@ -88,11 +88,7 @@ impl ZviSlide {
             .try_reserve(stream_paths.len().min(MAX_ZVI_PLANES))
             .map_err(|_| WsiError::ResourceLimit {
                 resource: "ZVI plane stream index",
-                requested: u64::try_from(stream_paths.len())
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(
-                        u64::try_from(std::mem::size_of::<(i32, String)>()).unwrap_or(u64::MAX),
-                    ),
+                requested: entry_bytes::<(i32, String)>(stream_paths.len()),
                 limit: budget.limits().tile_index_bytes(),
             })?;
         for stream_path in &stream_paths {
@@ -117,18 +113,14 @@ impl ZviSlide {
             ));
         }
 
-        let plane_index_bytes = u64::try_from(item_streams.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(u64::try_from(std::mem::size_of::<ZviPlane>()).unwrap_or(u64::MAX));
+        let plane_index_bytes = entry_bytes::<ZviPlane>(item_streams.len());
         budget.retain_index(plane_index_bytes)?;
-        let mut planes = Vec::new();
-        planes
-            .try_reserve_exact(item_streams.len())
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "ZVI plane index",
-                requested: plane_index_bytes,
-                limit: budget.limits().tile_index_bytes(),
-            })?;
+        let mut planes = reserved_vec(
+            item_streams.len(),
+            "ZVI plane index",
+            plane_index_bytes,
+            budget.limits().tile_index_bytes(),
+        )?;
         for (item_index, stream_path) in item_streams {
             let header = read_zvi_header(&mut compound, &stream_path, &budget)?;
             let stream_length = compound.open_stream(&stream_path)?.seek(SeekFrom::End(0))?;
@@ -186,29 +178,20 @@ impl ZviSlide {
             || global_width.is_some_and(|width| width > u64::from(plane_width))
             || global_height.is_some_and(|height| height > u64::from(plane_height));
 
-        let mut plane_by_whole = HashMap::new();
-        let mut plane_by_tile = HashMap::new();
-        let lookup_index_bytes = u64::try_from(planes.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(
-                u64::try_from(std::mem::size_of::<((u32, u32, u32, i64, i64), usize)>())
-                    .unwrap_or(u64::MAX),
-            );
+        let lookup_index_bytes = entry_bytes::<((u32, u32, u32, i64, i64), usize)>(planes.len());
         budget.retain_index(lookup_index_bytes)?;
-        plane_by_whole
-            .try_reserve(planes.len())
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "ZVI plane lookup index",
-                requested: lookup_index_bytes,
-                limit: budget.limits().tile_index_bytes(),
-            })?;
-        plane_by_tile
-            .try_reserve(planes.len())
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "ZVI plane lookup index",
-                requested: lookup_index_bytes,
-                limit: budget.limits().tile_index_bytes(),
-            })?;
+        let mut plane_by_whole = reserved_map(
+            planes.len(),
+            "ZVI plane lookup index",
+            lookup_index_bytes,
+            budget.limits().tile_index_bytes(),
+        )?;
+        let mut plane_by_tile = reserved_map(
+            planes.len(),
+            "ZVI plane lookup index",
+            lookup_index_bytes,
+            budget.limits().tile_index_bytes(),
+        )?;
         let level_dimensions;
         let tile_layout;
         if mosaic {
@@ -414,13 +397,11 @@ fn associated_images(
         .checked_mul(u64::from(dimensions.1))
         .and_then(|pixels| pixels.checked_mul(3))
         .unwrap_or(u64::MAX);
-    if decoded_bytes > budget.limits().decoded_output_bytes() {
-        return Err(WsiError::ResourceLimit {
-            resource: "decoded output",
-            requested: decoded_bytes,
-            limit: budget.limits().decoded_output_bytes(),
-        });
-    }
+    ensure_within(
+        "decoded output",
+        decoded_bytes,
+        budget.limits().decoded_output_bytes(),
+    )?;
     let image = image::load_from_memory_with_format(&data[bmp_start..], ImageFormat::Bmp)
         .map_err(|source| WsiError::DisplayConversion(source.to_string()))?
         .to_rgb8();
@@ -467,26 +448,14 @@ fn validated_payload_length_with_limits(
         .ok_or_else(|| WsiError::invalid_slide(path, "ZVI payload offset exceeds stream length"))?;
     let encoded_limit =
         crate::core::limits::MAX_COMPRESSED_INPUT_BYTES.min(limits.encoded_unit_bytes());
-    if payload_length > encoded_limit {
-        return Err(WsiError::ResourceLimit {
-            resource: "encoded tile/frame unit",
-            requested: payload_length,
-            limit: encoded_limit,
-        });
-    }
+    ensure_within("encoded tile/frame unit", payload_length, encoded_limit)?;
     let decoded_length = u64::from(header.width)
         .checked_mul(u64::from(header.height))
         .and_then(|value| value.checked_mul(u64::from(header.bytes_per_sample)))
         .ok_or_else(|| WsiError::invalid_slide(path, "ZVI decoded payload length overflow"))?;
     let decoded_limit =
         crate::core::limits::MAX_DECODED_IMAGE_BYTES.min(limits.decoded_output_bytes());
-    if decoded_length > decoded_limit {
-        return Err(WsiError::ResourceLimit {
-            resource: "decoded output",
-            requested: decoded_length,
-            limit: decoded_limit,
-        });
-    }
+    ensure_within("decoded output", decoded_length, decoded_limit)?;
     if header.compression == ZviCompression::Raw && payload_length != decoded_length {
         return Err(WsiError::invalid_slide(
             path,

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::core::read_control::check_cancelled_opt;
@@ -86,7 +85,8 @@ impl<'a> DicomBatchPlanner<'a> {
                     ),
                 },
             })?;
-        let black_tile = || {
+        let (actual_width, actual_height) = level.actual_tile_dimensions(col, row);
+        let Some((image, frame_index)) = level.frame_for_tile(col, row) else {
             #[cfg(any(feature = "metal", feature = "cuda"))]
             if matches!(
                 self.mode,
@@ -100,14 +100,10 @@ impl<'a> DicomBatchPlanner<'a> {
                             .into(),
                 });
             }
-            let (width, height) = level.actual_tile_dimensions(col, row);
-            Ok(DicomResolvedBatchPlanEntry::Black(
+            return Ok(DicomResolvedBatchPlanEntry::Black(
                 slot,
-                black_sample_buffer(width, height, level.bit_depth())?,
-            ))
-        };
-        let Some(image) = level.image_for_tile(col, row) else {
-            return black_tile();
+                black_sample_buffer(actual_width, actual_height, level.bit_depth())?,
+            ));
         };
 
         #[cfg(any(feature = "metal", feature = "cuda"))]
@@ -116,11 +112,6 @@ impl<'a> DicomBatchPlanner<'a> {
         {
             return Ok(DicomResolvedBatchPlanEntry::Skipped);
         }
-
-        let Some(frame_index) = image.frame_index(col, row) else {
-            return black_tile();
-        };
-        let (actual_width, actual_height) = level.actual_tile_dimensions(col, row);
 
         match self.mode {
             DicomBatchPlanMode::Cpu => {
@@ -153,7 +144,7 @@ impl<'a> DicomBatchPlanner<'a> {
             DicomResolvedBatchFrame {
                 slot,
                 req: req.clone(),
-                image,
+                image: image.clone(),
                 frame_index,
                 actual_width,
                 actual_height,
@@ -163,6 +154,25 @@ impl<'a> DicomBatchPlanner<'a> {
     }
 }
 
+/// `items` grouped by the image each belongs to, images in first-seen order.
+/// A batch reads each image's frames together, and admission sizes the read
+/// the same way.
+pub(super) fn group_by_image<T>(
+    items: impl IntoIterator<Item = (Arc<DicomImage>, T)>,
+) -> Vec<(Arc<DicomImage>, Vec<T>)> {
+    let mut groups: Vec<(Arc<DicomImage>, Vec<T>)> = Vec::new();
+    for (image, item) in items {
+        match groups
+            .iter_mut()
+            .find(|(known, _)| Arc::ptr_eq(known, &image))
+        {
+            Some((_, group)) => group.push(item),
+            None => groups.push((image, vec![item])),
+        }
+    }
+    groups
+}
+
 pub(super) fn attach_encapsulated_frame_bytes(
     metas: Vec<DicomResolvedBatchFrame>,
     cache_result: bool,
@@ -170,21 +180,10 @@ pub(super) fn attach_encapsulated_frame_bytes(
     batch_kind: DicomFrameBatchKind,
 ) -> Result<Vec<DicomFrameBytes>, WsiError> {
     check_cancelled_opt(control)?;
-    let mut groups: HashMap<usize, (Arc<DicomImage>, Vec<DicomResolvedBatchFrame>)> =
-        HashMap::new();
-    for meta in metas {
-        check_cancelled_opt(control)?;
-        let image = meta.image.clone();
-        let key = Arc::as_ptr(&image) as usize;
-        groups
-            .entry(key)
-            .or_insert_with(|| (image, Vec::new()))
-            .1
-            .push(meta);
-    }
+    let groups = group_by_image(metas.into_iter().map(|meta| (meta.image.clone(), meta)));
 
     let mut jobs = Vec::new();
-    for (_, (image, mut metas)) in groups {
+    for (image, mut metas) in groups {
         check_cancelled_opt(control)?;
         let cache_decoded_frame = image.should_cache_decoded_frames_for_batch(metas.len());
         for meta in &mut metas {

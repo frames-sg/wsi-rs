@@ -14,7 +14,7 @@ use crate::{
 };
 pub use wsi_rs_test_support::corpus::sha256_file;
 use wsi_rs_test_support::openslide::{
-    OpenSlide, OpenSlideApi, OpenSlideBounds, OpenSlideCache, OpenSlideLevel,
+    region_pixel_count, OpenSlide, OpenSlideApi, OpenSlideBounds, OpenSlideCache, OpenSlideLevel,
 };
 
 pub const WORKER_SCHEMA_VERSION: u32 = 5;
@@ -38,15 +38,8 @@ pub struct WorkerResult {
     pub cache_bytes: usize,
     pub worker_count: usize,
     pub level0_bounds: Level0Bounds,
-    pub levels: Vec<LevelResult>,
+    pub levels: Vec<LevelInfo>,
     pub workloads: Vec<WorkloadResult>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct LevelResult {
-    pub width: u64,
-    pub height: u64,
-    pub downsample: f64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -91,15 +84,7 @@ pub fn run(config: &WorkerConfig) -> Result<WorkerResult, String> {
     validate_version(&library_version, config.required_version_prefix.as_deref())?;
     let cache = api.create_cache(config.cache_bytes)?;
     let slide = api.open_with_cache(&slide_path, &cache)?;
-    let levels = slide
-        .levels()?
-        .into_iter()
-        .map(LevelInfo::from)
-        .collect::<Vec<_>>();
-    let level0_bounds = slide
-        .level0_bounds()?
-        .map(Level0Bounds::from)
-        .unwrap_or_else(|| full_level0_bounds(&levels));
+    let (levels, level0_bounds) = slide_geometry(&slide)?;
     let plan = WorkloadPlan::with_level0_bounds(levels.clone(), level0_bounds)?;
     let mut workloads = Vec::new();
 
@@ -152,12 +137,14 @@ pub fn run(config: &WorkerConfig) -> Result<WorkerResult, String> {
         cache_bytes: config.cache_bytes,
         worker_count: config.workers,
         level0_bounds,
-        levels: levels.into_iter().map(LevelResult::from).collect(),
+        levels,
         workloads,
     })
 }
 
-fn canonical_file(path: &Path, description: &str) -> Result<std::path::PathBuf, String> {
+/// The canonical path of the file at `path`; `description` names it in the
+/// error when it is not a file.
+pub fn canonical_file(path: &Path, description: &str) -> Result<std::path::PathBuf, String> {
     if !path.is_file() {
         return Err(format!("{description} is not a file: {}", path.display()));
     }
@@ -188,15 +175,7 @@ fn run_open_latency(
     for _ in 0..OPEN_SAMPLE_COUNT {
         let started = Instant::now();
         let reopened = api.open_with_cache(slide_path, cache)?;
-        let levels = reopened
-            .levels()?
-            .into_iter()
-            .map(LevelInfo::from)
-            .collect::<Vec<_>>();
-        let bounds = reopened
-            .level0_bounds()?
-            .map(Level0Bounds::from)
-            .unwrap_or_else(|| full_level0_bounds(&levels));
+        let (levels, bounds) = slide_geometry(&reopened)?;
         samples.push(elapsed_micros(started));
         if levels != expected_levels || bounds != expected_bounds {
             return Err("slide metadata changed between opens".into());
@@ -385,14 +364,7 @@ fn run_read_worker(
     let mut buffer = Vec::new();
     if warmup {
         for (_, spec) in reads.iter().take(4) {
-            setup_or_release!(slide.read_region_argb_into(
-                spec.x,
-                spec.y,
-                spec.level,
-                spec.width,
-                spec.height,
-                &mut buffer,
-            ));
+            setup_or_release!(read_region(&slide, *spec, &mut buffer));
             black_box(buffer.as_ptr());
         }
     }
@@ -405,14 +377,7 @@ fn run_read_worker(
     for (index, spec) in reads {
         prepare_buffer(spec, &mut buffer)?;
         let started = Instant::now();
-        slide.read_region_argb_into(
-            spec.x,
-            spec.y,
-            spec.level,
-            spec.width,
-            spec.height,
-            &mut buffer,
-        )?;
+        read_region(&slide, spec, &mut buffer)?;
         let elapsed = started.elapsed();
         let elapsed_us = u64::try_from(elapsed.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
         reader_active += elapsed;
@@ -440,17 +405,15 @@ fn cache_share(total: usize, workers: usize, worker_index: usize) -> usize {
     total / workers + usize::from(worker_index < total % workers)
 }
 
+/// Sizes `buffer` for `spec` ahead of the timed read.
 fn prepare_buffer(spec: ReadSpec, buffer: &mut Vec<u32>) -> Result<(), String> {
-    let len = usize::try_from(spec.width)
-        .ok()
-        .and_then(|width| {
-            usize::try_from(spec.height)
-                .ok()
-                .and_then(|height| width.checked_mul(height))
-        })
-        .ok_or_else(|| format!("region dimensions overflow: {}x{}", spec.width, spec.height))?;
-    buffer.resize(len, 0);
+    buffer.resize(region_pixel_count(spec.width, spec.height)?, 0);
     Ok(())
+}
+
+/// Reads `spec` from `slide` into `buffer` as premultiplied ARGB pixels.
+fn read_region(slide: &OpenSlide, spec: ReadSpec, buffer: &mut Vec<u32>) -> Result<(), String> {
+    slide.read_region_argb_into(spec.x, spec.y, spec.level, spec.width, spec.height, buffer)
 }
 
 fn finish_workload(
@@ -490,9 +453,7 @@ fn finish_workload(
     })
 }
 
-fn read_route_telemetry(
-    slide: &wsi_rs_test_support::openslide::OpenSlide,
-) -> Result<Option<RouteTelemetrySnapshot>, String> {
+fn read_route_telemetry(slide: &OpenSlide) -> Result<Option<RouteTelemetrySnapshot>, String> {
     let Some(raw) = slide.property(ROUTE_TELEMETRY_PROPERTY) else {
         return Ok(None);
     };
@@ -542,6 +503,21 @@ fn hash_bounds(checksum: &mut Sha256, bounds: Level0Bounds) {
     checksum.update(bounds.height.to_le_bytes());
 }
 
+/// A slide's levels and its level-0 tissue bounds, which default to the whole
+/// of level 0 when the slide declares none.
+fn slide_geometry(slide: &OpenSlide) -> Result<(Vec<LevelInfo>, Level0Bounds), String> {
+    let levels = slide
+        .levels()?
+        .into_iter()
+        .map(LevelInfo::from)
+        .collect::<Vec<_>>();
+    let bounds = slide
+        .level0_bounds()?
+        .map(Level0Bounds::from)
+        .unwrap_or_else(|| full_level0_bounds(&levels));
+    Ok((levels, bounds))
+}
+
 fn full_level0_bounds(levels: &[LevelInfo]) -> Level0Bounds {
     let level0 = levels
         .first()
@@ -576,16 +552,6 @@ fn read_digest(spec: ReadSpec, pixels: &[u32]) -> [u8; 32] {
     let mut checksum = Sha256::new();
     hash_read(&mut checksum, spec, pixels);
     checksum.finalize().into()
-}
-
-impl From<LevelInfo> for LevelResult {
-    fn from(level: LevelInfo) -> Self {
-        Self {
-            width: level.width,
-            height: level.height,
-            downsample: level.downsample,
-        }
-    }
 }
 
 impl From<OpenSlideLevel> for LevelInfo {

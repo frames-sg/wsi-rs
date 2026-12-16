@@ -7,9 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use base64::prelude::BASE64_STANDARD;
-use base64::Engine;
-
 use crate::core::types::*;
 use crate::decode::xml;
 use crate::formats::tiff_family::container::{tags, TiffContainer};
@@ -20,6 +17,8 @@ use crate::properties::Properties;
 use super::common::{
     associated_channels, compression_from_tag, level_area, unique_associated_name,
 };
+use super::ifd::{jpeg_tables, lenient_stripped_source, saturating_dimensions, tiled_source};
+use super::metadata::{base64_text, parsed_attr};
 use super::{
     compute_tiff_dataset_identity, DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey,
 };
@@ -136,17 +135,13 @@ impl TiffLayoutInterpreter for LeicaInterpreter {
             let name = unique_associated_name(&associated_images, "macro");
             associated_images.insert(
                 name.clone(),
-                AssociatedImage {
-                    dimensions: (
-                        u32::try_from(best.width).unwrap_or(u32::MAX),
-                        u32::try_from(best.height).unwrap_or(u32::MAX),
-                    ),
-                    sample_type: sample_type_for_ifd(container, ifd_id),
-                    channels: associated_channels(container, ifd_id),
-                    icc_profile: Vec::new(),
-                },
+                AssociatedImage::new(
+                    saturating_dimensions((best.width, best.height)),
+                    sample_type_for_ifd(container, ifd_id),
+                    associated_channels(container, ifd_id),
+                ),
             );
-            associated_sources.insert(name, self.associated_source_for_ifd(container, ifd_id)?);
+            associated_sources.insert(name, self.associated_source_for_ifd(container, ifd_id));
         }
 
         let main_images = parsed_images
@@ -309,18 +304,18 @@ impl LeicaInterpreter {
                     ))
                 })?;
             let ifd_id = lookup_ifd(top_ifds, representative.ifd_index)?;
-            let tile_width = container.get_u32(ifd_id, tags::TILE_WIDTH).map_err(|_| {
+            let not_tiled = |_| {
                 TiffParseError::Structure(format!(
                     "Leica SCN main image IFD {} is not tiled",
                     representative.ifd_index
                 ))
-            })?;
-            let tile_height = container.get_u32(ifd_id, tags::TILE_LENGTH).map_err(|_| {
-                TiffParseError::Structure(format!(
-                    "Leica SCN main image IFD {} is not tiled",
-                    representative.ifd_index
-                ))
-            })?;
+            };
+            let tile_width = container
+                .get_u32(ifd_id, tags::TILE_WIDTH)
+                .map_err(not_tiled)?;
+            let tile_height = container
+                .get_u32(ifd_id, tags::TILE_LENGTH)
+                .map_err(not_tiled)?;
             if tile_width == 0 || tile_height == 0 {
                 return Err(TiffParseError::Structure(format!(
                     "Leica SCN: invalid tile size {}x{} at level {}",
@@ -358,17 +353,11 @@ impl LeicaInterpreter {
         container.get_u32(ifd_id, tags::TILE_WIDTH).map_err(|_| {
             TiffParseError::Structure(format!("Leica SCN IFD {:?} is not tiled", ifd_id))
         })?;
-        Ok(TileSource::TiledIfd {
+        Ok(tiled_source(
+            container,
             ifd_id,
-            jpeg_tables: container
-                .get_bytes(ifd_id, tags::JPEG_TABLES)
-                .ok()
-                .map(|bytes| bytes.to_vec()),
-            compression: container
-                .get_u32(ifd_id, tags::COMPRESSION)
-                .map(compression_from_tag)
-                .unwrap_or(Compression::Jpeg),
-        })
+            compression_or_jpeg(container, ifd_id),
+        ))
     }
 
     fn collect_dimensions(
@@ -376,17 +365,11 @@ impl LeicaInterpreter {
         image_node: &xml::XmlNode,
     ) -> Result<Vec<ParsedDimension>, TiffParseError> {
         let mut dimensions = Vec::new();
-        let pixels_nodes = image_node.find_all("pixels");
-        if !pixels_nodes.is_empty() {
-            for pixels in pixels_nodes {
-                for dim in pixels.find_all("dimension") {
-                    if let Some(parsed) = self.parse_dimension(dim)? {
-                        dimensions.push(parsed);
-                    }
-                }
-            }
-        }
-        for dim in image_node.find_all("dimension") {
+        let nested = image_node
+            .find_all("pixels")
+            .into_iter()
+            .flat_map(|pixels| pixels.find_all("dimension"));
+        for dim in nested.chain(image_node.find_all("dimension")) {
             if let Some(parsed) = self.parse_dimension(dim)? {
                 dimensions.push(parsed);
             }
@@ -407,21 +390,18 @@ impl LeicaInterpreter {
                 ifd_str
             ))
         })?;
-        let width = dim.attr("sizeX").unwrap_or("0").parse::<u64>().unwrap_or(0);
-        let height = dim.attr("sizeY").unwrap_or("0").parse::<u64>().unwrap_or(0);
+        let width = parsed_attr::<u64>(dim, "sizeX").unwrap_or(0);
+        let height = parsed_attr::<u64>(dim, "sizeY").unwrap_or(0);
         if width == 0 || height == 0 {
             return Ok(None);
         }
-        let r = dim.attr("r").unwrap_or("0").parse::<u32>().unwrap_or(0);
-        let z = dim.attr("z").unwrap_or("0").parse::<u32>().unwrap_or(0);
-        let c = dim.attr("c").unwrap_or("0").parse::<u32>().unwrap_or(0);
         Ok(Some(ParsedDimension {
             ifd_index,
             width,
             height,
-            r,
-            z,
-            c,
+            r: parsed_attr(dim, "r").unwrap_or(0),
+            z: parsed_attr(dim, "z").unwrap_or(0),
+            c: parsed_attr(dim, "c").unwrap_or(0),
         }))
     }
 
@@ -443,39 +423,17 @@ impl LeicaInterpreter {
             parse_required_u64_attr(view, "sizeY", "Leica SCN view")?,
         );
         let view_offset = (
-            parse_optional_i64_attr(view, "offsetX").unwrap_or(0),
-            parse_optional_i64_attr(view, "offsetY").unwrap_or(0),
+            parsed_attr(view, "offsetX").unwrap_or(0),
+            parsed_attr(view, "offsetY").unwrap_or(0),
         );
-        let creation_date = image_node
-            .find("creationDate")
-            .and_then(|node| node.text.as_ref())
-            .map(ToOwned::to_owned);
-        let device_model = image_node
-            .find("device")
-            .and_then(|node| node.attr("model"))
-            .map(ToOwned::to_owned);
-        let device_version = image_node
-            .find("device")
-            .and_then(|node| node.attr("version"))
-            .map(ToOwned::to_owned);
-        let objective = image_node
-            .find("scanSettings")
-            .and_then(|node| node.find("objectiveSettings"))
-            .and_then(|node| node.find("objective"))
-            .and_then(|node| node.text.as_ref())
-            .map(ToOwned::to_owned);
-        let numerical_aperture = image_node
-            .find("scanSettings")
-            .and_then(|node| node.find("illuminationSettings"))
-            .and_then(|node| node.find("numericalAperture"))
-            .and_then(|node| node.text.as_ref())
-            .map(ToOwned::to_owned);
-        let illumination_source = image_node
-            .find("scanSettings")
-            .and_then(|node| node.find("illuminationSettings"))
-            .and_then(|node| node.find("illuminationSource"))
-            .and_then(|node| node.text.as_ref())
-            .map(ToOwned::to_owned);
+        let device_attr = |name| {
+            image_node
+                .find("device")
+                .and_then(|node| node.attr(name))
+                .map(ToOwned::to_owned)
+        };
+        let illumination_text =
+            |tag| descendant_text(image_node, &["scanSettings", "illuminationSettings", tag]);
 
         let explicit_view_type = view.attr("type").map(|value| value.to_ascii_lowercase());
         let is_macro = explicit_view_type.as_deref() == Some("macro")
@@ -487,51 +445,26 @@ impl LeicaInterpreter {
             channels: parse_channel_settings(image_node),
             view_size,
             view_offset,
-            creation_date,
-            device_model,
-            device_version,
-            objective,
-            numerical_aperture,
-            illumination_source,
+            creation_date: descendant_text(image_node, &["creationDate"]),
+            device_model: device_attr("model"),
+            device_version: device_attr("version"),
+            objective: descendant_text(
+                image_node,
+                &["scanSettings", "objectiveSettings", "objective"],
+            ),
+            numerical_aperture: illumination_text("numericalAperture"),
+            illumination_source: illumination_text("illuminationSource"),
             is_macro,
         }))
     }
 
-    fn associated_source_for_ifd(
-        &self,
-        container: &TiffContainer,
-        ifd_id: IfdId,
-    ) -> Result<TileSource, TiffParseError> {
-        let compression = container
-            .get_u32(ifd_id, tags::COMPRESSION)
-            .map(compression_from_tag)
-            .unwrap_or(Compression::Jpeg);
+    fn associated_source_for_ifd(&self, container: &TiffContainer, ifd_id: IfdId) -> TileSource {
+        let compression = compression_or_jpeg(container, ifd_id);
         if container.get_u32(ifd_id, tags::TILE_WIDTH).is_ok() {
-            Ok(TileSource::TiledIfd {
-                ifd_id,
-                jpeg_tables: container
-                    .get_bytes(ifd_id, tags::JPEG_TABLES)
-                    .ok()
-                    .map(|bytes| bytes.to_vec()),
-                compression,
-            })
+            tiled_source(container, ifd_id, compression)
         } else {
-            Ok(TileSource::Stripped {
-                ifd_id,
-                jpeg_tables: container
-                    .get_bytes(ifd_id, tags::JPEG_TABLES)
-                    .ok()
-                    .map(|bytes| bytes.to_vec()),
-                compression,
-                strip_offsets: container
-                    .get_u64_array(ifd_id, tags::STRIP_OFFSETS)
-                    .map(|values| values.to_vec())
-                    .unwrap_or_default(),
-                strip_byte_counts: container
-                    .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)
-                    .map(|values| values.to_vec())
-                    .unwrap_or_default(),
-            })
+            let tables = jpeg_tables(container, ifd_id);
+            lenient_stripped_source(container, ifd_id, compression, tables)
         }
     }
 
@@ -553,32 +486,25 @@ impl LeicaInterpreter {
             .find("barcode")
             .and_then(|node| node.text.as_ref())
         {
-            let decoded = BASE64_STANDARD
-                .decode(barcode)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_else(|| barcode.clone());
+            let decoded = base64_text(barcode).unwrap_or_else(|| barcode.clone());
             properties.insert("leica.barcode", decoded.clone());
             properties.insert("openslide.barcode", decoded);
         }
-        if let Some(value) = representative.creation_date.as_deref() {
-            properties.insert("leica.creation-date", value);
-        }
-        if let Some(value) = representative.device_model.as_deref() {
-            properties.insert("leica.device-model", value);
-        }
-        if let Some(value) = representative.device_version.as_deref() {
-            properties.insert("leica.device-version", value);
-        }
-        if let Some(value) = representative.illumination_source.as_deref() {
-            properties.insert("leica.illumination-source", value);
-        }
-        if let Some(value) = representative.numerical_aperture.as_deref() {
-            properties.insert("leica.aperture", value);
-        }
-        if let Some(value) = representative.objective.as_deref() {
-            properties.insert("leica.objective", value);
-            properties.insert("openslide.objective-power", value);
+        for (name, value) in [
+            ("leica.creation-date", &representative.creation_date),
+            ("leica.device-model", &representative.device_model),
+            ("leica.device-version", &representative.device_version),
+            (
+                "leica.illumination-source",
+                &representative.illumination_source,
+            ),
+            ("leica.aperture", &representative.numerical_aperture),
+            ("leica.objective", &representative.objective),
+            ("openslide.objective-power", &representative.objective),
+        ] {
+            if let Some(value) = value {
+                properties.insert(name, value.as_str());
+            }
         }
         properties.insert("openslide.mpp-x", (level0_cpp_x / 1000.0).to_string());
         properties.insert("openslide.mpp-y", (level0_cpp_y / 1000.0).to_string());
@@ -624,19 +550,20 @@ impl LeicaInterpreter {
             properties.insert(format!("openslide.region[{idx}].height"), h.to_string());
             bounds_x = bounds_x.min(x);
             bounds_y = bounds_y.min(y);
-            bounds_right = bounds_right.max(x + w);
-            bounds_bottom = bounds_bottom.max(y + h);
+            // Saturate: hostile geometry must not overflow.
+            bounds_right = bounds_right.max(x.saturating_add(w));
+            bounds_bottom = bounds_bottom.max(y.saturating_add(h));
         }
         if bounds_x != i64::MAX && bounds_y != i64::MAX {
             properties.insert("openslide.bounds-x", bounds_x.to_string());
             properties.insert("openslide.bounds-y", bounds_y.to_string());
             properties.insert(
                 "openslide.bounds-width",
-                (bounds_right - bounds_x).to_string(),
+                bounds_right.saturating_sub(bounds_x).to_string(),
             );
             properties.insert(
                 "openslide.bounds-height",
-                (bounds_bottom - bounds_y).to_string(),
+                bounds_bottom.saturating_sub(bounds_y).to_string(),
             );
         }
 
@@ -759,6 +686,23 @@ fn attach_source_icc_profiles_for_main_images(
     Ok(())
 }
 
+/// Compression of an SCN IFD, JPEG when the tag is missing or unreadable.
+fn compression_or_jpeg(container: &TiffContainer, ifd_id: IfdId) -> Compression {
+    container
+        .get_u32(ifd_id, tags::COMPRESSION)
+        .map(compression_from_tag)
+        .unwrap_or(Compression::Jpeg)
+}
+
+/// Text of the element reached from `node` through the first child named by
+/// each tag of `path` in turn.
+fn descendant_text(node: &xml::XmlNode, path: &[&str]) -> Option<String> {
+    path.iter()
+        .try_fold(node, |node, tag| node.find(tag))?
+        .text
+        .clone()
+}
+
 fn sample_type_for_ifd(container: &TiffContainer, ifd_id: IfdId) -> SampleType {
     let bits_per_sample = container
         .get_u32(ifd_id, tags::BITS_PER_SAMPLE)
@@ -783,9 +727,8 @@ fn parse_channel_settings(image_node: &xml::XmlNode) -> Vec<ParsedChannel> {
         .find_all("channel")
         .into_iter()
         .filter_map(|channel| {
-            let index = channel.attr("index")?.parse::<u32>().ok()?;
             Some(ParsedChannel {
-                index,
+                index: parsed_attr(channel, "index")?,
                 info: ChannelInfo {
                     name: channel.attr("name").map(ToOwned::to_owned),
                     color: channel.attr("rgb").and_then(parse_rgb_hex),
@@ -797,16 +740,9 @@ fn parse_channel_settings(image_node: &xml::XmlNode) -> Vec<ParsedChannel> {
         .collect()
 }
 
+/// Parses a channel color written as `RRGGBB` with an optional leading `#`.
 fn parse_rgb_hex(value: &str) -> Option<[u8; 3]> {
-    let value = value.strip_prefix('#').unwrap_or(value);
-    if value.len() != 6 {
-        return None;
-    }
-    Some([
-        u8::from_str_radix(&value[0..2], 16).ok()?,
-        u8::from_str_radix(&value[2..4], 16).ok()?,
-        u8::from_str_radix(&value[4..6], 16).ok()?,
-    ])
+    crate::properties::parse_rgb_hex(value.strip_prefix('#').unwrap_or(value))
 }
 
 fn parse_required_u64_attr(
@@ -823,10 +759,6 @@ fn parse_required_u64_attr(
             value, attr
         ))
     })
-}
-
-fn parse_optional_i64_attr(node: &xml::XmlNode, attr: &str) -> Option<i64> {
-    node.attr(attr).and_then(|value| value.parse::<i64>().ok())
 }
 
 #[cfg(test)]

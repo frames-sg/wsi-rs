@@ -5,6 +5,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::core::limits::{entry_bytes, reserved_vec};
 use crate::core::registry::OpenBudget;
 use crate::core::types::{AxesShape, ChannelInfo, SampleType};
 use crate::error::WsiError;
@@ -129,22 +130,16 @@ fn scene_channels(
                 total.checked_add(8 + digits)
             })
             .unwrap_or(u64::MAX);
-        let channel_bytes = u64::from(axes.c)
-            .checked_mul(u64::try_from(std::mem::size_of::<ChannelInfo>()).unwrap_or(u64::MAX))
-            .and_then(|bytes| bytes.checked_add(channel_name_bytes))
-            .unwrap_or(u64::MAX);
-        let channel_limit = u64::from(MAX_ETS_AXIS_INDEX + 1)
-            .saturating_mul(u64::try_from(std::mem::size_of::<ChannelInfo>()).unwrap_or(u64::MAX))
+        let channel_bytes = entry_bytes::<ChannelInfo>(axes.c).saturating_add(channel_name_bytes);
+        let channel_limit = entry_bytes::<ChannelInfo>(MAX_ETS_AXIS_INDEX + 1)
             .min(budget.limits().aggregate_metadata_bytes());
         budget.retain_metadata(channel_bytes)?;
-        let mut channels = Vec::new();
-        channels
-            .try_reserve_exact(axes.c as usize)
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "Olympus ETS channel metadata",
-                requested: channel_bytes,
-                limit: channel_limit,
-            })?;
+        let mut channels = reserved_vec(
+            axes.c as usize,
+            "Olympus ETS channel metadata",
+            channel_bytes,
+            channel_limit,
+        )?;
         channels.extend((0..axes.c).map(|c| ChannelInfo {
             name: Some(format!("Channel {c}")),
             color: None,

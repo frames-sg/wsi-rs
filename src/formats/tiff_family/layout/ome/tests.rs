@@ -1,3 +1,4 @@
+use super::super::TileSource;
 use super::metadata::{DimensionOrder, PlaneShape};
 use super::*;
 use crate::core::registry::{DatasetReader, FormatProbe};
@@ -304,6 +305,75 @@ fn tiff_data_first_coordinates_and_dimension_order_route_planes() {
     }
 }
 
+/// A one-tile grayscale z-stack whose planes z=0 and z=1 are filled with 17
+/// and 93.
+fn z_stack_file() -> tempfile::NamedTempFile {
+    let xml = ome(
+        r#"<Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="16" SizeY="16" SizeC="1" SizeZ="2" SizeT="1"><Channel SamplesPerPixel="1"/><TiffData IFD="0" PlaneCount="2"/></Pixels></Image>"#,
+    );
+    let mut ifds = (0..2)
+        .map(|index| SyntheticIfd {
+            tags: plane(16, 16, 16, 1, 8, 17 + index * 76),
+            sub_ifds: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    ifds[0]
+        .tags
+        .push(SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, &xml));
+    build_tiff_tree(&ifds)
+}
+
+/// The first sample of the only tile of each plane of a [`z_stack_file`]
+/// cache.
+fn z_stack_cache_pixels(cache: &std::path::Path) -> Vec<u8> {
+    let cached = crate::Slide::open(cache).unwrap();
+    (0..2)
+        .map(|z| {
+            cached
+                .read_tile(
+                    &TileRequest::new(0usize, 0usize, 0u32, 0, 0)
+                        .with_plane(PlaneSelection::new(z, 0, 0)),
+                )
+                .unwrap()
+                .data()
+                .as_u8()
+                .unwrap()[0]
+        })
+        .collect()
+}
+
+#[test]
+fn complete_svcache_preserves_each_ome_plane() {
+    let source = z_stack_file();
+    let cache = source.path().with_extension("svcache");
+    crate::build_svcache(source.path(), &cache).unwrap();
+
+    assert_eq!(z_stack_cache_pixels(&cache), [17, 93]);
+}
+
+#[test]
+fn partial_svcache_merges_tiles_of_different_ome_planes() {
+    let source = z_stack_file();
+    let cache = source.path().with_extension("svcache");
+    let tile = |z| {
+        crate::SvcacheTileSelection::new(0usize, 0usize, 0u32, 0, 0)
+            .with_plane(PlaneSelection::new(z, 0, 0))
+    };
+
+    // The deeper plane first, so the cache merged into holds a tile outside
+    // plane 0.
+    assert_eq!(
+        crate::build_svcache_tiles(source.path(), &cache, &[tile(1)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        crate::build_svcache_tiles(source.path(), &cache, &[tile(0)]).unwrap(),
+        1
+    );
+
+    assert_eq!(z_stack_cache_pixels(&cache), [17, 93]);
+}
+
 #[test]
 fn plane_shape_follows_dimension_order() {
     let shape = PlaneShape {
@@ -359,6 +429,77 @@ fn named_label_and_macro_images_become_associated_images() {
     let reader = TiffFamilyBackend::new().open(file.path()).unwrap();
     let label = reader.read_associated("label").unwrap();
     assert_eq!((label.width, label.height), (16, 16));
+}
+
+#[test]
+fn stripped_associated_image_keeps_its_strip_tables() {
+    let xml = ome(
+        r#"<Image ID="Image:0" Name="slide"><Pixels DimensionOrder="XYCZT" Type="uint8" SizeX="64" SizeY="48" SizeC="3" SizeZ="1" SizeT="1"><Channel SamplesPerPixel="3"/><TiffData IFD="0" PlaneCount="1"/></Pixels></Image><Image ID="Image:1" Name="Label"><Pixels DimensionOrder="XYCZT" Type="uint8" SizeX="16" SizeY="8" SizeC="3" SizeZ="1" SizeT="1"><Channel SamplesPerPixel="3"/><TiffData IFD="1" PlaneCount="1"/></Pixels></Image><Image ID="Image:2" Name="macro"><Pixels DimensionOrder="XYCZT" Type="uint8" SizeX="32" SizeY="16" SizeC="3" SizeZ="1" SizeT="1"><Channel SamplesPerPixel="3"/><TiffData IFD="2" PlaneCount="1"/></Pixels></Image>"#,
+    );
+    let stripped = |width, height, tags: Vec<SyntheticTag>| {
+        let mut ifd = vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, width),
+            SyntheticTag::long(tags::IMAGE_LENGTH, height),
+            SyntheticTag::short(tags::BITS_PER_SAMPLE, 8),
+            SyntheticTag::short(tags::SAMPLES_PER_PIXEL, 3),
+        ];
+        ifd.extend(tags);
+        SyntheticIfd {
+            tags: ifd,
+            sub_ifds: Vec::new(),
+        }
+    };
+    let tables = vec![0xFF, 0xD8, 0xFF, 0xD9, 0x00];
+    let file = build_tiff_tree(&[
+        SyntheticIfd {
+            tags: with_description(plane(64, 48, 16, 3, 8, 1), &xml),
+            sub_ifds: Vec::new(),
+        },
+        stripped(
+            16,
+            8,
+            vec![
+                SyntheticTag::short(tags::COMPRESSION, 7),
+                SyntheticTag::bytes(tags::JPEG_TABLES, tables.clone()),
+                SyntheticTag::long_array(tags::STRIP_OFFSETS, &[8, 9]),
+                SyntheticTag::long_array(tags::STRIP_BYTE_COUNTS, &[1, 2]),
+            ],
+        ),
+        stripped(32, 16, Vec::new()),
+    ]);
+    let container = TiffContainer::open(file.path()).unwrap();
+    let layout = OmeTiffInterpreter.interpret(&container).unwrap();
+
+    assert_eq!(
+        layout.dataset.associated_images["label"].dimensions,
+        (16, 8)
+    );
+    match &layout.associated_sources["label"] {
+        TileSource::Stripped {
+            ifd_id,
+            jpeg_tables,
+            compression,
+            strip_offsets,
+            strip_byte_counts,
+        } => {
+            assert_eq!(*ifd_id, container.top_ifds()[1]);
+            assert_eq!(jpeg_tables.as_ref(), Some(&tables));
+            assert_eq!(*compression, Compression::Jpeg);
+            assert_eq!(strip_offsets, &[8, 9]);
+            assert_eq!(strip_byte_counts, &[1, 2]);
+        }
+        other => panic!("expected Stripped, got: {other:?}"),
+    }
+    assert!(matches!(
+        &layout.associated_sources["macro"],
+        TileSource::Stripped {
+            jpeg_tables: None,
+            compression: Compression::None,
+            strip_offsets,
+            strip_byte_counts,
+            ..
+        } if strip_offsets.is_empty() && strip_byte_counts.is_empty()
+    ));
 }
 
 #[test]

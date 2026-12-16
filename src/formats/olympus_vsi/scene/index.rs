@@ -6,6 +6,7 @@ use std::path::Path;
 
 use byteorder::{LittleEndian, ReadBytesExt};
 
+use crate::core::limits::{ensure_within, entry_bytes, reserved_map, reserved_vec};
 use crate::core::registry::OpenBudget;
 use crate::core::types::AxesShape;
 use crate::error::WsiError;
@@ -40,23 +41,16 @@ impl EtsIndex {
             ..
         } = *header;
         file.seek(SeekFrom::Start(used_chunk_offset))?;
-        let tile_index_limit = u64::from(MAX_ETS_TILES)
-            .saturating_mul(
-                u64::try_from(std::mem::size_of::<(EtsTileKey, EtsTile)>()).unwrap_or(u64::MAX),
-            )
+        let tile_index_limit = entry_bytes::<(EtsTileKey, EtsTile)>(MAX_ETS_TILES)
             .min(budget.limits().tile_index_bytes());
-        let tile_index_bytes = u64::from(n_used_chunks).saturating_mul(
-            u64::try_from(std::mem::size_of::<(EtsTileKey, EtsTile)>()).unwrap_or(u64::MAX),
-        );
+        let tile_index_bytes = entry_bytes::<(EtsTileKey, EtsTile)>(n_used_chunks);
         budget.retain_index(tile_index_bytes)?;
-        let mut tiles = HashMap::new();
-        tiles
-            .try_reserve(n_used_chunks as usize)
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "Olympus ETS tile index",
-                requested: tile_index_bytes,
-                limit: tile_index_limit,
-            })?;
+        let mut tiles = reserved_map(
+            n_used_chunks as usize,
+            "Olympus ETS tile index",
+            tile_index_bytes,
+            tile_index_limit,
+        )?;
         let mut max_level = 0u32;
         let mut max_z = 0u32;
         let mut max_c = 0u32;
@@ -94,13 +88,11 @@ impl EtsIndex {
             if byte_count == 0 {
                 return Err(WsiError::invalid_slide(path, "ETS tile payload is empty"));
             }
-            if u64::from(byte_count) > budget.limits().encoded_unit_bytes() {
-                return Err(WsiError::ResourceLimit {
-                    resource: "encoded tile/frame unit",
-                    requested: u64::from(byte_count),
-                    limit: budget.limits().encoded_unit_bytes(),
-                });
-            }
+            ensure_within(
+                "encoded tile/frame unit",
+                u64::from(byte_count),
+                budget.limits().encoded_unit_bytes(),
+            )?;
             let tile_end = offset
                 .checked_add(u64::from(byte_count))
                 .ok_or_else(|| WsiError::invalid_slide(path, "ETS tile payload range overflows"))?;
@@ -148,23 +140,17 @@ impl EtsIndex {
             .unwrap_or(u64::MAX)
             .saturating_mul(8);
         budget.retain_index(level_index_bytes)?;
-        let mut max_col_by_level = Vec::new();
-        max_col_by_level
-            .try_reserve_exact(level_count)
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "Olympus ETS level index",
-                requested: level_index_bytes,
-                limit: budget.limits().tile_index_bytes(),
-            })?;
+        let level_extents = || {
+            reserved_vec(
+                level_count,
+                "Olympus ETS level index",
+                level_index_bytes,
+                budget.limits().tile_index_bytes(),
+            )
+        };
+        let mut max_col_by_level = level_extents()?;
         max_col_by_level.resize(level_count, 0u32);
-        let mut max_row_by_level = Vec::new();
-        max_row_by_level
-            .try_reserve_exact(level_count)
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "Olympus ETS level index",
-                requested: level_index_bytes,
-                limit: budget.limits().tile_index_bytes(),
-            })?;
+        let mut max_row_by_level = level_extents()?;
         max_row_by_level.resize(level_count, 0u32);
         for key in tiles.keys() {
             let idx = key.level as usize;

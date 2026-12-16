@@ -26,6 +26,7 @@ use crate::core::registry::{
 use crate::core::types::*;
 use crate::decode::jpeg::{jpeg_dimensions, JpegTileGeometry};
 use crate::error::WsiError;
+use crate::formats::caches::AssociatedImageCache;
 use crate::formats::companion_path::resolve_companion_file;
 use crate::properties::Properties;
 use j2k_jpeg::{
@@ -33,6 +34,7 @@ use j2k_jpeg::{
     PixelFormat as J2kPixelFormat, Rect as J2kRect,
 };
 
+pub(in crate::formats) use ini::key_file_properties;
 use ini::{parse_vms_ini_with_budget, GROUP_VMS, KEY_NUM_JPEG_COLS, KEY_NUM_JPEG_ROWS};
 use model::VmsSlide;
 use slide::VmsReader;
@@ -46,27 +48,6 @@ impl HamamatsuVmsBackend {
         Self {
             probe_cache: ConfiguredProbeCache::new(),
         }
-    }
-
-    fn parse_with_config(
-        &self,
-        path: &Path,
-        config: BackendOpenConfig,
-    ) -> Result<Arc<VmsSlide>, WsiError> {
-        Ok(Arc::new(VmsSlide::parse_with_config(path, config)?))
-    }
-
-    fn open_cached_or_parse(
-        &self,
-        path: &Path,
-        config: BackendOpenConfig,
-    ) -> Result<Box<dyn SlideReader>, WsiError> {
-        let key = FileIdentity::from_path(path)?;
-        let slide = match self.probe_cache.take(&key, config) {
-            Some(slide) => slide,
-            None => self.parse_with_config(path, config)?,
-        };
-        Ok(Box::new(VmsReader { slide }))
     }
 }
 
@@ -111,15 +92,10 @@ impl ConfiguredFormatProbe for HamamatsuVmsBackend {
         }
 
         let key = FileIdentity::from_path(path)?;
-        if self.probe_cache.get(&key, config).is_some() {
-            return Ok(ProbeResult::detected(
-                "hamamatsu",
-                ProbeConfidence::Definite,
-            ));
+        if self.probe_cache.get(&key, config).is_none() {
+            let slide = Arc::new(VmsSlide::parse_with_config(path, config)?);
+            self.probe_cache.insert(key, config, slide);
         }
-        let slide = self.parse_with_config(path, config)?;
-        self.probe_cache.insert(key, config, slide);
-
         Ok(ProbeResult::detected(
             "hamamatsu",
             ProbeConfidence::Definite,
@@ -129,7 +105,8 @@ impl ConfiguredFormatProbe for HamamatsuVmsBackend {
 
 impl DatasetReader for HamamatsuVmsBackend {
     fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        self.open_cached_or_parse(path, BackendOpenConfig::deterministic())
+        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
+        Ok(reader)
     }
 }
 
@@ -139,8 +116,11 @@ impl ConfiguredDatasetReader for HamamatsuVmsBackend {
         path: &Path,
         config: BackendOpenConfig,
     ) -> Result<Box<dyn ManagedSlideReader>, WsiError> {
+        let slide = self
+            .probe_cache
+            .take_or_parse(path, config, || VmsSlide::parse_with_config(path, config))?;
         Ok(Box::new(ConservativeManagedReader::builtin(
-            self.open_cached_or_parse(path, config)?,
+            Box::new(VmsReader { slide }),
             config.limits.encoded_unit_bytes(),
         )))
     }

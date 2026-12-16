@@ -16,6 +16,24 @@ fn prefer_fresh_surfaces_corrupt_cache_instead_of_falling_back() {
 }
 
 #[test]
+fn automatic_policy_uses_the_callers_metadata_limit() {
+    let source = raw_jp2k_source();
+    let cache = default_svcache_path(source.path());
+    build_svcache(source.path(), &cache).unwrap();
+    let limits = crate::SlideLimits::default()
+        .with_metadata_value_bytes(1)
+        .unwrap();
+    let error = resolve_open_path_with_policy_and_config(
+        source.path(),
+        SvcachePolicy::PreferFresh,
+        &FormatRegistry::builtin(),
+        BackendOpenConfig::new(crate::CacheConfig::deterministic(), limits),
+    )
+    .unwrap_err();
+    assert!(matches!(error, WsiError::ResourceLimit { .. }));
+}
+
+#[test]
 fn svcache_probe_distinguishes_truncated_foreign_and_valid_files() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing.svcache");
@@ -39,12 +57,17 @@ fn svcache_probe_distinguishes_truncated_foreign_and_valid_files() {
     write_svcache_file(
         &valid,
         &SvcacheMetadata {
+            metadata_sha256: None,
             schema_version: SCHEMA_VERSION,
             complete: true,
             source: fingerprint_source(source.path()).unwrap(),
+            source_dependencies: Vec::new(),
             properties: Vec::new(),
             scenes: Vec::new(),
             associated: Vec::new(),
+            icc_profile_blobs: Vec::new(),
+            icc_profiles: Vec::new(),
+            source_icc_profiles: Vec::new(),
         },
         tempfile::tempfile().unwrap(),
     )
@@ -56,26 +79,34 @@ fn svcache_probe_distinguishes_truncated_foreign_and_valid_files() {
 
 #[test]
 fn require_fresh_reports_the_stale_candidate() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("source.j2c");
-    std::fs::write(&source, b"first").unwrap();
-    let cache = default_svcache_path(&source);
+    let source = raw_jp2k_source();
+    let cache = default_svcache_path(source.path());
     write_svcache_file(
         &cache,
         &SvcacheMetadata {
+            metadata_sha256: None,
             schema_version: SCHEMA_VERSION,
             complete: true,
-            source: fingerprint_source(&source).unwrap(),
+            source: fingerprint_source(source.path()).unwrap(),
+            source_dependencies: Vec::new(),
             properties: Vec::new(),
             scenes: Vec::new(),
             associated: Vec::new(),
+            icc_profile_blobs: Vec::new(),
+            icc_profiles: Vec::new(),
+            source_icc_profiles: Vec::new(),
         },
         tempfile::tempfile().unwrap(),
     )
     .unwrap();
-    std::fs::write(&source, b"second-content").unwrap();
+    let mut changed = std::fs::OpenOptions::new()
+        .append(true)
+        .open(source.path())
+        .unwrap();
+    changed.write_all(&[0]).unwrap();
 
-    let error = resolve_open_path_with_policy(&source, SvcachePolicy::RequireFresh).unwrap_err();
+    let error =
+        resolve_open_path_with_policy(source.path(), SvcachePolicy::RequireFresh).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("fresh .svcache required"));
     assert!(message.contains("stale candidate"));

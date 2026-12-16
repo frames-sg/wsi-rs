@@ -36,7 +36,7 @@ pub(super) fn checked_total_samples(
         .ok_or_else(|| WsiError::DisplayConversion("region sample count overflow".into()))
 }
 
-fn zero_sample_data(total_samples: usize, sample_type: SampleType) -> CpuTileData {
+pub(super) fn zero_sample_data(total_samples: usize, sample_type: SampleType) -> CpuTileData {
     match sample_type {
         SampleType::Uint8 => CpuTileData::u8(vec![0u8; total_samples]),
         SampleType::Uint16 => CpuTileData::u16(vec![0u16; total_samples]),
@@ -100,7 +100,7 @@ pub(crate) fn crop_rgb_interleaved_u8_buffer(
         .as_u8()
         .ok_or_else(|| WsiError::DisplayConversion("RGB crop expects U8 source data".into()))?;
     let out = crop_rgb_interleaved_samples(src_data, src.width, x, y, width, height)?;
-    Ok(rgb_interleaved_tile(width, height, CpuTileData::u8(out)))
+    Ok(CpuTile::rgb_u8(width, height, out))
 }
 
 /// Crop 3-channel interleaved U8 or U16 samples, keeping the sample type.
@@ -116,7 +116,14 @@ pub(crate) fn crop_rgb_interleaved_buffer(
     };
     validate_rgb_crop(src, x, y, width, height)?;
     let out = crop_rgb_interleaved_samples(src_data, src.width, x, y, width, height)?;
-    Ok(rgb_interleaved_tile(width, height, CpuTileData::u16(out)))
+    Ok(CpuTile {
+        width,
+        height,
+        channels: 3,
+        color_space: ColorSpace::Rgb,
+        layout: CpuTileLayout::Interleaved,
+        data: CpuTileData::u16(out),
+    })
 }
 
 fn validate_rgb_crop(
@@ -169,15 +176,4 @@ fn crop_rgb_interleaved_samples<T: Copy + Default>(
         out[dst_start..dst_start + dst_stride].copy_from_slice(&src_data[src_start..src_end]);
     }
     Ok(out)
-}
-
-fn rgb_interleaved_tile(width: u32, height: u32, data: CpuTileData) -> CpuTile {
-    CpuTile {
-        width,
-        height,
-        channels: 3,
-        color_space: ColorSpace::Rgb,
-        layout: CpuTileLayout::Interleaved,
-        data,
-    }
 }

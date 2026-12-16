@@ -4,7 +4,7 @@ pub(crate) use flights::{TileClaim, TileFlights};
 use lru::LruCache;
 use std::borrow::Borrow;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::core::environment;
 use crate::core::types::{CpuTile, DatasetId, RegionRequest, TileRequest};
@@ -326,7 +326,7 @@ pub struct TileCacheStats {
 
 impl std::fmt::Debug for TileCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state();
         f.debug_struct("TileCache")
             .field("capacity_bytes", &state.lru.capacity_bytes())
             .field("current_bytes", &state.lru.current_bytes())
@@ -347,6 +347,11 @@ struct TileCacheState {
 }
 
 impl TileCache {
+    /// Locks the cache state; a poisoned lock is recovered, not propagated.
+    fn state(&self) -> MutexGuard<'_, TileCacheState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Create a thread-safe decoded tile cache with a byte capacity.
     pub fn new(capacity_bytes: u64) -> Self {
         Self {
@@ -364,7 +369,7 @@ impl TileCache {
 
     pub(crate) fn put(&self, key: CacheKey, data: Arc<CpuTile>) {
         let byte_size = data.data.byte_size() as u64;
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state();
         match state.lru.put(key, data, byte_size) {
             WeightedLruPut::Inserted { evictions } => {
                 state.evictions += evictions;
@@ -375,7 +380,7 @@ impl TileCache {
     }
 
     pub(crate) fn get(&self, key: &CacheKey) -> Option<Arc<CpuTile>> {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state();
         let cached = state.lru.get(key).cloned();
         if cached.is_some() {
             state.hits += 1;
@@ -388,7 +393,7 @@ impl TileCache {
     /// Scheduling hint only: no pins, recency changes or hit/miss accounting.
     /// A caller must still resolve every key normally because entries can evict.
     pub(crate) fn contains_keys(&self, mut keys: impl Iterator<Item = CacheKey>) -> bool {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state();
         keys.all(|key| state.lru.entries.contains(&key))
     }
 
@@ -397,7 +402,7 @@ impl TileCache {
         &self,
         keys: impl Iterator<Item = CacheKey>,
     ) -> Option<Vec<Arc<CpuTile>>> {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state();
         let tiles = keys
             .map(|key| state.lru.get(&key).cloned())
             .collect::<Option<Vec<_>>>()?;
@@ -407,7 +412,7 @@ impl TileCache {
 
     /// Return an atomic snapshot of cache capacity and activity counters.
     pub fn stats(&self) -> TileCacheStats {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state();
         TileCacheStats {
             hits: state.hits,
             misses: state.misses,

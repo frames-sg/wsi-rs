@@ -1,6 +1,5 @@
 use super::prepare::prepare_jp2k_job;
 use super::Jp2kDecodeJob;
-use crate::core::types::TileRequest;
 use crate::error::WsiError;
 
 #[cfg(feature = "metal")]
@@ -13,7 +12,7 @@ pub(crate) fn decode_batch_jp2k_metal(
     }
     #[cfg(target_os = "macos")]
     if jobs.len() > 1 {
-        return super::metal_batch::decode_jobs(jobs, sessions);
+        return super::metal_batch::decode_jobs_bounded(jobs, sessions, DEVICE_WINDOW_TARGET_BYTES);
     }
     jobs.iter()
         .map(|job| {
@@ -27,7 +26,7 @@ pub(crate) fn decode_batch_jp2k_metal(
 /// full-resolution coordinates, as one batch sharing the codestream's bytes.
 #[cfg(feature = "metal")]
 pub(crate) fn decode_region_batch_jp2k_metal(
-    data: &[u8],
+    source: &super::CodestreamSource,
     regions: &[(j2k_core::Rect, u8)],
     sessions: &crate::output::metal::MetalBackendSessions,
 ) -> Vec<Result<crate::output::metal::MetalDeviceTile, WsiError>> {
@@ -35,7 +34,8 @@ pub(crate) fn decode_region_batch_jp2k_metal(
         .iter()
         .map(|&(region, reduction)| {
             super::prepare::prepare_jp2k_region_job(
-                data,
+                source.bytes(),
+                &source.grid,
                 region,
                 reduction,
                 j2k_core::BackendRequest::Metal,
@@ -43,9 +43,10 @@ pub(crate) fn decode_region_batch_jp2k_metal(
         })
         .collect::<Vec<_>>();
     #[cfg(target_os = "macos")]
-    if jobs.len() > 1 {
+    if !jobs.is_empty() && (source.prepared.is_some() || jobs.len() > 1) {
         return super::metal_batch::decode_prepared_bounded(
             jobs,
+            source.prepared.as_ref().map(|image| (image, regions)),
             sessions,
             DEVICE_WINDOW_TARGET_BYTES,
         );
@@ -63,21 +64,6 @@ pub(crate) fn decode_batch_jp2k_cuda(
     sessions: &crate::output::cuda::CudaBackendSessions,
 ) -> Vec<Result<crate::output::cuda::CudaDeviceTile, WsiError>> {
     super::cuda::decode_prepared_jobs(jobs.iter().map(prepare_jp2k_job).collect(), sessions)
-}
-
-/// Pairs device decode results with their requests in order, naming the
-/// request of the first failing tile.
-pub(crate) fn map_tile_results<T>(
-    results: Vec<Result<T, WsiError>>,
-    reqs: &[TileRequest],
-) -> Result<Vec<T>, WsiError> {
-    results
-        .into_iter()
-        .zip(reqs)
-        .map(|(result, request)| {
-            result.map_err(|error| WsiError::tile_read(request, error.to_string()))
-        })
-        .collect()
 }
 
 /// Device batch windows bound both the image count and the decoded bytes. A

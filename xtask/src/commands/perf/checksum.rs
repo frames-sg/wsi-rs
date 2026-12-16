@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use serde_json::Value;
-use wsi_rs_test_support::corpus::Tolerance;
+use wsi_rs_test_support::corpus::{is_sha256_hex, Tolerance};
 
-use super::schema::{CaptureDocument, CaptureRun};
+use super::schema::{CaptureDocument, CaptureRun, CaptureWorkload};
 #[cfg(test)]
 use super::PERF_CAPTURE_SCHEMA_VERSION;
 
@@ -42,19 +41,7 @@ struct GeometryKey {
     repeat_index: u64,
 }
 
-#[cfg(test)]
 pub(super) fn validate_worker_run(
-    run: &Value,
-    expected_engine: &str,
-    slide: &Path,
-    repeat: u32,
-) -> Result<(), String> {
-    let run = serde_json::from_value::<CaptureRun>(run.clone())
-        .map_err(|error| format!("invalid performance worker JSON: {error}"))?;
-    validate_worker_run_typed(&run, expected_engine, slide, repeat)
-}
-
-pub(super) fn validate_worker_run_typed(
     run: &CaptureRun,
     expected_engine: &str,
     slide: &Path,
@@ -94,26 +81,20 @@ pub(super) fn validate_worker_run_typed(
     Ok(())
 }
 
-pub(super) fn validate_capture_checksums(capture: &Value) -> Result<(), String> {
-    let has_runs = capture.get("runs").and_then(Value::as_array).is_some();
-    let capture = CaptureDocument::parse(capture)?;
+pub(super) fn validate_capture_checksums(capture: &CaptureDocument) -> Result<(), String> {
     if capture.schema_version < CHECKSUM_CAPTURE_SCHEMA_VERSION {
         return Ok(());
     }
-    if !has_runs {
-        return Err("capture JSON missing runs array".into());
-    }
-    capture_checksum_map(&capture)?;
-    capture_geometry_map(&capture)?;
+    capture.require_runs()?;
+    capture_checksum_map(capture)?;
+    capture_geometry_map(capture)?;
     Ok(())
 }
 
 pub(super) fn validate_cross_capture_checksums(
-    before: &Value,
-    after: &Value,
+    before: &CaptureDocument,
+    after: &CaptureDocument,
 ) -> Result<(), String> {
-    let before = CaptureDocument::parse(before)?;
-    let after = CaptureDocument::parse(after)?;
     if [before.schema_version, after.schema_version]
         .into_iter()
         .any(|version| version < CHECKSUM_CAPTURE_SCHEMA_VERSION)
@@ -123,12 +104,12 @@ pub(super) fn validate_cross_capture_checksums(
         ));
     }
     compare_maps(
-        required_cell_map(&before)?,
-        required_cell_map(&after)?,
+        required_cell_map(before)?,
+        required_cell_map(after)?,
         "required cell",
         describe_cell,
         |cell, first, second| {
-            if numerical_parity_matches(&before, &after, cell, first, second) {
+            if numerical_parity_matches(before, after, cell, first, second) {
                 return None;
             }
             Some(format!(
@@ -138,8 +119,8 @@ pub(super) fn validate_cross_capture_checksums(
         },
     )?;
     compare_maps(
-        capture_geometry_map(&before)?,
-        capture_geometry_map(&after)?,
+        capture_geometry_map(before)?,
+        capture_geometry_map(after)?,
         "geometry",
         describe_geometry_key,
         |key, _, _| {
@@ -158,12 +139,7 @@ fn numerical_parity_matches(
     first: &str,
     second: &str,
 ) -> bool {
-    if after.metadata.benchmark.library != "wsi_rs"
-        || !matches!(
-            before.metadata.benchmark.library.as_str(),
-            "openslide" | "wsi_rs"
-        )
-    {
+    if after.library() != "wsi_rs" || !matches!(before.library(), "openslide" | "wsi_rs") {
         return false;
     }
     let key = &cell.checksum;
@@ -191,8 +167,7 @@ fn numerical_parity_matches(
     if workloads.next().is_some()
         || proof.candidate_checksum_sha256 != second
         || proof.reference_checksum_sha256.is_empty()
-        || (before.metadata.benchmark.library == "openslide"
-            && proof.reference_checksum_sha256 != first)
+        || (before.library() == "openslide" && proof.reference_checksum_sha256 != first)
         || !proof.alpha_exact
         || proof.regions == 0
         || run
@@ -232,8 +207,7 @@ fn declared_pixel_tolerance(capture: &CaptureDocument, key: &ChecksumKey) -> Tol
     })
 }
 
-pub(super) fn validate_declared_capture_plan(capture: &Value) -> Result<(), String> {
-    let capture = CaptureDocument::parse(capture)?;
+pub(super) fn validate_declared_capture_plan(capture: &CaptureDocument) -> Result<(), String> {
     if capture.slide_manifest.is_empty() {
         return Err("capture JSON missing declared slide_manifest".into());
     }
@@ -276,7 +250,7 @@ pub(super) fn validate_declared_capture_plan(capture: &Value) -> Result<(), Stri
             }
         }
     }
-    let actual = capture_declared_cells(&capture)?;
+    let actual = capture_declared_cells(capture)?;
     if let Some(cell) = expected.difference(&actual).next() {
         return Err(format!("missing declared {}", describe_declared_cell(cell)));
     }
@@ -376,18 +350,7 @@ fn capture_checksum_map(
             }
         }
         for workload in &run.workloads {
-            let checksum = required(
-                workload.checksum_sha256.as_deref(),
-                "workload missing checksum_sha256",
-            )?;
-            let key = ChecksumKey {
-                slide_sha256: slide_sha256.clone(),
-                alias: run.alias().to_string(),
-                format: run.format().to_string(),
-                benchmark_group: run.benchmark_group().to_string(),
-                workload: required(Some(&workload.name), "workload missing name")?,
-                worker_count: run.worker_count(),
-            };
+            let (key, checksum) = workload_checksum(run, &slide_sha256, workload)?;
             if let Some(existing) = checksums.insert(key, checksum.clone()) {
                 if existing != checksum {
                     return Err(format!(
@@ -409,19 +372,9 @@ fn required_cell_map(capture: &CaptureDocument) -> Result<BTreeMap<RequiredCell,
             .repeat_index
             .ok_or_else(|| format!("run for {} missing repeat_index", run.slide_path))?;
         for workload in &run.workloads {
-            let checksum = required(
-                workload.checksum_sha256.as_deref(),
-                "workload missing checksum_sha256",
-            )?;
+            let (checksum_key, checksum) = workload_checksum(run, &slide_sha256, workload)?;
             let cell = RequiredCell {
-                checksum: ChecksumKey {
-                    slide_sha256: slide_sha256.clone(),
-                    alias: run.alias().to_string(),
-                    format: run.format().to_string(),
-                    benchmark_group: run.benchmark_group().to_string(),
-                    workload: required(Some(&workload.name), "workload missing name")?,
-                    worker_count: run.worker_count(),
-                },
+                checksum: checksum_key,
                 repeat_index,
             };
             if cells.insert(cell.clone(), checksum).is_some() {
@@ -430,6 +383,27 @@ fn required_cell_map(capture: &CaptureDocument) -> Result<BTreeMap<RequiredCell,
         }
     }
     Ok(cells)
+}
+
+/// The output cell one workload of `run` belongs to, and its pixel checksum.
+fn workload_checksum(
+    run: &CaptureRun,
+    slide_sha256: &str,
+    workload: &CaptureWorkload,
+) -> Result<(ChecksumKey, String), String> {
+    let checksum = required(
+        workload.checksum_sha256.as_deref(),
+        "workload missing checksum_sha256",
+    )?;
+    let key = ChecksumKey {
+        slide_sha256: slide_sha256.to_string(),
+        alias: run.alias().to_string(),
+        format: run.format().to_string(),
+        benchmark_group: run.benchmark_group().to_string(),
+        workload: required(Some(&workload.name), "workload missing name")?,
+        worker_count: run.worker_count(),
+    };
+    Ok((key, checksum))
 }
 
 fn capture_geometry_map(
@@ -529,7 +503,7 @@ fn required(value: Option<&str>, message: &str) -> Result<String, String> {
 
 fn validate_sha256(digest: Option<&str>, field: &str) -> Result<(), String> {
     let digest = digest.ok_or_else(|| format!("performance worker result missing {field}"))?;
-    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !is_sha256_hex(digest) {
         return Err(format!("performance worker result has invalid {field}"));
     }
     Ok(())

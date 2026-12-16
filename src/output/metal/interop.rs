@@ -1,5 +1,6 @@
 use super::{MetalDeviceStorage, MetalDeviceTile};
 use crate::{error::WsiError, PixelFormat};
+#[cfg(test)]
 use j2k_core::DeviceSubmission;
 use j2k_metal_support::{MetalImageLayout, ResidentMetalImage, SubmittedMetalImages};
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -137,22 +138,14 @@ pub(super) fn submit_ycbcr_images(
         .map_err(|source| support_error("metal-ycbcr", source))
 }
 
+/// Reads one resident image back as a batch of one: shared storage is copied
+/// directly and private storage through a blit on the tile's cached queue.
 pub(super) fn download_resident_rows(
     image: &ResidentMetalImage,
     row_bytes: usize,
     byte_len: usize,
     queue_slot: &OnceLock<Arc<ReadbackQueueCache>>,
 ) -> Result<Vec<u8>, WsiError> {
-    // SAFETY: the completed resident owner guarantees immutable storage for
-    // this synchronous read; only its storage mode and initialized rows are read.
-    let raw = unsafe { image.raw_buffer() };
-    if raw.storageMode() == MTLStorageMode::Shared {
-        crate::core::execution_telemetry::record(
-            crate::core::execution_telemetry::Event::ReadbackBytes,
-            byte_len,
-        );
-        return copy_completed_shared_rows(image, raw, row_bytes, byte_len);
-    }
     let queue = queue_slot.get_or_init(|| Arc::new(ReadbackQueueCache::default()));
     crate::core::batch::exactly_one(
         download_resident_batch(
@@ -242,38 +235,19 @@ fn download_staged_rows(
         encode_readback_rows(&blit, &rows[index], &buffer, base)?;
     }
     blit.endEncoding();
-    // The staging image is a byte container. Every byte is initialized by the
-    // disjoint tightly packed row spans encoded above, with no padding gaps.
-    let width = u32::try_from(byte_len)
-        .map_err(|_| WsiError::DisplayConversion("Metal staging width overflow".into()))?;
-    let layout = MetalImageLayout::new(0, (width, 1), byte_len, j2k_core::PixelFormat::Gray8)
-        .map_err(|source| support_error("metal-download-layout", source))?;
-    let inputs = staged
-        .iter()
-        .map(|&(index, _)| rows[index].image.clone())
-        .collect();
-    // SAFETY: the staging buffer is fresh and this command is its only writer;
-    // the submission retains all completed immutable source images until done.
-    let submitted = unsafe {
-        SubmittedMetalImages::from_uncommitted(&device, command, vec![(buffer, layout)], inputs)
-    }
-    .map_err(|source| support_error("metal-download-submit", source))?;
     record(Event::ReadbackSubmissions, 1);
     record(Event::ReadbackStagingBytes, byte_len);
     record(Event::MetalCompletionWaits, 1);
-    let output = crate::core::batch::exactly_one(
-        submitted
-            .wait()
-            .map_err(|source| support_error("metal-download-wait", source))?,
-        "Metal staging completion",
-    )?;
+    // The input views and staging allocation live through this synchronous blit.
+    j2k_metal_support::commit_and_wait(&command)
+        .map_err(|source| support_error("metal-download-wait", source))?;
     for &(index, offset) in staged {
         // SAFETY: command completion initialized the entire shared staging
         // buffer; the checked helper bounds each disjoint logical tile span.
         outputs[index] = Some(
             unsafe {
                 j2k_metal_support::checked_buffer_read_vec::<u8>(
-                    output.raw_buffer(),
+                    &buffer,
                     offset,
                     rows[index].byte_len,
                 )
@@ -377,14 +351,8 @@ fn copy_completed_shared_rows(
         }
         .map_err(|source| support_error("metal-download-read", source));
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(byte_len)
-        .map_err(|_| WsiError::ResourceLimit {
-            resource: "Metal host tile download",
-            requested: byte_len as u64,
-            limit: crate::output::download::MAX_DEVICE_DOWNLOAD_BYTES,
-        })?;
+    let mut bytes =
+        crate::output::download::try_reserve_download(byte_len, "Metal host tile download")?;
     for row in 0..height {
         let offset = image.byte_offset() + row * image.pitch_bytes();
         // SAFETY: the caller proved shared CPU-visible storage. Completion and

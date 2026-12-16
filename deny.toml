@@ -42,10 +42,6 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
-# First-party J2K and JXR follow their main branches; `cargo latest` takes their
-# newest commits. See SUPPLY_CHAIN.md.
-allow-git = [
-    "https://github.com/frames-sg/dicom-rs",
-    "https://github.com/frames-sg/j2k",
-    "https://github.com/frames-sg/jxr",
-]
+# The only Git dependency is the first-party dicom-rs fork. J2K and JXR come
+# from crates.io. See SUPPLY_CHAIN.md.
+allow-git = ["https://github.com/frames-sg/dicom-rs"]

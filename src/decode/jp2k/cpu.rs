@@ -5,8 +5,7 @@ use j2k_core::{BackendRequest as J2kBackendRequest, PixelFormat as J2kPixelForma
 
 use super::output::sample_buffer_from_rgb8_bytes;
 use super::prepare::{prepare_jp2k_input_and_view, PreparedJp2kJob};
-use super::Jp2kColorSpace;
-use super::Jp2kDecodeJob;
+use super::{codec_error, Jp2kColorSpace, Jp2kDecodeJob};
 use crate::core::types::CpuTile;
 use crate::decode::jp2k_backend::effective_output_colorspace;
 use crate::decode::jp2k_codestream::{
@@ -14,18 +13,20 @@ use crate::decode::jp2k_codestream::{
 };
 use crate::error::WsiError;
 
+#[cfg(test)]
 pub(crate) fn decode_jp2k_to_sample_buffer(
     data: &[u8],
     expected_width: u32,
     expected_height: u32,
     colorspace: Jp2kColorSpace,
 ) -> Result<CpuTile, WsiError> {
-    decode_jp2k_to_sample_buffer_with_backend(
+    decode_jp2k_to_sample_buffer_with_backend_and_parallelism(
         data,
         expected_width,
         expected_height,
         colorspace,
         J2kBackendRequest::Auto,
+        CpuDecodeParallelism::Auto,
     )
 }
 
@@ -42,16 +43,14 @@ pub(crate) fn decode_jp2k_region_to_sample_buffer(
     parallelism: CpuDecodeParallelism,
     colorspace: Jp2kColorSpace,
 ) -> Result<CpuTile, WsiError> {
-    let view = J2kView::parse(data).map_err(|error| WsiError::Jp2k(error.to_string()))?;
+    let view = J2kView::parse(data).map_err(codec_error)?;
     let header = codestream_header_from_view(&view)?;
     validate_component_contract(&header)?;
     let (width, height) =
-        reduced_jp2k_region_dimensions(&view.reference_grid(), region, reduction_levels)?;
-    validate_decoded_size(width, height)?;
+        decoded_region_dimensions(&view.reference_grid(), region, reduction_levels)?;
     let row_bytes = width as usize * J2kPixelFormat::Rgb8.bytes_per_pixel();
     let mut rgb = vec![0; row_bytes * height as usize];
-    let mut decoder =
-        J2kJp2kDecoder::from_view(view).map_err(|error| WsiError::Jp2k(error.to_string()))?;
+    let mut decoder = J2kJp2kDecoder::from_view(view).map_err(codec_error)?;
     decoder.set_cpu_decode_parallelism(parallelism);
     decoder
         .decode_region_scaled_pow2_into(
@@ -85,7 +84,7 @@ pub(crate) fn reduced_jp2k_dimensions(
 
 /// The reduced samples a decode of `region`, in full-resolution coordinates,
 /// covers at `reduction_levels`, as j2k decodes it.
-pub(super) fn reduced_jp2k_region_dimensions(
+fn reduced_jp2k_region_dimensions(
     grid: &J2kReferenceGrid,
     region: Rect,
     reduction_levels: u8,
@@ -100,16 +99,28 @@ pub(super) fn reduced_jp2k_region_dimensions(
         })
 }
 
+/// [`reduced_jp2k_region_dimensions`] for a region that is decoded: its output
+/// must fit the decoded-image limit.
+pub(super) fn decoded_region_dimensions(
+    grid: &J2kReferenceGrid,
+    region: Rect,
+    reduction_levels: u8,
+) -> Result<(u32, u32), WsiError> {
+    let (width, height) = reduced_jp2k_region_dimensions(grid, region, reduction_levels)?;
+    validate_decoded_size(width, height)?;
+    Ok((width, height))
+}
+
 /// The deepest reduction every component and tile of this codestream decodes.
 /// j2k reports the ladder after tile and component coding-style overrides
 /// shorten the main header's. A level whose reduced image holds no samples,
 /// which a small image at an odd reference-grid origin can reach, is not
 /// offered. The top-left reduced sample is then decoded at that depth, so a
 /// codestream whose packets cannot be read fails when it is opened.
-pub(crate) fn jp2k_decodable_reduction_levels(data: &[u8]) -> Result<u8, WsiError> {
+pub(crate) fn jp2k_decodable_reduction_levels(view: J2kView<'_>) -> Result<u8, WsiError> {
     let probe_error =
         |error: j2k::J2kError| WsiError::Jp2k(format!("j2k JP2K reduction probe failed: {error}"));
-    let mut decoder = J2kJp2kDecoder::new(data).map_err(probe_error)?;
+    let mut decoder = J2kJp2kDecoder::from_view(view).map_err(probe_error)?;
     let grid = decoder.reference_grid();
     let mut levels = decoder.max_reduction_levels().map_err(probe_error)?;
     while levels > 0 && matches!(reduced_jp2k_dimensions(&grid, levels)?, (0, _) | (_, 0)) {
@@ -145,23 +156,6 @@ pub(crate) fn jp2k_decodable_reduction_levels(data: &[u8]) -> Result<u8, WsiErro
     Ok(levels)
 }
 
-fn decode_jp2k_to_sample_buffer_with_backend(
-    data: &[u8],
-    expected_width: u32,
-    expected_height: u32,
-    colorspace: Jp2kColorSpace,
-    backend: J2kBackendRequest,
-) -> Result<CpuTile, WsiError> {
-    decode_jp2k_to_sample_buffer_with_backend_and_parallelism(
-        data,
-        expected_width,
-        expected_height,
-        colorspace,
-        backend,
-        CpuDecodeParallelism::Auto,
-    )
-}
-
 fn decode_jp2k_to_sample_buffer_with_backend_and_parallelism(
     data: &[u8],
     expected_width: u32,
@@ -172,28 +166,35 @@ fn decode_jp2k_to_sample_buffer_with_backend_and_parallelism(
 ) -> Result<CpuTile, WsiError> {
     let (prepared, view) =
         prepare_jp2k_input_and_view(data, expected_width, expected_height, colorspace, backend)?;
-    if !matches!(backend, J2kBackendRequest::Auto | J2kBackendRequest::Cpu) {
-        return Err(WsiError::Unsupported {
-            reason: "device backend not available for CPU JP2K sample-buffer decode".into(),
-        });
-    }
-    let decoder =
-        J2kJp2kDecoder::from_view(view).map_err(|error| WsiError::Jp2k(error.to_string()))?;
+    require_cpu_backend(backend)?;
+    let decoder = J2kJp2kDecoder::from_view(view).map_err(codec_error)?;
     decode_with_decoder(&prepared, parallelism, decoder)
+}
+
+/// Whether the CPU decoder serves `backend`.
+pub(super) fn is_cpu_backend(backend: J2kBackendRequest) -> bool {
+    match backend {
+        J2kBackendRequest::Auto | J2kBackendRequest::Cpu => true,
+        J2kBackendRequest::Metal | J2kBackendRequest::Cuda => false,
+    }
+}
+
+fn require_cpu_backend(backend: J2kBackendRequest) -> Result<(), WsiError> {
+    if is_cpu_backend(backend) {
+        return Ok(());
+    }
+    Err(WsiError::Unsupported {
+        reason: "device backend not available for CPU JP2K sample-buffer decode".into(),
+    })
 }
 
 pub(super) fn decode_prepared_jp2k_job(
     prepared: &PreparedJp2kJob<'_>,
     parallelism: CpuDecodeParallelism,
 ) -> Result<CpuTile, WsiError> {
-    match prepared.backend {
-        J2kBackendRequest::Auto | J2kBackendRequest::Cpu => {
-            decode_jp2k_to_sample_buffer_cpu(prepared, parallelism)
-        }
-        J2kBackendRequest::Metal | J2kBackendRequest::Cuda => Err(WsiError::Unsupported {
-            reason: "device backend not available for CPU JP2K sample-buffer decode".into(),
-        }),
-    }
+    require_cpu_backend(prepared.backend)?;
+    let decoder = J2kJp2kDecoder::new(prepared.input).map_err(codec_error)?;
+    decode_with_decoder(prepared, parallelism, decoder)
 }
 
 pub(super) fn decode_one_jp2k_job_with_parallelism(
@@ -204,27 +205,10 @@ pub(super) fn decode_one_jp2k_job_with_parallelism(
         job.data.as_ref(),
         job.expected_width,
         job.expected_height,
-        if job.rgb_color_space {
-            Jp2kColorSpace::Rgb
-        } else {
-            Jp2kColorSpace::YCbCr
-        },
+        job.color_space(),
         job.backend,
         parallelism,
     )
-    .map_err(|err| WsiError::Codec {
-        codec: "j2k",
-        source: Box::new(err),
-    })
-}
-
-fn decode_jp2k_to_sample_buffer_cpu(
-    prepared: &PreparedJp2kJob<'_>,
-    parallelism: CpuDecodeParallelism,
-) -> Result<CpuTile, WsiError> {
-    let decoder =
-        J2kJp2kDecoder::new(prepared.input).map_err(|err| WsiError::Jp2k(err.to_string()))?;
-    decode_with_decoder(prepared, parallelism, decoder)
 }
 
 fn decode_with_decoder(
@@ -239,12 +223,5 @@ fn decode_with_decoder(
         .decode_into(&mut rgb, prepared.row_bytes, J2kPixelFormat::Rgb8)
         .map_err(|err| WsiError::Jp2k(format!("j2k JP2K decode failed: {err}")))?;
 
-    sample_buffer_from_rgb8_bytes(
-        rgb,
-        prepared.decoded_width,
-        prepared.decoded_height,
-        prepared.expected_width,
-        prepared.expected_height,
-        prepared.output_colorspace,
-    )
+    prepared.cpu_tile(rgb)
 }

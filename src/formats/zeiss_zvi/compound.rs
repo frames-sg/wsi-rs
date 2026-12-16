@@ -63,42 +63,29 @@ pub(super) fn read_stream_prefix_with_budget(
         requested,
         limit: budget.limits().metadata_value_bytes(),
     })?;
-    let mut data = Vec::new();
-    data.try_reserve_exact(requested_usize)
-        .map_err(|_| WsiError::ResourceLimit {
-            resource: label,
-            requested,
-            limit: budget.limits().metadata_value_bytes(),
-        })?;
+    let mut data = reserved_vec(
+        requested_usize,
+        label,
+        requested,
+        budget.limits().metadata_value_bytes(),
+    )?;
     data.resize(requested_usize, 0);
     stream.read_exact(&mut data)?;
     Ok(data)
 }
 
+/// Reads a whole metadata stream and charges it to the open budget.
 pub(super) fn read_stream_bounded_with_budget(
     compound: &mut CompoundFile<File>,
     path: &str,
     structural_limit: u64,
     label: &str,
     budget: &OpenBudget,
-    retain_metadata: bool,
 ) -> Result<Vec<u8>, WsiError> {
     let limit = structural_limit.min(budget.limits().metadata_value_bytes());
-    let mut stream = compound.open_stream(path)?;
-    let declared_len = stream.seek(std::io::SeekFrom::End(0))?;
-    stream.seek(std::io::SeekFrom::Start(0))?;
-    if declared_len > limit {
-        return Err(WsiError::ResourceLimit {
-            resource: "individual metadata value",
-            requested: declared_len,
-            limit,
-        });
-    }
-    if retain_metadata {
-        budget.retain_metadata(declared_len)?;
-    } else {
-        budget.check_metadata_value(declared_len)?;
-    }
+    let (stream, declared_len) =
+        open_stream_within(compound, path, limit, "individual metadata value")?;
+    budget.retain_metadata(declared_len)?;
     Ok(crate::core::limits::read_to_end_bounded(
         stream, limit, label,
     )?)
@@ -111,17 +98,23 @@ pub(super) fn read_stream_declared_bounded(
     label: &str,
     resource: &'static str,
 ) -> Result<Vec<u8>, WsiError> {
-    let mut stream = compound.open_stream(path)?;
-    let declared_len = stream.seek(std::io::SeekFrom::End(0))?;
-    stream.seek(std::io::SeekFrom::Start(0))?;
-    if declared_len > limit {
-        return Err(WsiError::ResourceLimit {
-            resource,
-            requested: declared_len,
-            limit,
-        });
-    }
+    let (stream, _) = open_stream_within(compound, path, limit, resource)?;
     Ok(crate::core::limits::read_to_end_bounded(
         stream, limit, label,
     )?)
+}
+
+/// Opens the stream at `path` at its start and returns it with its declared
+/// length, refusing a stream longer than `limit`.
+fn open_stream_within(
+    compound: &mut CompoundFile<File>,
+    path: &str,
+    limit: u64,
+    resource: &'static str,
+) -> Result<(cfb::Stream<File>, u64), WsiError> {
+    let mut stream = compound.open_stream(path)?;
+    let declared_len = stream.seek(std::io::SeekFrom::End(0))?;
+    stream.seek(std::io::SeekFrom::Start(0))?;
+    ensure_within(resource, declared_len, limit)?;
+    Ok((stream, declared_len))
 }

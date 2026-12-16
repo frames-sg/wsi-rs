@@ -27,6 +27,41 @@ fn checked_product_rejects_overflow_and_limit() {
 }
 
 #[test]
+fn entry_bytes_counts_whole_entries_and_saturates() {
+    assert_eq!(entry_bytes::<(u64, u64)>(3_usize), 48);
+    assert_eq!(entry_bytes::<u32>(5_u32), 20);
+    assert_eq!(entry_bytes::<u16>(7_u64), 14);
+    assert_eq!(entry_bytes::<()>(usize::MAX), 0);
+    assert_eq!(entry_bytes::<u8>(u64::MAX), u64::MAX);
+    assert_eq!(entry_bytes::<u16>(u64::MAX), u64::MAX);
+    assert_eq!(entry_bytes::<u16>(u64::MAX / 2 + 1), u64::MAX);
+}
+
+#[test]
+fn reservations_are_empty_and_report_failure_with_the_callers_limit() {
+    let items = reserved_vec::<u16>(12, "index", 24, 100).unwrap();
+    assert!(items.is_empty() && items.capacity() >= 12);
+    let entries = reserved_map::<u32, u64>(12, "index", 24, 100).unwrap();
+    assert!(entries.is_empty() && entries.capacity() >= 12);
+    assert!(reserved_vec::<u16>(0, "index", 0, 100).unwrap().is_empty());
+
+    let failures = [
+        reserved_vec::<u16>(usize::MAX, "index", 24, 100).map(drop),
+        reserved_map::<u32, u64>(usize::MAX, "index", 24, 100).map(drop),
+    ];
+    for failure in failures {
+        assert!(matches!(
+            failure,
+            Err(WsiError::ResourceLimit {
+                resource: "index",
+                requested: 24,
+                limit: 100,
+            })
+        ));
+    }
+}
+
+#[test]
 fn bounded_read_rejects_one_byte_over_limit() {
     assert_eq!(
         read_to_end_bounded(&b"1234"[..], 4, "input").unwrap(),

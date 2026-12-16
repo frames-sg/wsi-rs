@@ -300,11 +300,16 @@ impl DicomLevel {
         self.parts[0].bit_depth
     }
 
-    pub(super) fn image_for_tile(&self, col: u32, row: u32) -> Option<Arc<DicomImage>> {
+    /// The part that stores the tile at `col`, `row`, and the tile's frame
+    /// in that part.
+    pub(super) fn frame_for_tile(&self, col: u32, row: u32) -> Option<(&Arc<DicomImage>, u32)> {
         self.parts
             .iter()
-            .find(|image| image.frame_index(col, row).is_some())
-            .cloned()
+            .find_map(|image| Some((image, image.frame_index(col, row)?)))
+    }
+
+    fn image_for_tile(&self, col: u32, row: u32) -> Option<&Arc<DicomImage>> {
+        self.frame_for_tile(col, row).map(|(image, _)| image)
     }
 
     /// The column and row of `req` in this level's grid, or a `TileRead`
@@ -360,13 +365,10 @@ impl DicomLevel {
     ) -> Result<RawCompressedTile, WsiError> {
         let (col_u32, row_u32) =
             checked_dicom_tile_coordinates(col, row, level, self.tiles_across, self.tiles_down)?;
-        for image in &self.parts {
-            if image.frame_index(col_u32, row_u32).is_some() {
-                return image.read_raw_compressed_tile(col, row, level);
-            }
+        match self.image_for_tile(col_u32, row_u32) {
+            Some(image) => image.read_raw_compressed_tile(col, row, level),
+            None => Err(sparse_missing_raw_tile_error(col, row, level)),
         }
-
-        Err(sparse_missing_raw_tile_error(col, row, level))
     }
 
     /// Where the tile's frame is stored, in the part that holds it. Tiles

@@ -14,10 +14,16 @@ use crate::formats::tiff_family::container::{tags, TiffContainer};
 use crate::formats::tiff_family::error::{IfdId, TiffParseError};
 use crate::properties::Properties;
 
+// `generic/tests.rs` checks the compression tag mapping through this module.
+#[cfg(test)]
+use super::common::compression_from_tag;
 use super::common::{
-    add_tiff_resolution_properties, averaged_downsample, compression_from_tag, level_area,
-    regular_tiff_level, tiled_ifd_descriptor, ResolutionStyle, SingleSceneTiffLayout,
-    TiledIfdDescriptor,
+    add_tiff_resolution_properties, level_area, regular_tiff_level, tiled_ifd_descriptor,
+    ResolutionStyle, SingleSceneTiffLayout, TiledIfdDescriptor,
+};
+use super::ifd::{
+    compression_or_none, is_tiled, jpeg_tables, lenient_stripped_source, nonzero_dimensions,
+    regular_pyramid, saturating_dimensions, strip_tables,
 };
 use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
 

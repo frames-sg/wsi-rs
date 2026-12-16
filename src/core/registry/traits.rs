@@ -117,6 +117,14 @@ impl<'a> SlideReadContext<'a> {
 /// ```
 pub trait SlideReader: Send + Sync {
     fn dataset(&self) -> &Dataset;
+    /// Every file whose bytes contributed to this opened dataset.
+    ///
+    /// Cache builders use this to invalidate derived data when a companion
+    /// file changes. Single-file readers may keep the default because the
+    /// caller always includes the entry path itself.
+    fn source_dependencies(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
     fn tile_codec_kind(&self, _req: &TileRequest) -> TileCodecKind {
         TileCodecKind::Other
     }
@@ -364,6 +372,10 @@ macro_rules! forward_slide_reader_methods {
     ($inner:ident) => {
         fn dataset(&self) -> &$crate::core::types::Dataset {
             self.$inner.dataset()
+        }
+
+        fn source_dependencies(&self) -> Vec<std::path::PathBuf> {
+            self.$inner.source_dependencies()
         }
 
         fn tile_codec_kind(

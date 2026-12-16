@@ -107,13 +107,9 @@ pub(super) fn blit_premultiplied_rgba_in_bands(
             "RGBA composition requires Pixman-placed output".into(),
         ));
     };
-    let start_x = x.floor().max(0.0) as usize;
-    let start_y = y.floor().max(0.0) as usize;
-    let end_x = (x + f64::from(tile.width)).ceil().min(shape.width as f64) as usize;
-    let end_y = (y + f64::from(tile.height)).ceil().min(shape.height as f64) as usize;
-    if start_x >= end_x || start_y >= end_y {
+    let Some(((start_x, start_y), (end_x, end_y))) = fractional_clip((x, y), tile, shape) else {
         return Ok(());
-    }
+    };
     let mut band_hit = hit.clone();
     // Preserve the complete paint's filter selection when clipping to bands.
     band_hit.cairo_rgb24 &= opaque_clip_covers_taps(
@@ -229,6 +225,28 @@ fn premultiply_rgba_source(rgba: &[u8], color: &mut Vec<u8>, coverage: &mut Vec<
     }
 }
 
+/// Output pixels `[start, end)` that bilinear sampling of `tile` placed at
+/// fractional `dest` can reach, or `None` when the tile misses the output.
+fn fractional_clip(
+    dest: (f64, f64),
+    tile: &CpuTile,
+    shape: CompositionShape,
+) -> Option<((usize, usize), (usize, usize))> {
+    let start = (
+        dest.0.floor().max(0.0) as usize,
+        dest.1.floor().max(0.0) as usize,
+    );
+    let end = (
+        (dest.0 + f64::from(tile.width))
+            .ceil()
+            .min(shape.width as f64) as usize,
+        (dest.1 + f64::from(tile.height))
+            .ceil()
+            .min(shape.height as f64) as usize,
+    );
+    (start.0 < end.0 && start.1 < end.1).then_some((start, end))
+}
+
 /// Whether a source placed at `dest` keeps every bilinear tap of the clipped
 /// paint area `[start, end)` inside the tile. Pixman then reduces SATURATE to
 /// OVER_REVERSE for an opaque source and selects its narrow 7-bit filter.
@@ -247,12 +265,19 @@ fn opaque_clip_covers_taps(
 pub(super) fn unpremultiply_rgba(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = u16::from(pixel[3]);
-        if alpha == 0 {
-            pixel.fill(0);
-        } else if alpha < 255 {
-            for channel in &mut pixel[..3] {
-                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
+        unpremultiply_pixel(&mut pixel[..3], alpha);
+    }
+}
+
+/// Converts one pixel's premultiplied `channels` to straight alpha, rounding
+/// to nearest. Zero `alpha` clears them; 255 and above leaves them unchanged.
+#[inline]
+fn unpremultiply_pixel(channels: &mut [u8], alpha: u16) {
+    if alpha == 0 {
+        channels.fill(0);
+    } else if alpha < 255 {
+        for channel in channels {
+            *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
         }
     }
 }
@@ -305,17 +330,10 @@ fn blit_fractional<const PIXMAN: bool, const ALPHA: bool>(
         blit_integral_saturating(out, alpha, tile_data, tile, dest, shape);
         return;
     }
-    let start_x = raster_dest.0.floor().max(0.0) as usize;
-    let start_y = raster_dest.1.floor().max(0.0) as usize;
-    let end_x = (raster_dest.0 + tile_width as f64)
-        .ceil()
-        .min(shape.width as f64) as usize;
-    let end_y = (raster_dest.1 + tile_height as f64)
-        .ceil()
-        .min(shape.height as f64) as usize;
-    if start_x >= end_x || start_y >= end_y {
+    let Some(((start_x, start_y), (end_x, end_y))) = fractional_clip(raster_dest, tile, shape)
+    else {
         return;
-    }
+    };
     let channels = shape.channels;
     let out_row_stride = shape.width * channels;
     let tile_row_stride = tile_width as usize * channels;
@@ -733,14 +751,7 @@ pub(super) fn pixman_bilinear_interpolate(values: [f32; 4], weights: [f32; 4]) -
 
 pub(super) fn unpremultiply_u8(pixels: &mut [u8], alpha: &[f32], channels: usize) {
     for (pixel, &alpha) in pixels.chunks_exact_mut(channels).zip(alpha) {
-        let alpha = (alpha * 255.0).round() as u16;
-        if alpha == 0 {
-            pixel.fill(0);
-        } else if alpha < 255 {
-            for channel in pixel {
-                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
-        }
+        unpremultiply_pixel(pixel, (alpha * 255.0).round() as u16);
     }
 }
 
@@ -767,15 +778,8 @@ pub(super) fn unpremultiplied_rgba_u8(premultiplied: &[u8], alpha: &[f32]) -> Ve
         .zip(alpha)
     {
         target[3] = contract_pixman_unorm8(coverage);
-        match (coverage * 255.0).round() as u16 {
-            0 => {}
-            alpha @ 1..=254 => {
-                for (target, &channel) in target[..3].iter_mut().zip(source) {
-                    *target = ((u16::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-                }
-            }
-            _ => target[..3].copy_from_slice(source),
-        }
+        target[..3].copy_from_slice(source);
+        unpremultiply_pixel(&mut target[..3], (coverage * 255.0).round() as u16);
     }
     rgba
 }

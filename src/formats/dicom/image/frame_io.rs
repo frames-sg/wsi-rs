@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
+use crate::core::cache::PrivateCache;
 use crate::core::read_control::check_cancelled_opt;
 use crate::error::WsiError;
 
@@ -62,14 +63,7 @@ impl DicomImage {
             return Err(not_encapsulated_error(level, col, row));
         }
         if cache_result {
-            if let Some(bytes) = self
-                .frame_store
-                .compressed_frame_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&frame_index)
-                .cloned()
-            {
+            if let Some(bytes) = self.compressed_frame_cache().get(&frame_index).cloned() {
                 return Ok(bytes);
             }
         }
@@ -86,17 +80,24 @@ impl DicomImage {
             &encapsulated_frames.fragments[frame_range],
         )?);
         if cache_result {
-            self.frame_store
-                .compressed_frame_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put(
-                    frame_index,
-                    bytes.clone(),
-                    u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                );
+            self.cache_compressed_frame(frame_index, &bytes);
         }
         Ok(bytes)
+    }
+
+    fn compressed_frame_cache(&self) -> MutexGuard<'_, PrivateCache<u32, Arc<Vec<u8>>>> {
+        self.frame_store
+            .compressed_frame_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cache_compressed_frame(&self, frame_index: u32, bytes: &Arc<Vec<u8>>) {
+        self.compressed_frame_cache().put(
+            frame_index,
+            bytes.clone(),
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        );
     }
 
     pub(in super::super) fn extract_encapsulated_frames_controlled(
@@ -116,28 +117,22 @@ impl DicomImage {
 
         let mut missing = Vec::new();
         let mut seen = HashSet::with_capacity(frame_indices.len());
-        if cache_result {
-            let mut cache = self
-                .frame_store
-                .compressed_frame_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+        {
+            // One lock covers every lookup; it is released before any read.
+            let mut cache = cache_result.then(|| self.compressed_frame_cache());
             for &frame_index in frame_indices {
                 check_cancelled_opt(control)?;
                 if !seen.insert(frame_index) {
                     continue;
                 }
-                if let Some(bytes) = cache.get(&frame_index).cloned() {
-                    results.insert(frame_index, bytes);
-                } else {
-                    missing.push(frame_index);
-                }
-            }
-        } else {
-            for &frame_index in frame_indices {
-                check_cancelled_opt(control)?;
-                if seen.insert(frame_index) {
-                    missing.push(frame_index);
+                let cached = cache
+                    .as_mut()
+                    .and_then(|cache| cache.get(&frame_index).cloned());
+                match cached {
+                    Some(bytes) => {
+                        results.insert(frame_index, bytes);
+                    }
+                    None => missing.push(frame_index),
                 }
             }
         }
@@ -184,15 +179,7 @@ impl DicomImage {
             )? {
                 let bytes = Arc::new(bytes);
                 if cache_result {
-                    self.frame_store
-                        .compressed_frame_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .put(
-                            frame_index,
-                            bytes.clone(),
-                            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                        );
+                    self.cache_compressed_frame(frame_index, &bytes);
                 }
                 results.insert(frame_index, bytes);
             }
@@ -242,11 +229,7 @@ impl DicomImage {
             let start = fragments.iter().map(|fragment| fragment.item_offset).min();
             let end = fragments
                 .iter()
-                .map(|fragment| {
-                    fragment
-                        .payload_offset
-                        .saturating_add(u64::from(fragment.len))
-                })
+                .map(|fragment| fragment.payload_end().unwrap_or(u64::MAX))
                 .max();
             if let (Some(start), Some(end)) = (start, end) {
                 spans.push(DicomFrameReadSpan {
@@ -300,25 +283,21 @@ impl DicomImage {
         &self,
         control: Option<&crate::ReadControl>,
     ) -> Result<Arc<DicomEncapsulatedFrames>, WsiError> {
-        let Some(control) = control else {
-            return self.ensure_encapsulated_frames_with_builder(None, || {
-                scan_encapsulated_frames_controlled(
-                    &self.frame_store.path,
-                    &self.transfer_syntax_uid,
-                    self.number_of_frames,
-                    None,
-                )
-            });
-        };
-
-        let (deferred_control, deferred_diagnostics) = control.defer_diagnostics();
-        let result = self.ensure_encapsulated_frames_with_builder(Some(&deferred_control), || {
+        let scan = |control: Option<&crate::ReadControl>| {
             scan_encapsulated_frames_controlled(
                 &self.frame_store.path,
                 &self.transfer_syntax_uid,
                 self.number_of_frames,
-                Some(&deferred_control),
+                control,
             )
+        };
+        let Some(control) = control else {
+            return self.ensure_encapsulated_frames_with_builder(None, || scan(None));
+        };
+
+        let (deferred_control, deferred_diagnostics) = control.defer_diagnostics();
+        let result = self.ensure_encapsulated_frames_with_builder(Some(&deferred_control), || {
+            scan(Some(&deferred_control))
         });
         if result.is_ok() {
             deferred_diagnostics.flush();

@@ -1,5 +1,5 @@
 mod directory;
-mod format;
+pub(super) mod format;
 mod metadata;
 mod model;
 mod parser;
@@ -92,32 +92,27 @@ impl CziContainer {
     }
 
     pub(super) fn read_subblock(&mut self, index: usize) -> Result<RawSubBlock, WsiError> {
-        let info = self.subblocks.get(index).cloned().ok_or_else(|| {
-            WsiError::DisplayConversion(format!(
-                "CZI subblock index {index} exceeds count {}",
-                self.subblocks.len()
-            ))
-        })?;
-        payload::read_raw_subblock(&mut self.reader, self.file_len, &info)
+        let info = directory_entry(&self.subblocks, index, "subblock")?;
+        payload::read_raw_subblock(&mut self.reader, self.file_len, info)
     }
 
     pub(super) fn subblock_data_size(&mut self, index: usize) -> Result<u64, WsiError> {
-        let info = self.subblocks.get(index).cloned().ok_or_else(|| {
-            WsiError::DisplayConversion(format!(
-                "CZI subblock index {index} exceeds count {}",
-                self.subblocks.len()
-            ))
-        })?;
-        payload::read_subblock_data_size(&mut self.reader, self.file_len, &info)
+        let info = directory_entry(&self.subblocks, index, "subblock")?;
+        payload::read_subblock_data_size(&mut self.reader, self.file_len, info)
     }
 
     pub(super) fn read_attachment(&mut self, index: usize) -> Result<AttachmentBlob, WsiError> {
-        let info = self.attachments.get(index).cloned().ok_or_else(|| {
-            WsiError::DisplayConversion(format!(
-                "CZI attachment index {index} exceeds count {}",
-                self.attachments.len()
-            ))
-        })?;
-        payload::read_attachment_blob(&mut self.reader, self.file_len, &info)
+        let info = directory_entry(&self.attachments, index, "attachment")?;
+        payload::read_attachment_blob(&mut self.reader, self.file_len, info)
     }
+}
+
+/// Entry `index` of the `kind` directory.
+fn directory_entry<'a, T>(entries: &'a [T], index: usize, kind: &str) -> Result<&'a T, WsiError> {
+    entries.get(index).ok_or_else(|| {
+        WsiError::DisplayConversion(format!(
+            "CZI {kind} index {index} exceeds count {}",
+            entries.len()
+        ))
+    })
 }

@@ -54,12 +54,20 @@ impl<'a, T: SlideReader + ?Sized> RegionTileResolver<'a, T> {
         )
     }
 
-    pub(super) fn resolve_hits(&self, hits: &[TileHit]) -> Result<Vec<Arc<CpuTile>>, WsiError> {
+    /// Resolves `hits` in order: one tile on its own, several as a batch.
+    pub(super) fn resolve(&self, hits: &[TileHit]) -> Result<Vec<Arc<CpuTile>>, WsiError> {
+        match hits {
+            [hit] => Ok(vec![self.resolve_one(hit.col, hit.row)?]),
+            _ => self.resolve_hits(hits),
+        }
+    }
+
+    fn resolve_hits(&self, hits: &[TileHit]) -> Result<Vec<Arc<CpuTile>>, WsiError> {
         let mut tiles = vec![None; hits.len()];
         let mut missed_slots = Vec::new();
         let mut missed_keys = Vec::new();
         let mut missed_reqs = Vec::new();
-        let mut producers = Vec::new();
+        let mut claims = Vec::new();
         let mut pending = Vec::new();
         let mut cache_hits = 0usize;
         let mut cache_misses = 0usize;
@@ -83,10 +91,7 @@ impl<'a, T: SlideReader + ?Sized> RegionTileResolver<'a, T> {
                 TileClaim::Ready(tile) => tiles[slot] = Some(tile),
                 TileClaim::Waiter(flight) => pending.push((slot, req, flight)),
                 claim => {
-                    producers.push(match claim {
-                        TileClaim::Producer(p) => Some(p),
-                        _ => None,
-                    });
+                    claims.push(claim);
                     missed_slots.push(slot);
                     missed_keys.push(key);
                     missed_reqs.push(req);
@@ -117,19 +122,17 @@ impl<'a, T: SlideReader + ?Sized> RegionTileResolver<'a, T> {
                 });
             }
 
-            for (((slot, key), tile), producer) in missed_slots
+            for (((slot, key), tile), claim) in missed_slots
                 .into_iter()
                 .zip(missed_keys)
                 .zip(decoded)
-                .zip(producers)
+                .zip(claims)
             {
                 let arc_tile = Arc::new(tile);
                 if let Some(cache) = self.cache {
                     cache.put(key, arc_tile.clone());
                 }
-                if let Some(producer) = producer {
-                    producer.complete(arc_tile.clone());
-                }
+                claim.complete(&arc_tile);
                 tiles[slot] = Some(arc_tile);
             }
         }
@@ -188,23 +191,14 @@ pub(super) fn resolve_tile_miss<T: SlideReader + ?Sized>(
     let claim = cache
         .map(|cache| cache.claim_miss(&key))
         .unwrap_or(TileClaim::Uncoalesced);
-    let producer = match claim {
-        TileClaim::Ready(tile) => return Ok(tile),
-        TileClaim::Waiter(flight) => {
-            if let Some(tile) = flight.wait() {
-                return Ok(tile);
-            }
-            None
-        }
-        TileClaim::Producer(producer) => Some(producer),
-        TileClaim::Uncoalesced => None,
+    let claim = match claim.settle() {
+        Ok(tile) => return Ok(tile),
+        Err(claim) => claim,
     };
     let tile = Arc::new(source.read_tile_cpu(req)?);
     if let Some(cache) = cache {
         cache.put(key, tile.clone());
     }
-    if let Some(producer) = producer {
-        producer.complete(tile.clone());
-    }
+    claim.complete(&tile);
     Ok(tile)
 }

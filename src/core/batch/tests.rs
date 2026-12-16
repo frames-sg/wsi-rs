@@ -23,6 +23,40 @@ fn exactly_one_accepts_one_and_rejects_other_cardinalities() {
     }
 }
 
+#[test]
+fn tile_results_keep_request_order_and_name_the_first_failing_request() {
+    let reqs = [
+        TileRequest::new(0, 0, 2, 0, 0),
+        TileRequest::new(0, 0, 2, 5, 6),
+        TileRequest::new(0, 0, 2, 7, 8),
+    ];
+    assert_eq!(
+        map_tile_results(vec![Ok(1), Ok(2), Ok(3)], &reqs).expect("every tile decoded"),
+        [1, 2, 3]
+    );
+
+    let failed = map_tile_results(
+        vec![
+            Ok(1),
+            Err(WsiError::Jpeg("first".into())),
+            Err(WsiError::Jpeg("second".into())),
+        ],
+        &reqs,
+    );
+    assert!(
+        matches!(
+            &failed,
+            Err(WsiError::TileRead {
+                col: 5,
+                row: 6,
+                level: 2,
+                reason,
+            }) if reason == "JPEG decode error: first"
+        ),
+        "got: {failed:?}"
+    );
+}
+
 fn square(value: &u64) -> u64 {
     value * value
 }

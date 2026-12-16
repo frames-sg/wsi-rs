@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct LevelInfo {
     pub width: u64,
     pub height: u64,
@@ -41,6 +41,15 @@ pub struct Workload {
     pub name: &'static str,
     pub warmup: bool,
     pub reads: Vec<ReadSpec>,
+}
+
+/// A read clamped to a level's workload extent, and how far its origin can
+/// move along each axis without leaving that extent.
+struct ReadWindow {
+    width: u32,
+    height: u32,
+    x_extent: u64,
+    y_extent: u64,
 }
 
 const CACHE_PRESSURE_READ_COUNT: usize = 1_025;
@@ -186,30 +195,48 @@ impl WorkloadPlan {
         ]
     }
 
-    fn centered(&self, level_index: usize, desired_side: u32) -> ReadSpec {
+    /// A square read of `desired_side`, clamped to the level's workload extent.
+    fn read_window(&self, level_index: usize, desired_side: u32) -> ReadWindow {
         let level = self.workload_extent(level_index);
         let width = u64::from(desired_side).min(level.width) as u32;
         let height = u64::from(desired_side).min(level.height) as u32;
-        let x = (level.width - u64::from(width)) / 2;
-        let y = (level.height - u64::from(height)) / 2;
-        self.read_spec(level_index, x, y, width, height)
+        ReadWindow {
+            width,
+            height,
+            x_extent: level.width - u64::from(width),
+            y_extent: level.height - u64::from(height),
+        }
+    }
+
+    fn centered(&self, level_index: usize, desired_side: u32) -> ReadSpec {
+        let window = self.read_window(level_index, desired_side);
+        self.read_spec(
+            level_index,
+            window.x_extent / 2,
+            window.y_extent / 2,
+            window.width,
+            window.height,
+        )
     }
 
     fn focused(&self, level_index: usize, desired_side: u32) -> ReadSpec {
-        let level = self.workload_extent(level_index);
-        let width = u64::from(desired_side).min(level.width) as u32;
-        let height = u64::from(desired_side).min(level.height) as u32;
-        let x = (level.width - u64::from(width)) / 4;
-        let y = (level.height - u64::from(height)) / 4;
-        self.read_spec(level_index, x, y, width, height)
+        let window = self.read_window(level_index, desired_side);
+        self.read_spec(
+            level_index,
+            window.x_extent / 4,
+            window.y_extent / 4,
+            window.width,
+            window.height,
+        )
     }
 
     fn pan_trace(&self, level_index: usize, desired_side: u32, count: usize) -> Vec<ReadSpec> {
-        let level = self.workload_extent(level_index);
-        let width = u64::from(desired_side).min(level.width) as u32;
-        let height = u64::from(desired_side).min(level.height) as u32;
-        let x_extent = level.width - u64::from(width);
-        let y_extent = level.height - u64::from(height);
+        let ReadWindow {
+            width,
+            height,
+            x_extent,
+            y_extent,
+        } = self.read_window(level_index, desired_side);
         let denominator = count.saturating_sub(1).max(1) as u128;
 
         (0..count)
@@ -223,11 +250,12 @@ impl WorkloadPlan {
     }
 
     fn revisit_points(&self, level_index: usize, desired_side: u32) -> [ReadSpec; 4] {
-        let level = self.workload_extent(level_index);
-        let width = u64::from(desired_side).min(level.width) as u32;
-        let height = u64::from(desired_side).min(level.height) as u32;
-        let x_extent = level.width - u64::from(width);
-        let y_extent = level.height - u64::from(height);
+        let ReadWindow {
+            width,
+            height,
+            x_extent,
+            y_extent,
+        } = self.read_window(level_index, desired_side);
         [
             self.read_spec(level_index, x_extent / 4, y_extent / 4, width, height),
             self.read_spec(
@@ -255,11 +283,14 @@ impl WorkloadPlan {
     }
 
     fn cache_pressure(&self, level_index: usize, desired_side: u32, count: usize) -> Vec<ReadSpec> {
-        let level = self.workload_extent(level_index);
-        let width = u64::from(desired_side).min(level.width) as u32;
-        let height = u64::from(desired_side).min(level.height) as u32;
-        let columns = (level.width - u64::from(width)) / u64::from(width) + 1;
-        let rows = (level.height - u64::from(height)) / u64::from(height) + 1;
+        let ReadWindow {
+            width,
+            height,
+            x_extent,
+            y_extent,
+        } = self.read_window(level_index, desired_side);
+        let columns = x_extent / u64::from(width) + 1;
+        let rows = y_extent / u64::from(height) + 1;
         let unique_slots = columns.saturating_mul(rows).max(1);
 
         (0..count)

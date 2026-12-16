@@ -114,3 +114,17 @@ fn codec_supported_multitile_codestream_is_read_without_a_second_codec_policy() 
         .expect("j2k-supported tiled input");
     assert_eq!(decoded.data.as_u8(), Some(pixels.as_slice()));
 }
+
+/// Raw codestream reads size the codec's batch from the pool that invoked
+/// them, not from the machine's core count.
+#[test]
+fn raw_codestream_batches_take_their_worker_count_from_the_invoking_pool() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+
+    let workers = pool.install(|| super::super::source::options().workers);
+
+    assert_eq!(workers, std::num::NonZeroUsize::new(2));
+}

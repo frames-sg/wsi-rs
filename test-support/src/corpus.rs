@@ -112,13 +112,9 @@ pub struct CorpusEntry {
 
 impl CorpusEntry {
     pub fn must_decode_level(&self, level: u32) -> bool {
-        self.must_decode.iter().any(|item| {
-            item == "base" && level == 0
-                || item
-                    .strip_prefix("level")
-                    .and_then(|number| number.parse::<u32>().ok())
-                    == Some(level)
-        })
+        self.must_decode
+            .iter()
+            .any(|item| item == "base" && level == 0 || numbered_level(item) == Some(level))
     }
 
     pub fn openslide_must_decode_level(&self, level: u32) -> bool {
@@ -142,9 +138,7 @@ impl CorpusEntry {
                 "base" => Some(0),
                 "reduced" => (level_count > 1).then_some(1),
                 "highest" => Some(level_count - 1),
-                value => value
-                    .strip_prefix("level")
-                    .and_then(|number| number.parse::<u32>().ok()),
+                value => numbered_level(value),
             };
             if let Some(level) = level {
                 if level >= level_count {
@@ -196,6 +190,11 @@ impl CorpusEntry {
             format!("{}/{}", self.format, codecs.join("+"))
         }
     }
+}
+
+/// The level a `levelN` requirement names.
+fn numbered_level(requirement: &str) -> Option<u32> {
+    requirement.strip_prefix("level")?.parse().ok()
 }
 
 fn is_level_requirement(value: &str) -> bool {
@@ -272,7 +271,7 @@ pub fn validate_release_coverage(manifest: &CorpusManifest) -> Result<(), String
                 "{prefix}: source, license, citation, and sha256 are required"
             ));
         }
-        if slide.sha256.len() != 64 || !slide.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !is_sha256_hex(&slide.sha256) {
             failures.push(format!(
                 "{prefix}: sha256 must be 64 hexadecimal characters"
             ));
@@ -434,6 +433,11 @@ pub fn verify_entry_sha256(entry: &CorpusEntry, resolved: &Path) -> Result<(), S
     }
 }
 
+/// Whether `digest` is a SHA-256 written as 64 hexadecimal characters.
+pub fn is_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// The lower-case hexadecimal SHA-256 of a file's contents.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let file = File::open(path)
@@ -462,13 +466,16 @@ fn url_names_zip(entry: &CorpusEntry) -> bool {
 }
 
 pub fn source_archive_path(entry: &CorpusEntry) -> Option<PathBuf> {
-    cache_candidates(entry).into_iter().find(|candidate| {
-        candidate.is_file()
-            && candidate
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
-    })
+    cache_candidates(entry)
+        .into_iter()
+        .find(|candidate| candidate.is_file() && has_extension(candidate, "zip"))
+}
+
+/// Whether `path` ends in `extension`, ignoring ASCII case.
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
 pub fn cache_candidates(entry: &CorpusEntry) -> Vec<PathBuf> {
@@ -497,10 +504,7 @@ pub fn resolve_candidate(entry: &CorpusEntry, candidate: &Path) -> Option<PathBu
         if matches!(
             entry.format.as_str(),
             "hamamatsu_vms" | "hamamatsu_vmu" | "mirax" | "trestle" | "olympus_vsi"
-        ) && candidate
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+        ) && has_extension(candidate, "zip")
         {
             return None;
         }
@@ -526,12 +530,7 @@ pub fn find_file_with_extension(root: &Path, extension: &str) -> Option<PathBuf>
         .collect::<Vec<_>>();
     entries.sort();
     for path in entries {
-        if path.is_file()
-            && path
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-        {
+        if path.is_file() && has_extension(&path, extension) {
             return Some(path);
         }
         if path.is_dir() {

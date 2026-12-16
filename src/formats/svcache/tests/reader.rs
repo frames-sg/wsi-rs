@@ -71,6 +71,7 @@ fn svcache_reader_covers_batch_associated_bounds_and_payload_failures() {
         name: "label".into(),
         dimensions: (1, 1),
         tile: associated_meta,
+        icc_profile_blob: None,
     });
     write_svcache_file(&out_path, &metadata, payload).unwrap();
 
@@ -357,4 +358,183 @@ fn configured_index_limit_rejects_deserialized_tile_tables() {
             ..
         }
     ));
+}
+
+#[test]
+fn configured_index_limit_accounts_for_each_restored_icc_reference() {
+    let payload = tempfile::tempfile().unwrap();
+    let source = tempfile::NamedTempFile::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("icc-index-limit.svcache");
+    let mut metadata = single_level_svcache_metadata(source.path(), false, 1, 1, vec![None]);
+    metadata.icc_profile_blobs = vec![vec![7; 1024]];
+    metadata.source_icc_profiles = (0..16)
+        .map(|index| SourceIccProfileMeta {
+            scene: 0,
+            series: 0,
+            optical_path: Some(index),
+            channel: None,
+            blob: 0,
+            provenance: IccProfileProvenanceMeta::ReaderMetadata {
+                source: format!("profile-{index}"),
+            },
+        })
+        .collect();
+    write_svcache_file(&path, &metadata, payload).unwrap();
+
+    let limits = crate::SlideLimits::default()
+        .with_tile_index_bytes(8 * 1024)
+        .expect("nonzero index limit");
+    let config = BackendOpenConfig::new(crate::CacheConfig::deterministic(), limits);
+    let error = match SvcacheBackend.open_with_config(&path, config) {
+        Ok(_) => panic!("expanded ICC owners must count against the index limit"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        WsiError::ResourceLimit {
+            resource: "tile/frame index",
+            ..
+        }
+    ));
+}
+
+/// The index charge is every table, every stored ICC profile, and one more
+/// copy of a profile for each reference that restores it.
+#[test]
+fn index_limit_charges_each_table_profile_and_restored_profile_copy() {
+    use std::mem::size_of;
+
+    let mut payload = tempfile::tempfile().unwrap();
+    let tile = CpuTile::from_u8_interleaved(1, 1, 3, ColorSpace::Rgb, vec![1, 2, 3]).unwrap();
+    let source = tempfile::NamedTempFile::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index-charge.svcache");
+    let dense = vec![Some(write_tile_payload(&mut payload, &tile).unwrap()), None];
+    let mut metadata = single_level_svcache_metadata(source.path(), false, 2, 1, dense);
+    let mut sparse_series = metadata.scenes[0].series[0].clone();
+    sparse_series.id = "series-1".into();
+    sparse_series.levels[0].tiles.clear();
+    sparse_series.levels[0]
+        .insert_tile_for_index(1, write_tile_payload(&mut payload, &tile).unwrap());
+    metadata.scenes[0].series.push(sparse_series);
+    metadata.icc_profile_blobs = vec![vec![7; 100], vec![9; 30]];
+    metadata.icc_profiles = vec![IccProfileMeta {
+        scene: 0,
+        series: 0,
+        blob: 0,
+    }];
+    metadata.source_icc_profiles = vec![SourceIccProfileMeta {
+        scene: 0,
+        series: 1,
+        optical_path: None,
+        channel: None,
+        blob: 1,
+        provenance: IccProfileProvenanceMeta::TiffTag {
+            ifd_id: 0,
+            tag: 34675,
+        },
+    }];
+    metadata.associated = vec![AssociatedMeta {
+        name: "label".into(),
+        dimensions: (1, 1),
+        tile: write_tile_payload(&mut payload, &tile).unwrap(),
+        icc_profile_blob: Some(0),
+    }];
+    write_svcache_file(&path, &metadata, payload).unwrap();
+
+    let tables = size_of::<SceneMeta>()
+        + 2 * size_of::<SeriesMeta>()
+        + 2 * size_of::<LevelMeta>()
+        + 2 * size_of::<Option<TileMeta>>()
+        + size_of::<SparseTileMeta>()
+        + size_of::<AssociatedMeta>()
+        + size_of::<IccProfileMeta>()
+        + size_of::<SourceIccProfileMeta>();
+    let stored_profiles = 100 + 30;
+    let restored_profiles = 100 + 30 + 100;
+    let limits = crate::SlideLimits::default()
+        .with_tile_index_bytes(1)
+        .expect("nonzero index limit");
+    let config = BackendOpenConfig::new(crate::CacheConfig::deterministic(), limits);
+    let error = match SvcacheBackend.open_with_config(&path, config) {
+        Ok(_) => panic!("a one-byte index limit must reject the cache"),
+        Err(error) => error,
+    };
+    match error {
+        WsiError::ResourceLimit {
+            resource: "tile/frame index",
+            requested,
+            limit: 1,
+        } => assert_eq!(
+            requested,
+            u64::try_from(tables + stored_profiles + restored_profiles).unwrap()
+        ),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+/// A level stores its planes one after another: z varies fastest, then c,
+/// then t. Each tile here holds its own index as its sample.
+#[test]
+fn reader_addresses_each_plane_by_z_then_c_then_t() {
+    let (z_planes, c_planes, t_planes, tiles_across) = (2_u32, 3_u32, 2_u32, 2_u32);
+    let source = tempfile::NamedTempFile::new().unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let out_path = out_dir.path().join("planes.svcache");
+    let mut payload = tempfile::tempfile().unwrap();
+    let mut metadata =
+        single_level_svcache_metadata(source.path(), false, u64::from(tiles_across), 1, Vec::new());
+    metadata.scenes[0].series[0].axes = AxesMeta {
+        z: z_planes,
+        c: c_planes,
+        t: t_planes,
+    };
+    let tile_count = z_planes * c_planes * t_planes * tiles_across;
+    for index in 0..tile_count {
+        let sample = u8::try_from(index).unwrap();
+        let tile = CpuTile::from_u8_interleaved(1, 1, 3, ColorSpace::Rgb, vec![sample; 3]).unwrap();
+        metadata.scenes[0].series[0].levels[0].insert_tile_for_index(
+            u64::from(index),
+            write_tile_payload(&mut payload, &tile).unwrap(),
+        );
+    }
+    write_svcache_file(&out_path, &metadata, payload).unwrap();
+
+    let reader = SvcacheBackend.open(&out_path).unwrap();
+    for t in 0..t_planes {
+        for c in 0..c_planes {
+            for z in 0..z_planes {
+                for col in 0..tiles_across {
+                    let tile = reader
+                        .read_tile_cpu(&TileRequest {
+                            scene: 0usize.into(),
+                            series: 0usize.into(),
+                            level: 0u32.into(),
+                            plane: PlaneSelection::new(z, c, t).into(),
+                            col: i64::from(col),
+                            row: 0,
+                        })
+                        .unwrap();
+                    let index = ((t * c_planes + c) * z_planes + z) * tiles_across + col;
+                    assert_eq!(
+                        tile.data.as_u8().unwrap(),
+                        &[u8::try_from(index).unwrap(); 3],
+                        "z={z} c={c} t={t} col={col}"
+                    );
+                }
+            }
+        }
+    }
+    let beyond = reader
+        .read_tile_cpu(&TileRequest {
+            scene: 0usize.into(),
+            series: 0usize.into(),
+            level: 0u32.into(),
+            plane: PlaneSelection::new(z_planes, 0, 0).into(),
+            col: 0,
+            row: 0,
+        })
+        .unwrap_err();
+    assert!(matches!(beyond, WsiError::PlaneOutOfRange { .. }));
 }

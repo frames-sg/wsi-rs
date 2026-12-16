@@ -13,25 +13,19 @@ use crate::formats::tiff_family::error::{IfdId, TiffParseError};
 use crate::properties::Properties;
 
 use super::common::{
-    associated_channels, averaged_downsample, compression_from_tag, level_area, regular_tiff_level,
-    tiled_ifd_descriptor, SingleSceneTiffLayout, TiledIfdDescriptor,
+    associated_channels, level_area, tiled_ifd_descriptor, SingleSceneTiffLayout,
+    TiledIfdDescriptor,
 };
-use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
+use super::ifd::{
+    compression_or_none, is_tiled, jpeg_tables, lenient_stripped_source, nonzero_dimensions,
+    regular_pyramid, saturating_dimensions,
+};
+use super::metadata::{key_value_entries, label_or_macro};
+use super::{DatasetLayout, TiffLayoutInterpreter, TileSource};
 
 // ── AperioInterpreter ────────────────────────────────────────────
 
 pub(crate) struct AperioInterpreter;
-
-/// Intermediate: a stripped IFD classified as an associated image.
-struct StrippedIfd {
-    ifd_id: IfdId,
-    ifd_index: usize,
-    width: u32,
-    height: u32,
-    compression: Compression,
-    strip_offsets: Vec<u64>,
-    strip_byte_counts: Vec<u64>,
-}
 
 impl TiffLayoutInterpreter for AperioInterpreter {
     fn vendor_name(&self) -> &'static str {
@@ -45,11 +39,7 @@ impl TiffLayoutInterpreter for AperioInterpreter {
         };
 
         // First top-level IFD must have TILE_WIDTH tag
-        let ifd = match container.ifd_by_id(first_id) {
-            Ok(ifd) => ifd,
-            Err(_) => return false,
-        };
-        if !ifd.tags.contains_key(&tags::TILE_WIDTH) {
+        if !is_tiled(container, first_id) {
             return false;
         }
 
@@ -62,45 +52,16 @@ impl TiffLayoutInterpreter for AperioInterpreter {
 
     fn interpret(&self, container: &TiffContainer) -> Result<DatasetLayout, TiffParseError> {
         let mut tiled_ifds: Vec<TiledIfdDescriptor> = Vec::new();
-        let mut stripped_ifds: Vec<StrippedIfd> = Vec::new();
+        // Top-level index and id of each stripped IFD.
+        let mut stripped_ifds: Vec<(usize, IfdId)> = Vec::new();
 
         // Phase 1: Classify each top-level IFD as tiled (pyramid) or stripped (associated)
         for (idx, &ifd_id) in container.top_ifds().iter().enumerate() {
-            let ifd = container.ifd_by_id(ifd_id)?;
-
-            if ifd.tags.contains_key(&tags::TILE_WIDTH) {
-                // Tiled IFD → pyramid level
-                let comp_val = container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1);
-                let compression = compression_from_tag(comp_val);
+            if is_tiled(container, ifd_id) {
+                let compression = compression_or_none(container, ifd_id);
                 tiled_ifds.push(tiled_ifd_descriptor(container, ifd_id, compression)?);
             } else {
-                // Stripped IFD → associated image
-                let width =
-                    u32::try_from(container.get_u64(ifd_id, tags::IMAGE_WIDTH).unwrap_or(0))
-                        .unwrap_or(u32::MAX);
-                let height =
-                    u32::try_from(container.get_u64(ifd_id, tags::IMAGE_LENGTH).unwrap_or(0))
-                        .unwrap_or(u32::MAX);
-                let comp_val = container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1);
-                let compression = compression_from_tag(comp_val);
-                let strip_offsets = container
-                    .get_u64_array(ifd_id, tags::STRIP_OFFSETS)
-                    .map(|values| values.to_vec())
-                    .unwrap_or_default();
-                let strip_byte_counts = container
-                    .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)
-                    .map(|values| values.to_vec())
-                    .unwrap_or_default();
-
-                stripped_ifds.push(StrippedIfd {
-                    ifd_id,
-                    ifd_index: idx,
-                    width,
-                    height,
-                    compression,
-                    strip_offsets,
-                    strip_byte_counts,
-                });
+                stripped_ifds.push((idx, ifd_id));
             }
         }
 
@@ -113,56 +74,19 @@ impl TiffLayoutInterpreter for AperioInterpreter {
         // Phase 2: Sort tiled IFDs by area descending (largest = level 0)
         tiled_ifds.sort_by_key(|ifd| Reverse(level_area(ifd.width, ifd.height)));
 
-        // Some Aperio slides store different JPEG tables per pyramid level.
-        let base_jpeg_tables = tiled_ifds[0].jpeg_tables.clone();
-
-        // Build levels and tile sources
-        let base_dims = (tiled_ifds[0].width, tiled_ifds[0].height);
-
-        let mut levels = Vec::new();
-        let mut tile_sources = HashMap::new();
-
-        for (level_idx, tifd) in tiled_ifds.iter().enumerate() {
-            let downsample = if level_idx == 0 {
-                1.0
-            } else {
-                averaged_downsample(base_dims, (tifd.width, tifd.height))
-            };
-
-            levels.push(regular_tiff_level(
-                "Aperio",
-                tifd.width,
-                tifd.height,
-                tifd.tile_width,
-                tifd.tile_height,
-                downsample,
-            )?);
-
-            let key = TileSourceKey::plane0(level_idx as u32);
-            let jpeg_tables = if tifd.compression == Compression::Jpeg {
-                tifd.jpeg_tables
-                    .clone()
-                    .or_else(|| base_jpeg_tables.clone())
-            } else {
-                None
-            };
-            tile_sources.insert(
-                key,
-                TileSource::TiledIfd {
-                    ifd_id: tifd.ifd_id,
-                    jpeg_tables,
-                    compression: tifd.compression,
-                },
-            );
-        }
+        // Some Aperio slides store different JPEG tables per pyramid level; a
+        // JPEG image without its own decodes with level 0's.
+        let base_jpeg_tables = &tiled_ifds[0].jpeg_tables;
+        let (levels, tile_sources) = regular_pyramid("Aperio", &tiled_ifds, |ifd| {
+            (ifd.compression == Compression::Jpeg)
+                .then(|| ifd.jpeg_tables.clone().or_else(|| base_jpeg_tables.clone()))
+                .flatten()
+        })?;
 
         // Phase 3: Classify stripped IFDs as associated images
         let mut associated_images: HashMap<String, AssociatedImage> = HashMap::new();
         let mut associated_sources: HashMap<String, TileSource> = HashMap::new();
-        let main_ifd = tiled_ifds
-            .first()
-            .ok_or_else(|| TiffParseError::Structure("No tiled pyramid levels".into()))?
-            .ifd_id;
+        let main_ifd = tiled_ifds[0].ifd_id;
         let main_icc_name = aperio_ifd_property(container, main_ifd, "ICC Profile");
         let main_icc = container
             .get_bytes(main_ifd, tags::ICC_PROFILE)
@@ -170,53 +94,48 @@ impl TiffLayoutInterpreter for AperioInterpreter {
             .map(<[u8]>::to_vec)
             .unwrap_or_default();
 
-        for sifd in &stripped_ifds {
-            if sifd.width == 0 || sifd.height == 0 {
+        for (ifd_index, ifd_id) in stripped_ifds {
+            let Some(dimensions) = nonzero_dimensions(container, ifd_id) else {
                 continue;
-            }
+            };
 
-            let name = if sifd.ifd_index == 1 {
+            let name = if ifd_index == 1 {
                 "thumbnail".to_string()
             } else {
-                match container.get_u32(sifd.ifd_id, tags::SUBFILE_TYPE).ok() {
-                    Some(1) => Some("label".to_string()),
-                    Some(9) => Some("macro".to_string()),
+                match container.get_u32(ifd_id, tags::SUBFILE_TYPE).ok() {
+                    Some(1) => Some("label"),
+                    Some(9) => Some("macro"),
                     _ => None,
                 }
                 .or_else(|| {
                     // Older slides often identify associated images only in
                     // ImageDescription; newer slides use TIFF SubfileType.
                     container
-                        .get_string(sifd.ifd_id, tags::IMAGE_DESCRIPTION)
+                        .get_string(ifd_id, tags::IMAGE_DESCRIPTION)
                         .ok()
-                        .and_then(|desc| {
-                            let lower = desc.to_lowercase();
-                            if lower.contains("label") {
-                                Some("label".to_string())
-                            } else if lower.contains("macro") {
-                                Some("macro".to_string())
-                            } else {
-                                None
-                            }
-                        })
+                        .and_then(label_or_macro)
                 })
-                .unwrap_or_else(|| format!("image_{}", sifd.ifd_index))
+                .map_or_else(|| format!("image_{ifd_index}"), str::to_owned)
             };
 
-            let channels = associated_channels(container, sifd.ifd_id);
+            let channels = associated_channels(container, ifd_id);
             let icc_profile = if name == "thumbnail"
                 && main_icc_name.is_some()
-                && main_icc_name == aperio_ifd_property(container, sifd.ifd_id, "ICC Profile")
+                && main_icc_name == aperio_ifd_property(container, ifd_id, "ICC Profile")
             {
                 main_icc.clone()
             } else {
                 Vec::new()
             };
+            let compression = compression_or_none(container, ifd_id);
+            let tables = (compression == Compression::Jpeg)
+                .then(|| jpeg_tables(container, ifd_id).or_else(|| base_jpeg_tables.clone()))
+                .flatten();
 
             associated_images.insert(
                 name.clone(),
                 AssociatedImage {
-                    dimensions: (sifd.width, sifd.height),
+                    dimensions: saturating_dimensions(dimensions),
                     sample_type: SampleType::Uint8,
                     channels,
                     icc_profile,
@@ -224,32 +143,18 @@ impl TiffLayoutInterpreter for AperioInterpreter {
             );
             associated_sources.insert(
                 name,
-                TileSource::Stripped {
-                    ifd_id: sifd.ifd_id,
-                    jpeg_tables: if sifd.compression == Compression::Jpeg {
-                        container
-                            .get_bytes(sifd.ifd_id, tags::JPEG_TABLES)
-                            .ok()
-                            .map(|bytes| bytes.to_vec())
-                            .or_else(|| base_jpeg_tables.clone())
-                    } else {
-                        None
-                    },
-                    compression: sifd.compression,
-                    strip_offsets: sifd.strip_offsets.clone(),
-                    strip_byte_counts: sifd.strip_byte_counts.clone(),
-                },
+                lenient_stripped_source(container, ifd_id, compression, tables),
             );
         }
 
         // Phase 4: Parse properties from ImageDescription
-        let properties = self.parse_properties(container)?;
-
-        // Phase 5: Compute dataset ID
         let property_ifd = *container
             .top_ifds()
             .first()
             .ok_or_else(|| TiffParseError::Structure("No IFDs in Aperio container".into()))?;
+        let properties = self.parse_properties(container, property_ifd);
+
+        // Phase 5: Compute dataset ID
         SingleSceneTiffLayout {
             lowest_resolution_ifd: tiled_ifds.last().unwrap().ifd_id,
             property_ifd,
@@ -266,48 +171,38 @@ impl TiffLayoutInterpreter for AperioInterpreter {
     }
 }
 
+/// Trimmed `key = value` fields of an Aperio ImageDescription, which follow
+/// its leading "Aperio Image Library ..." segment. Fields with an empty key
+/// or value are skipped.
+fn aperio_fields(description: &str) -> impl Iterator<Item = (&str, &str)> {
+    key_value_entries(description.split('|').skip(1)).filter(|(_, value)| !value.is_empty())
+}
+
 fn aperio_ifd_property(container: &TiffContainer, ifd_id: IfdId, key: &str) -> Option<String> {
     let description = container.get_string(ifd_id, tags::IMAGE_DESCRIPTION).ok()?;
-    description.split('|').skip(1).find_map(|part| {
-        let (candidate, value) = part.split_once('=')?;
-        (candidate.trim() == key)
-            .then(|| value.trim())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    })
+    aperio_fields(description)
+        .find(|&(candidate, _)| candidate == key)
+        .map(|(_, value)| value.to_owned())
 }
 
 impl AperioInterpreter {
-    /// Parse Aperio's pipe-delimited ImageDescription into properties.
+    /// Parse the first IFD's pipe-delimited ImageDescription into properties.
     ///
     /// Format: `"Aperio Image Library ...|Key1 = Value1|Key2 = Value2|..."`
     ///
     /// Segments after the first are split on `=` and stored as `aperio.{key}`.
     /// Standard compatibility properties are mapped from the Aperio-specific keys.
-    fn parse_properties(&self, container: &TiffContainer) -> Result<Properties, TiffParseError> {
+    fn parse_properties(&self, container: &TiffContainer, first_ifd: IfdId) -> Properties {
         let mut properties = Properties::new();
         properties.insert("openslide.vendor", "aperio");
-
-        let first_ifd = match container.top_ifds().first() {
-            Some(&id) => id,
-            None => return Ok(properties),
-        };
 
         // Parse pipe-delimited ImageDescription
         if let Ok(desc) = container.get_string(first_ifd, tags::IMAGE_DESCRIPTION) {
             // Store raw description as openslide.comment
             properties.insert("openslide.comment", desc.to_string());
 
-            // Split by '|', skip first segment (the "Aperio Image Library ..." prefix)
-            let parts: Vec<&str> = desc.split('|').collect();
-            for part in parts.iter().skip(1) {
-                if let Some((key, value)) = part.split_once('=') {
-                    let key = key.trim();
-                    let value = value.trim();
-                    if !key.is_empty() && !value.is_empty() {
-                        properties.insert(format!("aperio.{}", key), value.to_string());
-                    }
-                }
+            for (key, value) in aperio_fields(desc) {
+                properties.insert(format!("aperio.{key}"), value);
             }
         }
 
@@ -320,7 +215,7 @@ impl AperioInterpreter {
             properties.insert("openslide.mpp-y", mpp);
         }
 
-        Ok(properties)
+        properties
     }
 }
 

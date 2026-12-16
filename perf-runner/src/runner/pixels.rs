@@ -38,45 +38,15 @@ pub fn compare_pixels(config: &WorkerConfig) -> Result<PixelComparison, String> 
     let reference_cache = reference_api.create_cache(config.cache_bytes)?;
     let candidate = candidate_api.open_with_cache(&config.slide_path, &candidate_cache)?;
     let reference = reference_api.open_with_cache(&config.slide_path, &reference_cache)?;
-    let levels = candidate
-        .levels()?
-        .into_iter()
-        .map(LevelInfo::from)
-        .collect::<Vec<_>>();
-    let bounds = candidate
-        .level0_bounds()?
-        .map(Level0Bounds::from)
-        .unwrap_or_else(|| full_level0_bounds(&levels));
-    let reference_levels = reference
-        .levels()?
-        .into_iter()
-        .map(LevelInfo::from)
-        .collect::<Vec<_>>();
-    let reference_bounds = reference
-        .level0_bounds()?
-        .map(Level0Bounds::from)
-        .unwrap_or_else(|| full_level0_bounds(&reference_levels));
+    let (levels, bounds) = slide_geometry(&candidate)?;
+    let (reference_levels, reference_bounds) = slide_geometry(&reference)?;
     if levels != reference_levels || bounds != reference_bounds {
         return Err("pixel comparison requires matching slide geometry".into());
     }
     let plan = WorkloadPlan::with_level0_bounds(levels, bounds)?;
     let workloads = compare_read_plan(&plan, config.only.as_deref(), |spec, actual, expected| {
-        candidate.read_region_argb_into(
-            spec.x,
-            spec.y,
-            spec.level,
-            spec.width,
-            spec.height,
-            actual,
-        )?;
-        reference.read_region_argb_into(
-            spec.x,
-            spec.y,
-            spec.level,
-            spec.width,
-            spec.height,
-            expected,
-        )
+        read_region(&candidate, spec, actual)?;
+        read_region(&reference, spec, expected)
     })?;
     Ok(PixelComparison {
         reference_version,

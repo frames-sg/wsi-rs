@@ -20,7 +20,7 @@ mod metadata;
 mod tiles;
 
 use locations::{PyEncodedUnit, PyLevelTileLocations, PyTileLocation};
-use tiles::{CompressedTile, TileHit};
+use tiles::{CompressedTile, SharedPayloadCache, TileHit};
 
 /// An open reader. Construct one inside each DataLoader worker.
 #[pyclass(name = "Slide", module = "wsi_rs", frozen)]
@@ -127,35 +127,16 @@ impl PySlide {
             "compressed batch metadata",
         )?;
         let plane = self.plane(scene, series, level, plane)?;
-        let mut coordinates = Vec::new();
-        coordinates
-            .try_reserve_exact(count)
-            .map_err(|e| PyMemoryError::new_err(e.to_string()))?;
-        for index in 0..count {
-            let coordinate = coords
-                .get_item(index)
-                .and_then(|item| item.extract::<(i64, i64)>())
-                .map_err(|error| {
-                    PyErr::from_type(error.get_type(py), format!("input {index}: {error}"))
-                })?;
-            coordinates.push(coordinate);
-        }
+        let coordinates = extract_items::<(i64, i64)>(coords, count, "input")?;
         let raw = py.detach(|| {
-            let mut output = Vec::new();
-            output
-                .try_reserve_exact(count)
-                .map_err(|e| PyMemoryError::new_err(e.to_string()))?;
+            let mut output = reserved(count)?;
             let mut bytes = 0_u64;
             for (index, &(col, row)) in coordinates.iter().enumerate() {
                 let request = TileRequest::new(scene, series, level, col, row).with_plane(plane);
-                let tile = self.inner.read_raw_compressed_tile(&request).map_err(|e| {
-                    let message = format!("input {index}: {e}");
-                    if matches!(e, WsiError::Io(_) | WsiError::IoWithPath { .. }) {
-                        PyOSError::new_err(message)
-                    } else {
-                        PyValueError::new_err(message)
-                    }
-                })?;
+                let tile = self
+                    .inner
+                    .read_raw_compressed_tile(&request)
+                    .map_err(|e| wsi_error_with(&e, format!("input {index}: {e}")))?;
                 bytes = bytes
                     .checked_add(tile.data().len() as u64)
                     .ok_or_else(|| PyValueError::new_err("compressed batch size overflow"))?;
@@ -169,12 +150,11 @@ impl PySlide {
             }
             Ok::<_, PyErr>(output)
         })?;
-        let mut output = Vec::new();
-        output
-            .try_reserve_exact(count)
-            .map_err(|e| PyMemoryError::new_err(e.to_string()))?;
+        let mut output = reserved(count)?;
+        let mut shared_payloads = SharedPayloadCache::default();
         for (tile, coords) in raw.into_iter().zip(coordinates) {
-            output.push(CompressedTile::new(py, tile, coords)?);
+            let data = shared_payloads.bytes_for(py, &tile);
+            output.push(CompressedTile::new(&tile, coords, data)?);
         }
         Ok(output)
     }
@@ -281,11 +261,50 @@ impl PySlide {
 }
 
 fn wsi_error(error: WsiError) -> PyErr {
+    wsi_error_with(&error, error.to_string())
+}
+
+/// `message` as the exception for `error`: `OSError` for I/O failures and
+/// `ValueError` for everything else.
+fn wsi_error_with(error: &WsiError, message: String) -> PyErr {
     if matches!(error, WsiError::Io(_) | WsiError::IoWithPath { .. }) {
-        PyOSError::new_err(error.to_string())
+        PyOSError::new_err(message)
     } else {
-        PyValueError::new_err(error.to_string())
+        PyValueError::new_err(message)
     }
+}
+
+/// An empty vector with room for `count` items, or `MemoryError`.
+fn reserved<T>(count: usize) -> PyResult<Vec<T>> {
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(count)
+        .map_err(|e| PyMemoryError::new_err(e.to_string()))?;
+    Ok(items)
+}
+
+/// The first `count` items of `sequence`. An item that fails to convert
+/// raises its own exception type, with `label` and its index in the message.
+fn extract_items<'py, T>(
+    sequence: &Bound<'py, PySequence>,
+    count: usize,
+    label: &str,
+) -> PyResult<Vec<T>>
+where
+    T: for<'a> FromPyObject<'a, 'py>,
+{
+    let py = sequence.py();
+    let mut items = reserved(count)?;
+    for index in 0..count {
+        let item = sequence
+            .get_item(index)
+            .and_then(|item| item.extract::<T>().map_err(Into::into))
+            .map_err(|error| {
+                PyErr::from_type(error.get_type(py), format!("{label} {index}: {error}"))
+            })?;
+        items.push(item);
+    }
+    Ok(items)
 }
 
 #[pymodule]

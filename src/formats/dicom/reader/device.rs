@@ -2,8 +2,9 @@ use std::borrow::Cow;
 
 use j2k_core::BackendRequest;
 
+use crate::core::batch::map_tile_results;
 use crate::core::types::TileRequest;
-use crate::decode::jp2k::{map_tile_results, Jp2kDecodeJob};
+use crate::decode::jp2k::Jp2kDecodeJob;
 use crate::error::WsiError;
 
 use super::batch_plan::{

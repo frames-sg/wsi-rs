@@ -17,7 +17,8 @@ pub(super) fn fix_offset_ndpi(diroff: u64, offset: u64) -> u64 {
     result
 }
 
-pub(super) fn is_ndpi_extension(path: &Path) -> bool {
+/// Whether `path` has the `.ndpi` extension, in any letter case.
+pub(crate) fn is_ndpi_extension(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),
         Some(ext) if ext.eq_ignore_ascii_case("ndpi")

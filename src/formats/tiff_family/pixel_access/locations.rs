@@ -39,6 +39,11 @@ impl TiffLocations {
         }
     }
 
+    /// Whether `range` lies inside the file.
+    fn holds(&self, range: ByteRange) -> bool {
+        range.end().is_some_and(|end| end <= self.file_len)
+    }
+
     /// One `framing` unit of `codec` holding `range`, validated against the
     /// file.
     fn unit(
@@ -180,13 +185,9 @@ impl TiffPixelReader {
                     &codec,
                 )
             }
-            TileSource::NdpiJpeg { .. } | TileSource::NdpiFullDecode { .. } => {
-                let params = self.location_params(req, source)?;
-                let SourceParams::Ndpi(params) = params.as_ref() else {
-                    return Err(WsiError::tile_read(req, "NDPI source has tile parameters"));
-                };
-                self.ndpi_tile_location(req, source, params)
-            }
+            TileSource::NdpiJpeg { .. } | TileSource::NdpiFullDecode { .. } => self
+                .ndpi_tile_location_kind(req, source)
+                .map(|(location, _)| location),
             TileSource::SyntheticDownsample { base_level, factor } => Ok(
                 TileLocation::NotAddressable(NotAddressableReason::SyntheticLevel {
                     base_level: LevelIdx::new(*base_level),
@@ -346,10 +347,7 @@ impl TiffPixelReader {
             compression,
             Compression::Jpeg | Compression::Jp2kRgb | Compression::Jp2kYcbcr
         );
-        let in_file = range
-            .end()
-            .is_some_and(|end| end <= self.locations.file_len);
-        if clipped == tile || !has_header || !in_file {
+        if clipped == tile || !has_header || !self.locations.holds(range) {
             return Ok(tile);
         }
         for limit in STREAM_HEADER_READ_BYTES {
@@ -386,10 +384,7 @@ impl TiffPixelReader {
         source_region: PixelRect,
         tile_region: PixelRect,
     ) -> Result<EncodedUnit, WsiError> {
-        let in_file = range
-            .end()
-            .is_some_and(|end| end <= self.locations.file_len);
-        let unit_codec = if in_file {
+        let unit_codec = if self.locations.holds(range) {
             self.unit_codec(req, codec, range)?
         } else {
             codec.codec.clone()

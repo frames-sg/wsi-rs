@@ -16,7 +16,6 @@ pub(super) fn read_tags_if_present(
         MAX_ZVI_METADATA_BYTES,
         "ZVI metadata stream",
         budget,
-        true,
     )?;
     parse_zvi_tags_with_budget(&data, budget)
 }
@@ -33,17 +32,14 @@ fn parse_zvi_tags_with_budget(
             "ZVI tag count {count} exceeds the {MAX_ZVI_TAGS}-tag safety limit"
         )));
     }
-    let mut tags = HashMap::new();
-    let tag_index_bytes = u64::try_from(count)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(u64::try_from(std::mem::size_of::<(i32, String)>()).unwrap_or(u64::MAX));
+    let tag_index_bytes = entry_bytes::<(i32, String)>(count);
     budget.retain_index(tag_index_bytes)?;
-    tags.try_reserve(count)
-        .map_err(|_| WsiError::ResourceLimit {
-            resource: "ZVI tag index",
-            requested: tag_index_bytes,
-            limit: budget.limits().tile_index_bytes(),
-        })?;
+    let mut tags = reserved_map(
+        count,
+        "ZVI tag index",
+        tag_index_bytes,
+        budget.limits().tile_index_bytes(),
+    )?;
     for _ in 0..count {
         if reader.remaining() < 2 {
             break;

@@ -8,7 +8,7 @@ use crate::error::WsiError;
 use super::model::{DicomEncapsulatedFrames, DicomFragmentRef};
 use super::raw_little_endian::read_exact_at;
 use super::validation::preflight_compressed_frame;
-use super::DICOM_ITEM_TAG_LE;
+use crate::core::limits::{ensure_within, reserved_vec, MAX_COMPRESSED_INPUT_BYTES};
 use crate::formats::dicom::image::{
     BATCH_FRAME_READ_MAX_GAP_BYTES, BATCH_FRAME_READ_MAX_SPAN_BYTES,
 };
@@ -34,29 +34,31 @@ pub(in super::super) fn group_frame_read_spans(
     spans.sort_by_key(|span| span.start);
     let mut groups: Vec<DicomFrameReadGroup> = Vec::new();
     for span in spans {
-        let Some(current) = groups.last_mut() else {
-            groups.push(DicomFrameReadGroup {
-                start: span.start,
-                end: span.end,
-                spans: vec![span],
-            });
-            continue;
-        };
-        let gap = span.start.saturating_sub(current.end);
-        let merged_end = current.end.max(span.end);
-        let merged_len = merged_end.saturating_sub(current.start);
-        if gap <= BATCH_FRAME_READ_MAX_GAP_BYTES && merged_len <= BATCH_FRAME_READ_MAX_SPAN_BYTES {
-            current.end = merged_end;
-            current.spans.push(span);
-        } else {
-            groups.push(DicomFrameReadGroup {
-                start: span.start,
-                end: span.end,
-                spans: vec![span],
-            });
+        if let Some(current) = groups.last_mut() {
+            let gap = span.start.saturating_sub(current.end);
+            let merged_end = current.end.max(span.end);
+            let merged_len = merged_end.saturating_sub(current.start);
+            if gap <= BATCH_FRAME_READ_MAX_GAP_BYTES
+                && merged_len <= BATCH_FRAME_READ_MAX_SPAN_BYTES
+            {
+                current.end = merged_end;
+                current.spans.push(span);
+                continue;
+            }
         }
+        groups.push(DicomFrameReadGroup {
+            start: span.start,
+            end: span.end,
+            spans: vec![span],
+        });
     }
     groups
+}
+
+/// An empty buffer with room for `len` compressed bytes. A failed allocation
+/// is reported against `resource`.
+fn reserve_compressed(len: usize, resource: &'static str) -> Result<Vec<u8>, WsiError> {
+    reserved_vec(len, resource, len as u64, MAX_COMPRESSED_INPUT_BYTES)
 }
 
 pub(in super::super) fn copy_fragments_from_window(
@@ -66,13 +68,7 @@ pub(in super::super) fn copy_fragments_from_window(
     fragments: &[DicomFragmentRef],
 ) -> Result<Vec<u8>, WsiError> {
     let total_len = preflight_compressed_frame(path, fragments)?;
-    let mut data = Vec::new();
-    data.try_reserve_exact(total_len)
-        .map_err(|_| WsiError::ResourceLimit {
-            resource: "compressed DICOM frame",
-            requested: total_len as u64,
-            limit: crate::core::limits::MAX_COMPRESSED_INPUT_BYTES,
-        })?;
+    let mut data = reserve_compressed(total_len, "compressed DICOM frame")?;
     for fragment in fragments {
         let rel_start = fragment
             .payload_offset
@@ -108,13 +104,7 @@ fn read_encapsulated_fragments_with_file(
 ) -> Result<Vec<u8>, WsiError> {
     let total_len = preflight_compressed_frame(path, fragments)?;
     validate_encapsulated_fragment_headers_with_file(file, path, fragments)?;
-    let mut data = Vec::new();
-    data.try_reserve_exact(total_len)
-        .map_err(|_| WsiError::ResourceLimit {
-            resource: "compressed DICOM frame",
-            requested: total_len as u64,
-            limit: crate::core::limits::MAX_COMPRESSED_INPUT_BYTES,
-        })?;
+    let mut data = reserve_compressed(total_len, "compressed DICOM frame")?;
     for fragment in fragments {
         let start = data.len();
         let end = start.checked_add(fragment.len as usize).ok_or_else(|| {
@@ -135,43 +125,27 @@ pub(in super::super) fn frame_read_span(
     col: i64,
     row: i64,
 ) -> Result<DicomFrameReadSpan, WsiError> {
-    let fragments = encapsulated_frames
-        .fragments
-        .get(frame_range.clone())
-        .ok_or_else(|| WsiError::TileRead {
-            col,
-            row,
-            level,
-            reason: format!("encapsulated frame {frame_index} has invalid fragment range"),
-        })?;
-    preflight_compressed_frame(path, fragments)?;
-    let first = fragments.first().ok_or_else(|| WsiError::TileRead {
+    let frame_error = |problem: &str| WsiError::TileRead {
         col,
         row,
         level,
-        reason: format!("encapsulated frame {frame_index} has no fragments"),
-    })?;
+        reason: format!("encapsulated frame {frame_index} {problem}"),
+    };
+    let fragments = encapsulated_frames
+        .fragments
+        .get(frame_range.clone())
+        .ok_or_else(|| frame_error("has invalid fragment range"))?;
+    preflight_compressed_frame(path, fragments)?;
+    let first = fragments
+        .first()
+        .ok_or_else(|| frame_error("has no fragments"))?;
     let mut start = first.item_offset;
-    let mut end = first
-        .payload_offset
-        .checked_add(first.len as u64)
-        .ok_or_else(|| WsiError::TileRead {
-            col,
-            row,
-            level,
-            reason: format!("encapsulated frame {frame_index} byte span overflow"),
-        })?;
-    for fragment in &fragments[1..] {
+    let mut end = 0;
+    for fragment in fragments {
         start = start.min(fragment.item_offset);
         let fragment_end = fragment
-            .payload_offset
-            .checked_add(fragment.len as u64)
-            .ok_or_else(|| WsiError::TileRead {
-                col,
-                row,
-                level,
-                reason: format!("encapsulated frame {frame_index} byte span overflow"),
-            })?;
+            .payload_end()
+            .ok_or_else(|| frame_error("byte span overflow"))?;
         end = end.max(fragment_end);
     }
     Ok(DicomFrameReadSpan {
@@ -194,21 +168,12 @@ pub(in super::super) fn read_encapsulated_frame_group<R: Read + Seek>(
         .ok_or_else(|| WsiError::invalid_slide(path, "DICOM batch frame read span underflow"))?;
     let span_len = usize::try_from(span_len)
         .map_err(|_| WsiError::invalid_slide(path, "DICOM batch frame read span overflow"))?;
-    if span_len as u64 > crate::core::limits::MAX_COMPRESSED_INPUT_BYTES {
-        return Err(WsiError::ResourceLimit {
-            resource: "compressed DICOM batch read span",
-            requested: span_len as u64,
-            limit: crate::core::limits::MAX_COMPRESSED_INPUT_BYTES,
-        });
-    }
-    let mut window = Vec::new();
-    window
-        .try_reserve_exact(span_len)
-        .map_err(|_| WsiError::ResourceLimit {
-            resource: "compressed DICOM batch read span",
-            requested: span_len as u64,
-            limit: crate::core::limits::MAX_COMPRESSED_INPUT_BYTES,
-        })?;
+    ensure_within(
+        "compressed DICOM batch read span",
+        span_len as u64,
+        MAX_COMPRESSED_INPUT_BYTES,
+    )?;
+    let mut window = reserve_compressed(span_len, "compressed DICOM batch read span")?;
     window.resize(span_len, 0);
     read_exact_at(file, path, group.start, &mut window)?;
 
@@ -239,12 +204,15 @@ pub(in super::super) fn read_encapsulated_frame_group<R: Read + Seek>(
                 let relative_end = relative_start.checked_add(8).ok_or_else(|| {
                     WsiError::invalid_slide(path, "DICOM batch fragment Item header overflow")
                 })?;
-                let header = window.get(relative_start..relative_end).ok_or_else(|| {
-                    WsiError::invalid_slide(
-                        path,
-                        "DICOM batch fragment Item header is outside the read window",
-                    )
-                })?;
+                let header = window
+                    .get(relative_start..relative_end)
+                    .and_then(|header| <[u8; 8]>::try_from(header).ok())
+                    .ok_or_else(|| {
+                        WsiError::invalid_slide(
+                            path,
+                            "DICOM batch fragment Item header is outside the read window",
+                        )
+                    })?;
                 validate_encapsulated_fragment_header(path, fragment, header)?;
             }
             let data = copy_fragments_from_window(path, group.start, &window, fragments)?;
@@ -261,7 +229,7 @@ fn validate_encapsulated_fragment_headers_with_file(
     for fragment in fragments {
         let mut header = [0u8; 8];
         read_exact_at(file, path, fragment.item_offset, &mut header)?;
-        validate_encapsulated_fragment_header(path, fragment, &header)?;
+        validate_encapsulated_fragment_header(path, fragment, header)?;
     }
     Ok(())
 }
@@ -269,20 +237,9 @@ fn validate_encapsulated_fragment_headers_with_file(
 fn validate_encapsulated_fragment_header(
     path: &Path,
     fragment: &DicomFragmentRef,
-    header: &[u8],
+    header: [u8; 8],
 ) -> Result<(), WsiError> {
-    let tag = header
-        .get(..4)
-        .ok_or_else(|| WsiError::invalid_slide(path, "truncated DICOM fragment Item tag"))?;
-    let length = header
-        .get(4..8)
-        .ok_or_else(|| WsiError::invalid_slide(path, "truncated DICOM fragment Item length"))?;
-    let length = u32::from_le_bytes(
-        length
-            .try_into()
-            .expect("validated DICOM fragment Item length is four bytes"),
-    );
-    if tag != DICOM_ITEM_TAG_LE || length != fragment.len {
+    if !fragment.matches_item_header(header) {
         return Err(WsiError::invalid_slide(
             path,
             format!(

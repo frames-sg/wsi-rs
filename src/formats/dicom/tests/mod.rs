@@ -54,8 +54,13 @@ fn scan_encapsulated_frames_raw_little_endian(
     path: &Path,
     number_of_frames: u32,
 ) -> Result<Option<DicomEncapsulatedFrames>, WsiError> {
-    scan_encapsulated_frames_raw_little_endian_controlled(path, number_of_frames, None)
-        .map(|index| index.map(|index| index.frames))
+    scan_encapsulated_frames_raw_little_endian_controlled(
+        path,
+        JPEG_TRANSFER_SYNTAX,
+        number_of_frames,
+        None,
+    )
+    .map(|index| index.map(|index| index.frames))
 }
 
 pub(super) fn parse_metadata_object_full(path: &Path) -> Result<ParsedDicomMetadata, WsiError> {

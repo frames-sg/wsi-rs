@@ -16,15 +16,7 @@ impl Slide {
         origin: Option<(f64, f64)>,
         output_bytes: u64,
     ) -> Result<PlannedRegionRead<'a>, WsiError> {
-        let plan = match origin {
-            Some(origin) => RegionReadPlan::fractional(
-                self.dataset(),
-                req,
-                origin,
-                self.limits.region_pixels(),
-            )?,
-            None => RegionReadPlan::integral(self.dataset(), req, self.limits.region_pixels())?,
-        };
+        let plan = RegionReadPlan::new(self.dataset(), req, origin, self.limits.region_pixels())?;
         let encoded = self.source.region_fastpath_encoded_upper_bound(req)?;
         let sizes = plan
             .hits

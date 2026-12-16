@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn region_decode_matches_full_decode_for_unaligned_color_and_grayscale_windows() {
+    let (width, height) = (39_u32, 31_u32);
+    let pixels = (0..width * height)
+        .flat_map(|index| {
+            let x = index % width;
+            let y = index / width;
+            [
+                (x * 17 + y * 3) as u8,
+                (x * 5 + y * 19) as u8,
+                (x * 11 + y * 7) as u8,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let jpeg = j2k_jpeg::encode_jpeg_baseline(
+        j2k_jpeg::JpegSamples::Rgb8 {
+            data: &pixels,
+            width,
+            height,
+        },
+        j2k_jpeg::JpegEncodeOptions {
+            quality: 91,
+            subsampling: j2k_jpeg::JpegSubsampling::Ybr420,
+            restart_interval: None,
+            backend: j2k_jpeg::JpegBackend::Cpu,
+        },
+    )
+    .unwrap()
+    .data;
+    let mut gray_jpeg = Vec::new();
+    let gray = pixels
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|rgb| rgb[0])
+        .collect::<Vec<_>>();
+    JpegEncoder::new(&mut gray_jpeg, 91)
+        .encode(&gray, width as u16, height as u16, JpegColorType::Luma)
+        .unwrap();
+    let region = j2k_jpeg::Rect {
+        x: 3,
+        y: 5,
+        w: 17,
+        h: 13,
+    };
+    for source in [&jpeg, &gray_jpeg] {
+        let full = decode_jpeg_rgb(source, None, width, height).unwrap();
+        let decoded = decode_jpeg_rgb_region(source, width, height, region).unwrap();
+        let mut expected = Vec::new();
+        for row in region.y..region.y + region.h {
+            let start = ((row * width + region.x) * 3) as usize;
+            expected.extend_from_slice(&full.pixels[start..start + region.w as usize * 3]);
+        }
+        assert_eq!((decoded.width, decoded.height), (region.w, region.h));
+        assert_eq!(decoded.as_u8().unwrap(), expected);
+    }
+}
+
+#[test]
 fn repeated_color_overrides_match_explicit_codec_decodes() {
     let mut rgb = image::RgbImage::new(16, 16);
     for (idx, pixel) in rgb.pixels_mut().enumerate() {
@@ -88,16 +146,17 @@ fn baseline_jpeg_and_split_tables_preserve_reference_pixels_exactly() {
         .windows(2)
         .position(|marker| marker == [0xff, 0xda])
         .unwrap();
-    let mut tables = jpeg_data[..sos].to_vec();
-    tables.extend_from_slice(&[0xff, 0xd9]);
-    let mut scan = vec![0xff, 0xd8];
-    scan.extend_from_slice(&jpeg_data[sos..]);
+    let full = decode_jpeg_rgb(jpeg_data, None, 16, 16).unwrap();
+    assert_eq!(full.pixels, *expected.as_raw());
 
-    for (data, tables) in [
-        (jpeg_data.as_slice(), None),
-        (scan.as_slice(), Some(tables.as_slice())),
-    ] {
-        let decoded = decode_jpeg_rgb(data, tables, 16, 16).unwrap();
+    let sos_len = usize::from(u16::from_be_bytes([jpeg_data[sos + 2], jpeg_data[sos + 3]]));
+    for split in [sos, sos + 2 + sos_len] {
+        let mut tables = jpeg_data[..split].to_vec();
+        tables.extend_from_slice(&[0xff, 0xd9]);
+        let mut tile = vec![0xff, 0xd8];
+        tile.extend_from_slice(&jpeg_data[split..]);
+
+        let decoded = decode_jpeg_rgb(&tile, Some(&tables), 16, 16).unwrap();
         assert_eq!((decoded.width, decoded.height), expected.dimensions());
         assert_eq!(decoded.pixels, *expected.as_raw());
     }
@@ -162,6 +221,21 @@ fn progressive_jpeg_preserves_reference_pixels_at_full_and_reduced_sizes() {
         assert_eq!((decoded.width, decoded.height), expected.dimensions());
         assert_eq!(decoded.pixels, *expected.as_raw());
     }
+
+    let full = decode_jpeg_rgb(jpeg_data, None, 8, 8).unwrap();
+    let region = j2k_jpeg::Rect {
+        x: 1,
+        y: 2,
+        w: 5,
+        h: 4,
+    };
+    let decoded = decode_jpeg_rgb_region(jpeg_data, 8, 8, region).unwrap();
+    let mut expected = Vec::new();
+    for row in region.y..region.y + region.h {
+        let start = ((row * full.width + region.x) * 3) as usize;
+        expected.extend_from_slice(&full.pixels[start..start + region.w as usize * 3]);
+    }
+    assert_eq!(decoded.as_u8().unwrap(), expected);
 }
 
 #[test]

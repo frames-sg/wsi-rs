@@ -79,9 +79,14 @@ fn different_duplicate_icc_profiles_return_structure_error() {
 
     let err = source_icc_profile_from_ifds(&container, container.top_ifds(), 0, 0).unwrap_err();
 
+    let (first, second) = (container.top_ifds()[0], container.top_ifds()[1]);
     match err {
         TiffParseError::Structure(message) => {
             assert!(message.contains("multiple different TIFF ICC profiles"));
+            assert!(
+                message.ends_with(&format!("(IFD@{} vs IFD@{})", first.0, second.0)),
+                "{message}"
+            );
         }
         other => panic!("expected Structure error, got {other:?}"),
     }

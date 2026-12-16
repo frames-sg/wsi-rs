@@ -7,3 +7,4 @@ mod parse;
 mod tests;
 
 pub(crate) use model::{tags, Endian, TiffContainer};
+pub(crate) use ndpi_offsets::is_ndpi_extension;

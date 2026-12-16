@@ -127,37 +127,6 @@ struct LevelGrid {
 impl LevelGrid {
     fn of(layout: &TileLayout) -> Result<Self, WsiError> {
         match layout {
-            TileLayout::Regular {
-                tile_width,
-                tile_height,
-                tiles_across,
-                tiles_down,
-            } => Ok(Self {
-                tile_width: *tile_width,
-                tile_height: *tile_height,
-                tiles_across: *tiles_across,
-                tiles_down: *tiles_down,
-                entries: None,
-            }),
-            TileLayout::WholeLevel {
-                width,
-                height,
-                virtual_tile_width,
-                virtual_tile_height,
-            } => {
-                if *virtual_tile_width == 0 || *virtual_tile_height == 0 {
-                    return Err(WsiError::Unsupported {
-                        reason: "whole-level layout has a zero virtual tile size".into(),
-                    });
-                }
-                Ok(Self {
-                    tile_width: *virtual_tile_width,
-                    tile_height: *virtual_tile_height,
-                    tiles_across: width.div_ceil(u64::from(*virtual_tile_width)),
-                    tiles_down: height.div_ceil(u64::from(*virtual_tile_height)),
-                    entries: None,
-                })
-            }
             TileLayout::Irregular {
                 tile_advance,
                 tiles,
@@ -181,6 +150,18 @@ impl LevelGrid {
                     tiles_across: extent(&mut entries.iter().map(|&(col, _)| col)),
                     tiles_down: extent(&mut entries.iter().map(|&(_, row)| row)),
                     entries: Some(entries),
+                })
+            }
+            _ => {
+                let grid = layout.grid().ok_or_else(|| WsiError::Unsupported {
+                    reason: "whole-level layout has a zero virtual tile size".into(),
+                })?;
+                Ok(Self {
+                    tile_width: grid.tile_width,
+                    tile_height: grid.tile_height,
+                    tiles_across: grid.tiles_across,
+                    tiles_down: grid.tiles_down,
+                    entries: None,
                 })
             }
         }

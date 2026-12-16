@@ -129,9 +129,9 @@ pub(super) struct ZeissSlide {
     pub(super) preflight_file: Mutex<File>,
     pub(super) level_cache: LevelImageCache,
     pub(super) tile_cache: LocalTileCache,
-    pub(super) subblock_cache: Mutex<PrivateCache<u64, Arc<CpuTile>>>,
-    pub(super) source_flights: crate::core::cache::TileFlights<u64>,
-    pub(super) associated_cache: Mutex<PrivateCache<String, Arc<CpuTile>>>,
+    /// Decoded subblocks by file position.
+    pub(super) subblock_cache: SourceBlockCache<u64>,
+    pub(super) associated_cache: AssociatedImageCache,
     pub(super) associated_sources: HashMap<String, AttachmentInfo>,
     pub(super) subblock_origin: (i32, i32),
     pub(super) canvas_level_subblocks: Vec<Vec<usize>>,
@@ -224,19 +224,9 @@ impl ZeissSlide {
         Some(SourceEncoding::new(compression).with_sizes(decoded, attachment.data_size))
     }
 
-    pub(super) fn parse(path: &Path) -> Result<Self, WsiError> {
-        Self::parse_with_cache_config(path, CacheConfig::deterministic())
-    }
-
     fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-        if let Some(cached) = self
-            .associated_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .cloned()
-        {
-            return Ok(cached.as_ref().clone());
+        if let Some(cached) = self.associated_cache.get(name) {
+            return Ok(cached);
         }
 
         let attachment = self
@@ -253,12 +243,6 @@ impl ZeissSlide {
                 .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
             buffer
         };
-        let arc = Arc::new(buffer);
-        let retained_bytes = u64::try_from(arc.data.byte_size()).unwrap_or(u64::MAX);
-        self.associated_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(name.to_string(), arc.clone(), retained_bytes);
-        Ok(arc.as_ref().clone())
+        Ok(self.associated_cache.insert(name, buffer))
     }
 }

@@ -168,12 +168,15 @@ fn workload_accounting_covers_cache_shares_buffers_and_checksums() {
     assert!(finish_workload("empty", vec![], 0, 1, 0, Sha256::new(), None).is_err());
     assert_ne!(first.checksum_sha256, zero_elapsed.checksum_sha256);
 
-    let level = LevelResult::from(LevelInfo {
+    let level = LevelInfo {
         width: 5,
         height: 4,
         downsample: 2.0,
-    });
-    assert_eq!((level.width, level.height, level.downsample), (5, 4, 2.0));
+    };
+    assert_eq!(
+        serde_json::to_value(level).expect("level JSON"),
+        json!({"width": 5, "height": 4, "downsample": 2.0})
+    );
     assert!(elapsed_micros(Instant::now()) <= 1_000_000);
 }
 

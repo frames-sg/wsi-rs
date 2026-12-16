@@ -8,11 +8,8 @@ use j2k_jpeg::JpegError;
 
 use super::blocks::{compare_dct_coding_profile, DctProfileMismatch};
 use super::source::SourceFrame;
-use super::CropFailure;
+use super::{CropFailure, WINDOW_BLOCK_BYTES};
 use crate::error::WsiError;
-
-/// Bytes of one 8x8 block of `i16` coefficients.
-const BLOCK_BYTES: u64 = 64 * 2;
 
 /// The cropped window's quantized blocks, gathered from the stack.
 pub(super) struct WindowBlocks {
@@ -146,7 +143,7 @@ impl<'a> SourceStack<'a> {
     pub(super) fn coefficient_bytes(&self, window: &CropWindow, touched: &[TouchedPart]) -> u64 {
         let largest_part = touched.iter().map(|part| part.peak_bytes).max();
         let window_blocks: usize = self.window_block_counts(window).sum();
-        (window_blocks as u64 * BLOCK_BYTES).saturating_add(largest_part.unwrap_or(0))
+        (window_blocks as u64 * WINDOW_BLOCK_BYTES).saturating_add(largest_part.unwrap_or(0))
     }
 
     /// Entropy-decode the window of each touched part, one part at a time,

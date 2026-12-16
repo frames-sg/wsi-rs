@@ -19,13 +19,11 @@ fn check_attachment_size(
     attachment: &AttachmentInfo,
     limits: crate::SlideLimits,
 ) -> Result<(), WsiError> {
-    if attachment.data_size > limits.encoded_unit_bytes() {
-        return Err(WsiError::ResourceLimit {
-            resource: "CZI attachment",
-            requested: attachment.data_size,
-            limit: limits.encoded_unit_bytes(),
-        });
-    }
+    ensure_within(
+        "CZI attachment",
+        attachment.data_size,
+        limits.encoded_unit_bytes(),
+    )?;
     Ok(())
 }
 
@@ -293,7 +291,7 @@ fn read_attachment_prefix(
 ) -> Result<Vec<u8>, WsiError> {
     let payload_offset = attachment
         .file_position
-        .checked_add(32 + 256)
+        .checked_add(container::format::ATTACHMENT_DATA_OFFSET)
         .ok_or_else(|| WsiError::DisplayConversion("Zeiss attachment offset overflow".into()))?;
     let read_len = attachment.data_size.min(max_bytes);
     let read_len_usize = usize::try_from(read_len).map_err(|_| {

@@ -60,6 +60,12 @@ impl MetalBackendSessions {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn cooperative_requested(&self) -> bool {
+        self.cooperative_cpu_workers
+            .is_some_and(|workers| workers.get() > 1)
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn try_cooperative_decode(&self) -> Option<(NonZeroUsize, MutexGuard<'_, ()>)> {
         let requested = self.cooperative_cpu_workers?;
         let workers = requested.get().min(crate::core::batch::cpu_worker_count());

@@ -2,9 +2,6 @@ use std::io::{Read, Seek};
 
 use super::{format::*, model::*, pixel::*};
 use crate::error::WsiError;
-use crate::formats::zeiss::preflight::{
-    checked_add, preflight_error as invalid, read_exact_at, read_i32, read_segment_header, read_u64,
-};
 use crate::formats::zeiss::{MAX_CZI_DIRECTORY_BYTES, MAX_CZI_SUBBLOCKS};
 
 pub(super) fn parse_directory(
@@ -12,7 +9,7 @@ pub(super) fn parse_directory(
     file_len: u64,
     offset: u64,
 ) -> Result<(Vec<DirectorySubBlockInfo>, SubBlockStatistics), WsiError> {
-    let effective_size = read_segment_header(
+    let segment = read_segment(
         reader,
         file_len,
         offset,
@@ -20,24 +17,20 @@ pub(super) fn parse_directory(
         DIRECTORY_FIXED_BYTES,
         "subblock directory",
     )?;
-    let fixed_offset = checked_add(offset, SEGMENT_HEADER_BYTES, "directory header")?;
-    let fixed = read_exact_at(
-        reader,
-        file_len,
-        fixed_offset,
-        DIRECTORY_FIXED_BYTES as usize,
-        "subblock directory header",
-    )?;
-    let count = read_i32(&fixed, 0, "subblock count")?;
+    let count = read_i32(&segment.fixed, 0, "subblock count")?;
     if count < 0 {
         return Err(invalid("CZI subblock count is negative"));
     }
     let count = usize::try_from(count).map_err(|_| invalid("CZI subblock count is invalid"))?;
-    let payload_bytes = effective_size - DIRECTORY_FIXED_BYTES;
+    let payload_bytes = segment.size - DIRECTORY_FIXED_BYTES;
     if count > MAX_CZI_SUBBLOCKS || payload_bytes > MAX_CZI_DIRECTORY_BYTES {
         return Err(invalid("CZI subblock directory exceeds its safety limit"));
     }
-    let mut cursor = checked_add(fixed_offset, DIRECTORY_FIXED_BYTES, "directory payload")?;
+    let mut cursor = checked_add(
+        segment.fixed_offset,
+        DIRECTORY_FIXED_BYTES,
+        "directory payload",
+    )?;
     let end = checked_add(cursor, payload_bytes, "directory payload")?;
     let mut subblocks = Vec::with_capacity(count);
     let mut statistics = SubBlockStatistics::default();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::types::{ColorSpace, CpuTileData, CpuTileLayout};
 use crate::decode::jp2k_backend::DecodedInterleavedImage;
 
 #[test]

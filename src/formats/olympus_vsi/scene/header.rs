@@ -6,7 +6,9 @@ use std::path::Path;
 
 use byteorder::{LittleEndian, ReadBytesExt};
 
-use crate::core::limits::{checked_product_to_usize, MAX_DECODED_IMAGE_BYTES};
+use crate::core::limits::{
+    checked_product_to_usize, ensure_within, reserved_vec, MAX_DECODED_IMAGE_BYTES,
+};
 use crate::core::registry::OpenBudget;
 use crate::core::types::SampleType;
 use crate::error::WsiError;
@@ -85,22 +87,14 @@ impl EtsHeader {
             })
             .unwrap_or(u64::MAX);
         let decoded_limit = MAX_DECODED_IMAGE_BYTES.min(budget.limits().decoded_output_bytes());
-        if decoded_tile_bytes > decoded_limit {
-            return Err(WsiError::ResourceLimit {
-                resource: "decoded output",
-                requested: decoded_tile_bytes,
-                limit: decoded_limit,
-            });
-        }
+        ensure_within("decoded output", decoded_tile_bytes, decoded_limit)?;
         budget.retain_metadata(u64::try_from(background_len).unwrap_or(u64::MAX))?;
-        let mut background = Vec::new();
-        background
-            .try_reserve_exact(background_len)
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "Olympus ETS background metadata",
-                requested: u64::try_from(background_len).unwrap_or(u64::MAX),
-                limit: budget.limits().aggregate_metadata_bytes(),
-            })?;
+        let mut background = reserved_vec(
+            background_len,
+            "Olympus ETS background metadata",
+            u64::try_from(background_len).unwrap_or(u64::MAX),
+            budget.limits().aggregate_metadata_bytes(),
+        )?;
         background.resize(background_len, 0);
         file.read_exact(&mut background)?;
         let remaining_background = ETS_BACKGROUND_BYTES as usize - background_len;

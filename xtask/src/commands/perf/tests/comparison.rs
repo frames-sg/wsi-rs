@@ -2,6 +2,41 @@ use super::*;
 use crate::commands::perf::PERF_CAPTURE_SCHEMA_VERSION;
 use serde_json::{json, Value};
 
+// These tests build captures as JSON. Each adapter parses it the way
+// `perf-compare` does before it compares captures.
+fn comparison_summaries(before: &Value, after: &Value) -> Result<Vec<MetricSummary>, String> {
+    super::comparison_summaries(
+        &CaptureDocument::parse(before)?,
+        &CaptureDocument::parse(after)?,
+    )
+}
+
+fn comparable_previous_summaries(
+    before: &Value,
+    after: &Value,
+    summaries: Vec<MetricSummary>,
+) -> Result<Vec<MetricSummary>, String> {
+    super::comparable_previous_summaries(
+        &CaptureDocument::parse(before)?,
+        &CaptureDocument::parse(after)?,
+        summaries,
+    )
+}
+
+fn validate_same_engine_inputs(before: &Value, after: &Value) -> Result<(), String> {
+    super::validate_same_engine_inputs(
+        &CaptureDocument::parse(before)?,
+        &CaptureDocument::parse(after)?,
+    )
+}
+
+/// Whether the captures form an OpenSlide and wsi-rs pair, in either order.
+fn openslide_capture_pair(first: &Value, second: &Value) -> Option<()> {
+    let first = CaptureDocument::parse(first).expect("first capture");
+    let second = CaptureDocument::parse(second).expect("second capture");
+    super::openslide_capture_pair(&first, &second).map(|_| ())
+}
+
 fn compare_captures(before: &Value, after: &Value) -> Result<Vec<Regression>, String> {
     Ok(regressions_from_summaries(&comparison_summaries(
         before, after,

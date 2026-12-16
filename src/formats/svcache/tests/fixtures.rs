@@ -8,9 +8,11 @@ pub(super) fn single_level_svcache_metadata(
     tiles: Vec<Option<TileMeta>>,
 ) -> SvcacheMetadata {
     SvcacheMetadata {
+        metadata_sha256: None,
         schema_version: SCHEMA_VERSION,
         complete,
         source: fingerprint_source(source_path).unwrap(),
+        source_dependencies: Vec::new(),
         properties: Vec::new(),
         scenes: vec![SceneMeta {
             id: "scene-0".into(),
@@ -33,6 +35,9 @@ pub(super) fn single_level_svcache_metadata(
             }],
         }],
         associated: Vec::new(),
+        icc_profile_blobs: Vec::new(),
+        icc_profiles: Vec::new(),
+        source_icc_profiles: Vec::new(),
     }
 }
 

@@ -45,12 +45,7 @@ pub(super) fn bitmap_from_raw_subblock(
     // WSI composition consumes the codec's RGB tile directly.
     let tile = tile_from_raw_subblock(raw, limits)?;
     let bgr = match &tile.data {
-        CpuTileData::U8(values) => values
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|p| [p[2], p[1], p[0]])
-            .collect(),
+        CpuTileData::U8(values) => super::raster::swapping_red_and_blue::<_, 3>(values),
         CpuTileData::U16(values) => values
             .as_chunks::<3>()
             .0

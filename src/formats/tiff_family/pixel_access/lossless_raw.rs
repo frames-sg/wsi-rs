@@ -2,6 +2,7 @@
 //! strip-level tiles and NDPI whole-level JPEGs.
 
 use super::*;
+use crate::core::limits::ensure_within;
 use crate::decode::jpeg::frame::{merge_missing_jpeg_tables, parse_jpeg_frame_info, JpegFrameInfo};
 use crate::decode::jpeg::lossless::{
     lossless_crop_coefficient_budget, lossless_crop_jpeg_stack, lossless_crop_or_whole_jpeg,
@@ -145,14 +146,7 @@ impl TiffPixelReader {
                 "lossless JPEG crop sources and output",
             ),
         };
-        if requested > limit {
-            return Err(WsiError::ResourceLimit {
-                resource,
-                requested,
-                limit,
-            });
-        }
-        Ok(())
+        ensure_within(resource, requested, limit).map(drop)
     }
 
     /// Transient bytes a raw read of `req` reserves when it returns stored
@@ -216,15 +210,7 @@ impl TiffPixelReader {
         resource: &'static str,
     ) -> Result<(), WsiError> {
         let limit = self.container.limits().encoded_unit_bytes();
-        let requested = len as u64;
-        if requested > limit {
-            return Err(WsiError::ResourceLimit {
-                resource,
-                requested,
-                limit,
-            });
-        }
-        Ok(())
+        ensure_within(resource, len as u64, limit).map(drop)
     }
 
     /// The bytes of `unit`'s single segment, refused above the encoded-unit
@@ -239,13 +225,7 @@ impl TiffPixelReader {
             });
         };
         let limit = self.container.limits().encoded_unit_bytes();
-        if segment.length > limit {
-            return Err(WsiError::ResourceLimit {
-                resource: "encoded tile/frame unit",
-                requested: segment.length,
-                limit,
-            });
-        }
+        ensure_within("encoded tile/frame unit", segment.length, limit)?;
         self.container
             .pread(segment.offset, segment.length)
             .map_err(|err| err.into_wsi_error(self.container.path()))

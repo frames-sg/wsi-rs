@@ -298,4 +298,49 @@ fn tile_layout_extreme_region_coordinates_return_no_hits_instead_of_panicking() 
         .is_empty());
 }
 
+#[test]
+fn whole_level_fractional_region_reads_through_the_virtual_grid() {
+    let layout = TileLayout::WholeLevel {
+        width: 1000,
+        height: 300,
+        virtual_tile_width: 256,
+        virtual_tile_height: 256,
+    };
+
+    // The region runs past the 4x2 virtual grid on both axes.
+    let tiles = layout.tiles_for_fractional_region(700.5, 200.25, 400, 200);
+
+    let cells: Vec<_> = tiles.iter().map(|hit| (hit.col, hit.row)).collect();
+    assert_eq!(cells, [(3, 1), (2, 1), (3, 0), (2, 0)]);
+    assert_eq!(
+        (tiles[3].dest_x_f64, tiles[3].dest_y_f64),
+        (-188.5, -200.25)
+    );
+    assert_eq!(
+        layout.grid(),
+        Some(TileGrid {
+            tile_width: 256,
+            tile_height: 256,
+            tiles_across: 4,
+            tiles_down: 2,
+        })
+    );
+}
+
+#[test]
+fn whole_level_zero_virtual_tile_size_has_no_grid_and_no_fractional_hits() {
+    for (virtual_tile_width, virtual_tile_height) in [(0, 256), (256, 0)] {
+        let layout = TileLayout::WholeLevel {
+            width: 1024,
+            height: 1024,
+            virtual_tile_width,
+            virtual_tile_height,
+        };
+        assert_eq!(layout.grid(), None);
+        assert!(layout
+            .tiles_for_fractional_region(0.5, 0.5, 64, 64)
+            .is_empty());
+    }
+}
+
 // --- Compression ---

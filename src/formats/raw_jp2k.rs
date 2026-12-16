@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
-use crate::core::limits::{read_to_end_bounded, MAX_COMPRESSED_INPUT_BYTES};
+use crate::core::limits::{ensure_within, read_to_end_bounded, MAX_COMPRESSED_INPUT_BYTES};
 use crate::core::registry::{
     BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, DatasetReader, FormatProbe,
     ManagedSlideReader, ProbeConfidence, ProbeResult, SlideReader,
@@ -16,19 +16,16 @@ use crate::core::types::{
     AssociatedImage, AxesShape, ByteRange, ChannelInfo, Compression, CpuTile, Dataset,
     EncodedCodec, EncodedTilePhotometricInterpretation, EncodedUnit, Level, NotAddressableReason,
     PixelRect, PlaneSelection, RawCompressedTile, RegionRequest, SampleType, Scene, Series,
-    StoredFraming, StoredTile, TileCodecKind, TileLayout, TileLocation, TileRequest,
-    TileViewRequest,
+    StoredFraming, TileCodecKind, TileLayout, TileLocation, TileRequest, TileViewRequest,
 };
 use crate::decode::jp2k::{
-    decode_jp2k_region_to_sample_buffer, decode_jp2k_to_sample_buffer,
-    jp2k_decodable_reduction_levels, reduced_jp2k_dimensions, Jp2kColorSpace,
+    codec_error, jp2k_decodable_reduction_levels, reduced_jp2k_dimensions, CodestreamSource,
 };
 use crate::decode::jp2k_codestream::{codestream_header_from_view, validate_component_contract};
 use crate::error::WsiError;
 use crate::properties::Properties;
-use j2k::{CpuDecodeParallelism, J2kReferenceGrid};
+use j2k::J2kReferenceGrid;
 use j2k_core::Rect;
-use rayon::prelude::*;
 
 #[cfg(test)]
 mod tests;
@@ -128,16 +125,10 @@ fn open_raw_jp2k(
         .metadata()
         .map_err(|source| WsiError::io_with_path(path, source))?
         .len();
-    if declared_len > max_input {
-        return Err(WsiError::ResourceLimit {
-            resource: "encoded tile/frame unit",
-            requested: declared_len,
-            limit: max_input,
-        });
-    }
+    ensure_within("encoded tile/frame unit", declared_len, max_input)?;
     let data = read_to_end_bounded(file, max_input, "raw JP2K input")
         .map_err(|source| WsiError::io_with_path(path, source))?;
-    let view = j2k::J2kView::parse(&data).map_err(|error| WsiError::Jp2k(error.to_string()))?;
+    let view = j2k::J2kView::parse(&data).map_err(codec_error)?;
     if let Some(layout) = &view.info().tile_layout {
         // Every tile needs at least one 12-byte SOT segment and a 2-byte
         // SOD marker. Bound the declared grid before reduction probing or
@@ -159,10 +150,10 @@ fn open_raw_jp2k(
             path,
             &data,
             &reference_grid,
-            jp2k_decodable_reduction_levels(&data)?,
+            jp2k_decodable_reduction_levels(view)?,
             grid,
         )?,
-        data,
+        source: CodestreamSource::new(data, reference_grid)?,
         path: Arc::from(path),
         width: header.image_width,
         height: header.image_height,
@@ -229,26 +220,15 @@ fn raw_codestream_quickhash(path: &Path, data: &[u8]) -> Result<String, WsiError
 }
 
 fn rgb_channels() -> Vec<ChannelInfo> {
-    vec![
-        ChannelInfo {
-            name: Some("R".into()),
-            color: Some([255, 0, 0]),
+    [("R", [255, 0, 0]), ("G", [0, 255, 0]), ("B", [0, 0, 255])]
+        .into_iter()
+        .map(|(name, color)| ChannelInfo {
+            name: Some(name.into()),
+            color: Some(color),
             excitation_nm: None,
             emission_nm: None,
-        },
-        ChannelInfo {
-            name: Some("G".into()),
-            color: Some([0, 255, 0]),
-            excitation_nm: None,
-            emission_nm: None,
-        },
-        ChannelInfo {
-            name: Some("B".into()),
-            color: Some([0, 0, 255]),
-            excitation_nm: None,
-            emission_nm: None,
-        },
-    ]
+        })
+        .collect()
 }
 
 fn is_one_tile(level: &Level) -> bool {
@@ -265,7 +245,7 @@ fn is_one_tile(level: &Level) -> bool {
 struct RawJp2kReader {
     dataset: Dataset,
     /// The whole file, which is the codestream.
-    data: Vec<u8>,
+    source: CodestreamSource,
     /// The file as opened, shared by its tile location.
     path: Arc<Path>,
     width: u32,
@@ -283,12 +263,13 @@ struct TileDecode {
 }
 
 impl RawJp2kReader {
-    fn level_count(&self) -> usize {
-        self.dataset.scenes[0].series[0].levels.len()
-    }
-
     fn levels(&self) -> &[Level] {
         &self.dataset.scenes[0].series[0].levels
+    }
+
+    /// Bytes of the codestream, which every read holds whole.
+    fn codestream_len(&self) -> u64 {
+        u64::try_from(self.source.bytes().len()).unwrap_or(u64::MAX)
     }
 
     fn tile_decode(&self, req: &TileRequest) -> Result<TileDecode, WsiError> {
@@ -323,39 +304,13 @@ impl RawJp2kReader {
         })
     }
 
-    fn decode_tile(
-        &self,
-        tile: TileDecode,
-        parallelism: CpuDecodeParallelism,
-    ) -> Result<CpuTile, WsiError> {
-        if tile.whole_level && tile.reduction == 0 {
-            return decode_jp2k_to_sample_buffer(
-                &self.data,
-                self.width,
-                self.height,
-                Jp2kColorSpace::Rgb,
-            );
-        }
-        decode_jp2k_region_to_sample_buffer(
-            &self.data,
-            tile.region,
-            tile.reduction,
-            parallelism,
-            Jp2kColorSpace::Rgb,
-        )
-    }
-
     fn validate_request(&self, req: &TileRequest) -> Result<(), WsiError> {
-        if req.scene.get() != 0
-            || req.series.get() != 0
-            || req.level.get() as usize >= self.level_count()
+        let level_count = self.levels().len();
+        if req.scene.get() != 0 || req.series.get() != 0 || req.level.get() as usize >= level_count
         {
             return Err(WsiError::tile_read(
                 req,
-                format!(
-                    "raw JP2K source has one scene, one series, and {} levels",
-                    self.level_count()
-                ),
+                format!("raw JP2K source has one scene, one series, and {level_count} levels"),
             ));
         }
         if req.plane.get() != PlaneSelection::default() {
@@ -400,7 +355,7 @@ impl RawJp2kReader {
         backend: j2k_core::BackendRequest,
     ) -> crate::decode::jp2k::Jp2kDecodeJob<'_> {
         crate::decode::jp2k::Jp2kDecodeJob {
-            data: Cow::Borrowed(self.data.as_slice()),
+            data: Cow::Borrowed(self.source.bytes()),
             expected_width: self.width,
             expected_height: self.height,
             rgb_color_space: true,
@@ -419,33 +374,21 @@ impl SlideReader for RawJp2kReader {
     }
 
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
-        // One tile alone decodes fastest with the codec's own parallelism.
-        self.decode_tile(self.tile_decode(req)?, CpuDecodeParallelism::Auto)
+        crate::core::batch::exactly_one(
+            self.read_tiles_cpu(std::slice::from_ref(req))?,
+            "raw JP2K tile",
+        )
     }
 
     fn read_tiles_cpu(&self, reqs: &[TileRequest]) -> Result<Vec<CpuTile>, WsiError> {
-        if reqs.len() <= 1 {
-            return reqs.iter().map(|req| self.read_tile_cpu(req)).collect();
-        }
-        let tiles = reqs
+        let regions = reqs
             .iter()
-            .map(|req| self.tile_decode(req))
+            .map(|req| {
+                let tile = self.tile_decode(req)?;
+                Ok((tile.region, tile.reduction))
+            })
             .collect::<Result<Vec<_>, WsiError>>()?;
-        // Grid tiles decode serially side by side, so J2K streams each tile's
-        // Tier-1 in bands; a whole level keeps the codec's own parallelism.
-        crate::core::batch::install_codec_cpu(|| {
-            tiles
-                .par_iter()
-                .map(|&tile| {
-                    let parallelism = if tile.whole_level {
-                        CpuDecodeParallelism::Auto
-                    } else {
-                        CpuDecodeParallelism::Serial
-                    };
-                    self.decode_tile(tile, parallelism)
-                })
-                .collect()
-        })
+        crate::core::batch::install_codec_cpu(|| self.source.read_cpu(&regions))
     }
 
     #[cfg(feature = "metal")]
@@ -468,8 +411,8 @@ impl SlideReader for RawJp2kReader {
                 Ok((tile.region, tile.reduction))
             })
             .collect::<Result<Vec<_>, WsiError>>()?;
-        crate::decode::jp2k::map_tile_results(
-            crate::decode::jp2k::decode_region_batch_jp2k_metal(&self.data, &regions, sessions),
+        crate::core::batch::map_tile_results(
+            crate::decode::jp2k::decode_region_batch_jp2k_metal(&self.source, &regions, sessions),
             reqs,
         )
     }
@@ -516,7 +459,7 @@ impl SlideReader for RawJp2kReader {
             let Rect { x, y, w, h } = tile.region;
             builder = builder.tile_region(PixelRect::new(x, y, w, h));
         }
-        Ok(builder.data(self.data.clone()).build()?)
+        Ok(builder.shared_data(self.source.bytes_owner()).build()?)
     }
 
     /// The whole file when full resolution is one tile. Other tiles are
@@ -529,7 +472,7 @@ impl SlideReader for RawJp2kReader {
                 NotAddressableReason::CodestreamWindow,
             ));
         }
-        let file_len = u64::try_from(self.data.len()).unwrap_or(u64::MAX);
+        let file_len = self.codestream_len();
         let codec = EncodedCodec::new(
             Compression::Jp2kRgb,
             8,
@@ -540,29 +483,25 @@ impl SlideReader for RawJp2kReader {
             .segment(ByteRange::new(0, file_len))
             .framing(StoredFraming::Standalone)
             .build(file_len)?;
-        Ok(TileLocation::Stored(StoredTile::new(
-            self.width,
-            self.height,
-            vec![unit],
-        )?))
+        TileLocation::stored_unit(self.width, self.height, unit)
     }
 }
 
 impl ManagedSlideReader for RawJp2kReader {
     fn tile_encoded_upper_bound(&self, _req: &TileRequest) -> Result<u64, WsiError> {
-        Ok(u64::try_from(self.data.len()).unwrap_or(u64::MAX))
+        Ok(self.codestream_len())
     }
 
     fn tile_batch_encoded_upper_bound(&self, reqs: &[TileRequest]) -> Result<u64, WsiError> {
         Ok(if reqs.is_empty() {
             0
         } else {
-            u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+            self.codestream_len()
         })
     }
 
     fn display_tile_encoded_upper_bound(&self, _req: &TileViewRequest) -> Result<u64, WsiError> {
-        Ok(u64::try_from(self.data.len()).unwrap_or(u64::MAX))
+        Ok(self.codestream_len())
     }
 
     fn associated_encoded_upper_bound(&self, _name: &str) -> Result<u64, WsiError> {
@@ -570,6 +509,6 @@ impl ManagedSlideReader for RawJp2kReader {
     }
 
     fn region_fastpath_encoded_upper_bound(&self, _req: &RegionRequest) -> Result<u64, WsiError> {
-        Ok(u64::try_from(self.data.len()).unwrap_or(u64::MAX))
+        Ok(self.codestream_len())
     }
 }

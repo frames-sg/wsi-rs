@@ -79,6 +79,22 @@ fn channels_normalize_rgb_and_argb_colors_and_keep_first_channel() {
 }
 
 #[test]
+fn channel_color_that_splits_a_character_is_ignored() {
+    // Six and eight bytes whose hex pairs start or end inside the two-byte character.
+    for value in ["#ffa\u{e9}123", "a\u{e9}123"] {
+        let summary = MetadataSummary {
+            channels: vec![CziChannelInfo {
+                index: 0,
+                color: Some(value.into()),
+                ..CziChannelInfo::default()
+            }],
+            ..MetadataSummary::default()
+        };
+        assert_eq!(build_channels(&summary)[0].color, None, "{value:?}");
+    }
+}
+
+#[test]
 fn scene_indices_prefer_observed_nonnegative_scenes_and_bound_metadata_fallback() {
     let statistics = statistics_with_scenes(&[
         (-1, IntRect::new(0, 0, 1, 1)),

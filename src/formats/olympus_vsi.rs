@@ -1,8 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use j2k_core::BackendRequest;
-
 use crate::core::registry::{
     BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, DatasetReader, FormatProbe,
     ManagedSlideReader, ProbeConfidence, ProbeResult, SlideReader,
@@ -68,6 +66,14 @@ impl SlideReader for OlympusVsiReader {
         &self.slide.dataset
     }
 
+    fn source_dependencies(&self) -> Vec<std::path::PathBuf> {
+        self.slide
+            .scenes
+            .iter()
+            .map(|scene| scene.path.clone())
+            .collect()
+    }
+
     fn read_tiles_cpu(&self, reqs: &[TileRequest]) -> Result<Vec<CpuTile>, WsiError> {
         let mut output = vec![None; reqs.len()];
         let mut jobs = Vec::new();
@@ -85,7 +91,7 @@ impl SlideReader for OlympusVsiReader {
             if let Some(tile) = tile {
                 jobs.push(
                     scene
-                        .prepare_tile(tile, BackendRequest::Cpu)
+                        .prepare_tile(tile)
                         .map_err(|err| WsiError::tile_read(req, err.to_string()))?,
                 );
                 slots.push(slot);
@@ -110,7 +116,13 @@ impl SlideReader for OlympusVsiReader {
     }
 
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
-        self.read_tile_with_backend(req, BackendRequest::Cpu)
+        let (scene, level, tile) = self.tile_for_request(req)?;
+        match tile {
+            Some(tile) => scene
+                .decode_tile(tile)
+                .map_err(|err| WsiError::tile_read(req, err.to_string())),
+            None => scene.background_tile(level.tile_width, level.tile_height),
+        }
     }
 
     fn tile_codec_kind(&self, req: &TileRequest) -> TileCodecKind {
@@ -163,9 +175,9 @@ impl SlideReader for OlympusVsiReader {
         sessions: &crate::output::metal::MetalBackendSessions,
     ) -> Result<Vec<crate::output::metal::MetalDeviceTile>, WsiError> {
         let stored = self.stored_jp2k_tiles(reqs, None)?;
-        crate::decode::jp2k::map_tile_results(
+        crate::core::batch::map_tile_results(
             crate::decode::jp2k::decode_batch_jp2k_metal(
-                &stored.jobs(BackendRequest::Metal),
+                &stored.jobs(j2k_core::BackendRequest::Metal),
                 sessions,
             ),
             reqs,
@@ -179,9 +191,9 @@ impl SlideReader for OlympusVsiReader {
         sessions: &crate::output::cuda::CudaBackendSessions,
     ) -> Result<Vec<crate::output::cuda::CudaDeviceTile>, WsiError> {
         let stored = self.stored_jp2k_tiles(reqs, None)?;
-        crate::decode::jp2k::map_tile_results(
+        crate::core::batch::map_tile_results(
             crate::decode::jp2k::decode_batch_jp2k_cuda(
-                &stored.jobs(BackendRequest::Cuda),
+                &stored.jobs(j2k_core::BackendRequest::Cuda),
                 sessions,
             ),
             reqs,
@@ -199,7 +211,10 @@ struct StoredJp2kTiles<'a> {
 
 #[cfg(any(feature = "metal", feature = "cuda"))]
 impl StoredJp2kTiles<'_> {
-    fn jobs(&self, backend: BackendRequest) -> Vec<crate::decode::jp2k::Jp2kDecodeJob<'_>> {
+    fn jobs(
+        &self,
+        backend: j2k_core::BackendRequest,
+    ) -> Vec<crate::decode::jp2k::Jp2kDecodeJob<'_>> {
         self.slots
             .iter()
             .map(|(scene, index)| scene.jp2k_job(&self.payloads[*index], backend))
@@ -240,20 +255,6 @@ impl OlympusVsiReader {
             slots.push((scene, index));
         }
         Ok(StoredJp2kTiles { payloads, slots })
-    }
-
-    fn read_tile_with_backend(
-        &self,
-        req: &TileRequest,
-        backend: BackendRequest,
-    ) -> Result<CpuTile, WsiError> {
-        let (scene, level, tile) = self.tile_for_request(req)?;
-        match tile {
-            Some(tile) => scene
-                .decode_tile(tile, backend)
-                .map_err(|err| WsiError::tile_read(req, err.to_string())),
-            None => scene.background_tile(level.tile_width, level.tile_height),
-        }
     }
 
     fn tile_for_request(

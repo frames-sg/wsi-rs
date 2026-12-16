@@ -1,11 +1,13 @@
-use super::storage::{fingerprint_source, read_svcache, svcache_matches_source};
+use super::storage::{
+    cache_was_built_from, fingerprint_slide, read_svcache, MAX_METADATA_BYTES, MAX_TILES_PER_LEVEL,
+};
 use super::*;
 
-/// The opened source slide, its fingerprint and a scratch payload file, with
-/// the output directory created.
+/// The opened source slide, the metadata of a cache of it that holds no
+/// tiles yet, and a scratch payload file, with the output directory created.
 struct BuildSource {
     slide: Slide,
-    fingerprint: SourceFingerprint,
+    metadata: SvcacheMetadata,
     payload: File,
 }
 
@@ -13,14 +15,22 @@ impl BuildSource {
     fn open(source_path: &Path, out_path: &Path) -> Result<Self, WsiError> {
         let registry = FormatRegistry::builtin_native();
         let source = registry.open(source_path)?;
+        let (fingerprint, dependencies) =
+            fingerprint_slide(source_path, source.source_dependencies())?;
         let slide = Slide::from_source_with_cache_bytes(source, 256 * 1024 * 1024);
-        let fingerprint = fingerprint_source(source_path)?;
         let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
+        let payload = tempfile::tempfile()?;
+        let metadata = partial_svcache_metadata(
+            fingerprint,
+            dependencies,
+            slide.dataset(),
+            metadata_shell(slide.dataset()),
+        );
         Ok(Self {
             slide,
-            fingerprint,
-            payload: tempfile::tempfile()?,
+            metadata,
+            payload,
         })
     }
 }
@@ -28,43 +38,56 @@ impl BuildSource {
 pub fn build_svcache(source_path: &Path, out_path: &Path) -> Result<(), WsiError> {
     let BuildSource {
         slide,
-        fingerprint,
+        mut metadata,
         mut payload,
     } = BuildSource::open(source_path, out_path)?;
-    let mut scenes = metadata_shell(slide.dataset())?;
-    for ((scene_idx, series_idx, level_idx), level) in indexed_levels_mut(&mut scenes) {
-        level.tiles = Vec::with_capacity(
-            usize::try_from(level.tiles_across.saturating_mul(level.tiles_down)).unwrap_or(0),
-        );
-        for row in 0..level.tiles_down {
-            for col in 0..level.tiles_across {
-                let request = TileViewRequest {
-                    scene: scene_idx.into(),
-                    series: series_idx.into(),
-                    level: (level_idx as u32).into(),
-                    plane: PlaneSelection::default().into(),
-                    col: i64::try_from(col).unwrap_or(i64::MAX),
-                    row: i64::try_from(row).unwrap_or(i64::MAX),
-                    tile_width: level.tile_width,
-                    tile_height: level.tile_height,
-                };
-                let tile = slide.read_display_tile(&request)?;
-                level
-                    .tiles
-                    .push(Some(write_tile_payload(&mut payload, &tile)?));
+    for ((scene_idx, series_idx, level_idx), axes, level) in
+        indexed_levels_mut(&mut metadata.scenes)
+    {
+        let tile_count = level
+            .tile_count(axes)
+            .filter(|count| *count <= MAX_TILES_PER_LEVEL)
+            .ok_or(WsiError::ResourceLimit {
+                resource: "svcache complete tile index",
+                requested: u64::MAX,
+                limit: MAX_TILES_PER_LEVEL,
+            })?;
+        let tile_count = usize::try_from(tile_count).unwrap_or(usize::MAX);
+        let index_bytes = entry_bytes::<Option<TileMeta>>(tile_count);
+        let index_limit = crate::SlideLimits::default().tile_index_bytes();
+        ensure_within("svcache complete tile index", index_bytes, index_limit)?;
+        level.tiles = reserved_vec(
+            tile_count,
+            "svcache complete tile index",
+            index_bytes,
+            index_limit,
+        )?;
+        // A dense index stores tiles in tile-index order: planes, then rows.
+        for plane in axes.planes() {
+            for row in 0..level.tiles_down {
+                for col in 0..level.tiles_across {
+                    let request = TileViewRequest {
+                        scene: scene_idx.into(),
+                        series: series_idx.into(),
+                        level: (level_idx as u32).into(),
+                        plane: plane.into(),
+                        col: i64::try_from(col).unwrap_or(i64::MAX),
+                        row: i64::try_from(row).unwrap_or(i64::MAX),
+                        tile_width: level.tile_width,
+                        tile_height: level.tile_height,
+                    };
+                    let tile = slide.read_display_tile(&request)?;
+                    level
+                        .tiles
+                        .push(Some(write_tile_payload(&mut payload, &tile)?));
+                }
             }
         }
     }
 
-    let associated = build_associated_payloads(&slide, &mut payload)?;
-    let metadata = SvcacheMetadata {
-        schema_version: SCHEMA_VERSION,
-        complete: true,
-        source: fingerprint,
-        properties: dataset_properties(slide.dataset()),
-        scenes,
-        associated,
-    };
+    metadata.associated =
+        build_associated_payloads(&slide, &mut payload, &mut metadata.icc_profile_blobs)?;
+    metadata.complete = true;
     write_svcache_file(out_path, &metadata, payload)
 }
 
@@ -193,13 +216,6 @@ impl PartialTileInput<'_> {
     }
 }
 
-struct PartialTileSlot {
-    index: u64,
-    scene_idx: usize,
-    series_idx: usize,
-    level_idx: usize,
-}
-
 fn build_partial_svcache_with_existing_policy(
     source_path: &Path,
     out_path: &Path,
@@ -208,17 +224,13 @@ fn build_partial_svcache_with_existing_policy(
 ) -> Result<usize, WsiError> {
     let BuildSource {
         slide,
-        fingerprint,
+        mut metadata,
         mut payload,
     } = BuildSource::open(source_path, out_path)?;
-    let mut metadata = partial_svcache_metadata(
-        fingerprint,
-        slide.dataset(),
-        metadata_shell(slide.dataset())?,
-    );
     let _copied = copy_existing_svcache_tiles_with_policy(
         out_path,
-        source_path,
+        &metadata.source,
+        &metadata.source_dependencies,
         &mut metadata.scenes,
         &mut payload,
         existing_tile_policy,
@@ -226,15 +238,17 @@ fn build_partial_svcache_with_existing_policy(
 
     let mut written = 0usize;
     for input in unique_partial_tile_inputs(inputs) {
-        let slot = partial_tile_slot(&metadata, input.selection())?;
-        let level =
-            &mut metadata.scenes[slot.scene_idx].series[slot.series_idx].levels[slot.level_idx];
-        if level.tile_meta_for_index(slot.index).is_some() {
+        let selection = input.selection();
+        let index = selected_tile_index(&metadata, selection)?;
+        // The index exists only when the selection's scene, series and level do.
+        let level = &mut metadata.scenes[selection.scene.get()].series[selection.series.get()]
+            .levels[selection.level.get() as usize];
+        if level.tile_meta_for_index(index).is_some() {
             continue;
         }
         let tile_meta =
             input.write_payload(&slide, &mut payload, level.tile_width, level.tile_height)?;
-        level.insert_tile_for_index(slot.index, tile_meta);
+        level.insert_tile_for_index(index, tile_meta);
         written += 1;
     }
 
@@ -264,74 +278,53 @@ fn partial_tile_selection_sort_key(
     )
 }
 
-fn partial_tile_slot(
+/// The index `selection` has among its level's tiles, or the error for the
+/// first part of the selection that is out of range.
+fn selected_tile_index(
     metadata: &SvcacheMetadata,
     selection: SvcacheTileSelection,
-) -> Result<PartialTileSlot, WsiError> {
-    let level = metadata.level(
-        selection.scene.get(),
-        selection.series.get(),
-        selection.level.get(),
-    )?;
-    let index = level.tile_index(selection.col, selection.row, selection.level.get())?;
-    Ok(PartialTileSlot {
-        index,
-        scene_idx: selection.scene.get(),
-        series_idx: selection.series.get(),
-        level_idx: selection.level.get() as usize,
-    })
+) -> Result<u64, WsiError> {
+    let request = TileRequest::new(
+        selection.scene,
+        selection.series,
+        selection.level,
+        selection.col,
+        selection.row,
+    )
+    .with_plane(selection.plane);
+    Ok(metadata.tile_slot(&request)?.1)
 }
 
-fn partial_svcache_metadata(
+pub(super) fn partial_svcache_metadata(
     source: SourceFingerprint,
+    source_dependencies: Vec<SourceFingerprint>,
     dataset: &Dataset,
     scenes: Vec<SceneMeta>,
 ) -> SvcacheMetadata {
+    let (icc_profile_blobs, icc_profiles, source_icc_profiles) = dataset_icc_metadata(dataset);
     SvcacheMetadata {
+        metadata_sha256: None,
         schema_version: SCHEMA_VERSION,
         complete: false,
         source,
+        source_dependencies,
         properties: dataset_properties(dataset),
         scenes,
         associated: Vec::new(),
+        icc_profile_blobs,
+        icc_profiles,
+        source_icc_profiles,
     }
 }
 
 fn dataset_properties(dataset: &Dataset) -> Vec<(String, String)> {
-    dataset
+    let mut properties = dataset
         .properties
         .iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect()
-}
-
-fn scene_metadata(scene: &Scene, series: Vec<SeriesMeta>) -> SceneMeta {
-    SceneMeta {
-        id: scene.id.clone(),
-        name: scene.name.clone(),
-        series,
-    }
-}
-
-fn series_metadata(series: &Series, levels: Vec<LevelMeta>) -> SeriesMeta {
-    SeriesMeta {
-        id: series.id.clone(),
-        axes: AxesMeta {
-            z: series.axes.z,
-            c: series.axes.c,
-            t: series.axes.t,
-        },
-        sample_type: SampleTypeMeta::Uint8,
-        channels: series
-            .channels
-            .iter()
-            .map(|channel| ChannelMeta {
-                name: channel.name.clone(),
-                color: channel.color,
-            })
-            .collect(),
-        levels,
-    }
+        .collect::<Vec<_>>();
+    properties.sort_by(|left, right| left.0.cmp(&right.0));
+    properties
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,50 +335,75 @@ pub(super) enum ExistingTilePolicy {
 
 pub(super) fn copy_existing_svcache_tiles_with_policy(
     out_path: &Path,
-    source_path: &Path,
+    source: &SourceFingerprint,
+    source_dependencies: &[SourceFingerprint],
     scenes: &mut [SceneMeta],
     payload: &mut File,
     policy: ExistingTilePolicy,
 ) -> Result<usize, WsiError> {
     match policy {
-        ExistingTilePolicy::Preserve => {
-            copy_existing_svcache_tiles(out_path, source_path, scenes, payload)
-        }
+        ExistingTilePolicy::Preserve => copy_existing_svcache_tiles_for_fingerprints(
+            out_path,
+            source,
+            source_dependencies,
+            scenes,
+            payload,
+        ),
         ExistingTilePolicy::Replace => Ok(0),
     }
 }
 
+#[cfg(test)]
 pub(super) fn copy_existing_svcache_tiles(
     out_path: &Path,
     source_path: &Path,
     scenes: &mut [SceneMeta],
     payload: &mut File,
 ) -> Result<usize, WsiError> {
-    if !out_path.is_file() || !svcache_matches_source(out_path, source_path)? {
+    let reader = FormatRegistry::builtin_native().open(source_path)?;
+    let (source, dependencies) = fingerprint_slide(source_path, reader.source_dependencies())?;
+    copy_existing_svcache_tiles_for_fingerprints(out_path, &source, &dependencies, scenes, payload)
+}
+
+fn copy_existing_svcache_tiles_for_fingerprints(
+    out_path: &Path,
+    source: &SourceFingerprint,
+    source_dependencies: &[SourceFingerprint],
+    scenes: &mut [SceneMeta],
+    payload: &mut File,
+) -> Result<usize, WsiError> {
+    if !out_path.is_file() {
         return Ok(0);
     }
     let (mut existing_file, payload_start, existing_metadata) = read_svcache(out_path)?;
+    // A legacy cache of a multi-plane or multi-file slide records neither the
+    // plane of a tile nor the companion files it was read from, so nothing
+    // shows which source tile one of its indexes holds.
+    if !cache_was_built_from(&existing_metadata, source, source_dependencies) {
+        return Ok(0);
+    }
     let mut copied = 0usize;
 
-    for ((scene_idx, series_idx, level_idx), level) in indexed_levels_mut(scenes) {
-        let Some(existing_level) = existing_metadata
+    for ((scene_idx, series_idx, level_idx), axes, level) in indexed_levels_mut(scenes) {
+        let Some(existing_series) = existing_metadata
             .scenes
             .get(scene_idx)
             .and_then(|scene| scene.series.get(series_idx))
-            .and_then(|series| series.levels.get(level_idx))
         else {
             continue;
         };
-        // A tile index names the same tile only on the same grid.
-        if !existing_level.has_tile_grid_of(level) {
+        let Some(existing_level) = existing_series.levels.get(level_idx) else {
+            continue;
+        };
+        // A tile index names the same tile only on the same grid and planes.
+        if existing_series.axes != axes || !existing_level.has_tile_grid_of(level) {
             continue;
         }
         let tile_limit = level
-            .tiles_across
-            .checked_mul(level.tiles_down)
+            .tile_count(axes)
             .ok_or_else(|| invalid_svcache(out_path, "svcache level tile count overflow"))?;
         for (idx, existing_tile) in existing_level.populated_tiles() {
-            // Validation already bounds every index by the shared grid.
+            // Validation already bounds every index by the shared grid and planes.
             if idx >= tile_limit {
                 return Err(invalid_svcache(out_path, "svcache tile index out of range"));
             }
@@ -407,10 +425,10 @@ pub(super) fn copy_existing_svcache_tiles(
     Ok(copied)
 }
 
-/// Every level with its scene, series and level indexes.
+/// Every level with its scene, series and level indexes and its series' axes.
 fn indexed_levels_mut(
     scenes: &mut [SceneMeta],
-) -> impl Iterator<Item = ((usize, usize, usize), &mut LevelMeta)> {
+) -> impl Iterator<Item = ((usize, usize, usize), AxesMeta, &mut LevelMeta)> {
     scenes
         .iter_mut()
         .enumerate()
@@ -420,11 +438,14 @@ fn indexed_levels_mut(
                 .iter_mut()
                 .enumerate()
                 .flat_map(move |(series_idx, series)| {
+                    let axes = series.axes;
                     series
                         .levels
                         .iter_mut()
                         .enumerate()
-                        .map(move |(level_idx, level)| ((scene_idx, series_idx, level_idx), level))
+                        .map(move |(level_idx, level)| {
+                            ((scene_idx, series_idx, level_idx), axes, level)
+                        })
                 })
         })
 }
@@ -457,34 +478,50 @@ fn copy_tile_payload(
     Ok(copied)
 }
 
-pub(super) fn metadata_shell(dataset: &Dataset) -> Result<Vec<SceneMeta>, WsiError> {
-    let mut scenes = Vec::with_capacity(dataset.scenes.len());
-    for scene in &dataset.scenes {
-        let mut series_meta = Vec::with_capacity(scene.series.len());
-        for series in &scene.series {
-            let mut levels_meta = Vec::with_capacity(series.levels.len());
-            for level in &series.levels {
-                let (tile_width, tile_height, tiles_across, tiles_down) =
-                    cache_grid_for_level(level);
-                levels_meta.push(LevelMeta {
-                    dimensions: level.dimensions,
-                    downsample: level.downsample,
-                    tile_width,
-                    tile_height,
-                    tiles_across,
-                    tiles_down,
-                    tiles: Vec::new(),
-                    sparse_tiles: Vec::new(),
-                });
-            }
-            series_meta.push(series_metadata(series, levels_meta));
+/// The scenes, series and levels of `dataset` as a cache of it describes
+/// them, with no tiles.
+pub(super) fn metadata_shell(dataset: &Dataset) -> Vec<SceneMeta> {
+    let level_shell = |level: &Level| {
+        let (tile_width, tile_height, tiles_across, tiles_down) = cache_grid_for_level(level);
+        LevelMeta {
+            dimensions: level.dimensions,
+            downsample: level.downsample,
+            tile_width,
+            tile_height,
+            tiles_across,
+            tiles_down,
+            tiles: Vec::new(),
+            sparse_tiles: Vec::new(),
         }
-        scenes.push(scene_metadata(scene, series_meta));
-    }
-    Ok(scenes)
+    };
+    let series_shell = |series: &Series| SeriesMeta {
+        id: series.id.clone(),
+        axes: series.axes.into(),
+        sample_type: SampleTypeMeta::Uint8,
+        channels: series.channels.iter().map(ChannelMeta::from).collect(),
+        levels: series.levels.iter().map(level_shell).collect(),
+    };
+    dataset
+        .scenes
+        .iter()
+        .map(|scene| SceneMeta {
+            id: scene.id.clone(),
+            name: scene.name.clone(),
+            series: scene.series.iter().map(series_shell).collect(),
+        })
+        .collect()
 }
 
 pub(super) fn cache_grid_for_level(level: &Level) -> (u32, u32, u64, u64) {
+    // Levels without a stored regular grid are cached as display tiles.
+    let display_grid = |width: u64, height: u64| {
+        (
+            DEFAULT_TILE_SIZE,
+            DEFAULT_TILE_SIZE,
+            width.div_ceil(u64::from(DEFAULT_TILE_SIZE)),
+            height.div_ceil(u64::from(DEFAULT_TILE_SIZE)),
+        )
+    };
     match &level.tile_layout {
         TileLayout::Regular {
             tile_width,
@@ -492,22 +529,8 @@ pub(super) fn cache_grid_for_level(level: &Level) -> (u32, u32, u64, u64) {
             tiles_across,
             tiles_down,
         } => (*tile_width, *tile_height, *tiles_across, *tiles_down),
-        TileLayout::WholeLevel { width, height, .. } => (
-            DEFAULT_TILE_SIZE,
-            DEFAULT_TILE_SIZE,
-            width.div_ceil(u64::from(DEFAULT_TILE_SIZE)),
-            height.div_ceil(u64::from(DEFAULT_TILE_SIZE)),
-        ),
-        TileLayout::Irregular { .. } => {
-            let width = level.dimensions.0;
-            let height = level.dimensions.1;
-            (
-                DEFAULT_TILE_SIZE,
-                DEFAULT_TILE_SIZE,
-                width.div_ceil(u64::from(DEFAULT_TILE_SIZE)),
-                height.div_ceil(u64::from(DEFAULT_TILE_SIZE)),
-            )
-        }
+        TileLayout::WholeLevel { width, height, .. } => display_grid(*width, *height),
+        TileLayout::Irregular { .. } => display_grid(level.dimensions.0, level.dimensions.1),
     }
 }
 
@@ -536,13 +559,14 @@ pub(super) fn write_tile_payload(file: &mut File, tile: &CpuTile) -> Result<Tile
         channels: tile.channels,
         color_space,
         codec: PayloadCodec::Zstd,
-        sha256: format!("{:x}", Sha256::digest(&encoded)),
+        sha256: payload_sha256(&encoded),
     })
 }
 
 fn build_associated_payloads(
     slide: &Slide,
     payload: &mut File,
+    icc_profile_blobs: &mut Vec<Vec<u8>>,
 ) -> Result<Vec<AssociatedMeta>, WsiError> {
     let mut associated = Vec::new();
     let mut names = slide
@@ -562,16 +586,66 @@ fn build_associated_payloads(
     names.dedup();
     for name in names {
         match slide.read_associated(&name) {
-            Ok(tile) => associated.push(AssociatedMeta {
-                name,
-                dimensions: (tile.width, tile.height),
-                tile: write_tile_payload(payload, &tile)?,
-            }),
+            Ok(tile) => {
+                let icc_profile_blob = slide
+                    .dataset()
+                    .associated_images
+                    .get(&name)
+                    .and_then(AssociatedImage::icc_profile)
+                    .map(|bytes| intern_icc_profile(icc_profile_blobs, bytes));
+                associated.push(AssociatedMeta {
+                    name,
+                    dimensions: (tile.width, tile.height),
+                    tile: write_tile_payload(payload, &tile)?,
+                    icc_profile_blob,
+                });
+            }
             Err(WsiError::AssociatedImageNotFound(_)) => {}
             Err(err) => return Err(err),
         }
     }
     Ok(associated)
+}
+
+fn dataset_icc_metadata(
+    dataset: &Dataset,
+) -> (Vec<Vec<u8>>, Vec<IccProfileMeta>, Vec<SourceIccProfileMeta>) {
+    let mut blobs = Vec::new();
+    // A zero-length profile describes nothing, and a reader rejects a cache
+    // that stores one.
+    let mut legacy = dataset
+        .icc_profiles
+        .iter()
+        .filter(|(_, bytes)| !bytes.is_empty())
+        .map(|(key, bytes)| IccProfileMeta {
+            scene: key.scene.get(),
+            series: key.series.get(),
+            blob: intern_icc_profile(&mut blobs, bytes),
+        })
+        .collect::<Vec<_>>();
+    legacy.sort_by_key(|profile| (profile.scene, profile.series));
+    let source = dataset
+        .source_icc_profiles
+        .iter()
+        .filter(|profile| !profile.bytes.is_empty())
+        .map(|profile| SourceIccProfileMeta {
+            scene: profile.key.scene.get(),
+            series: profile.key.series.get(),
+            optical_path: profile.key.optical_path,
+            channel: profile.key.channel,
+            blob: intern_icc_profile(&mut blobs, &profile.bytes),
+            provenance: (&profile.provenance).into(),
+        })
+        .collect();
+    (blobs, legacy, source)
+}
+
+pub(super) fn intern_icc_profile(blobs: &mut Vec<Vec<u8>>, bytes: &[u8]) -> usize {
+    if let Some(index) = blobs.iter().position(|profile| profile == bytes) {
+        return index;
+    }
+    blobs.push(bytes.to_vec());
+    blobs.len() - 1
 }
 
 pub(super) fn write_svcache_file(
@@ -581,6 +655,10 @@ pub(super) fn write_svcache_file(
 ) -> Result<(), WsiError> {
     let metadata_json = serde_json::to_vec(metadata)
         .map_err(|err| invalid_svcache(out_path, format!("serialize svcache metadata: {err}")))?;
+    // A reader refuses more metadata than this, so the cache could never be
+    // opened and would stand in the way of every cache-preferring open.
+    let metadata_len = u64::try_from(metadata_json.len()).unwrap_or(u64::MAX);
+    ensure_within("svcache metadata", metadata_len, MAX_METADATA_BYTES)?;
     let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
     let mut out = tempfile::NamedTempFile::new_in(parent)?;
     out.write_all(MAGIC)?;

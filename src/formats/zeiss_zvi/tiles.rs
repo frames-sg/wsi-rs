@@ -211,15 +211,12 @@ impl ZviSlide {
         h: u32,
     ) -> Result<CpuTile, WsiError> {
         let jpeg = self.read_plane_payload(plane)?;
-        let decoded = crate::core::batch::exactly_one(
-            decode_batch_jpeg(&[JpegDecodeJob::with_expected(
-                &jpeg,
-                plane.width,
-                plane.height,
-            )]),
-            "ZVI JPEG decode",
-        )??;
-        crop_interleaved_tile(&decoded, x, y, w, h)
+        decode_jpeg_rgb_region(
+            &jpeg,
+            plane.width,
+            plane.height,
+            j2k_jpeg::Rect { x, y, w, h },
+        )
     }
 
     pub(super) fn read_plane_payload(&self, plane: &ZviPlane) -> Result<Vec<u8>, WsiError> {
@@ -304,40 +301,6 @@ fn crop_decoded_zvi_plane(
             reason: format!("unsupported ZVI decoded sample byte depth {other}"),
         }),
     }
-}
-
-fn crop_interleaved_tile(
-    src: &CpuTile,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> Result<CpuTile, WsiError> {
-    if src.layout != CpuTileLayout::Interleaved {
-        return Err(WsiError::DisplayConversion(
-            "cannot crop planar ZVI JPEG tile".into(),
-        ));
-    }
-    let channels = src.channels as usize;
-    let source = src
-        .data
-        .as_u8()
-        .ok_or_else(|| WsiError::DisplayConversion("ZVI JPEG decoded to non-u8 samples".into()))?;
-    let mut out = vec![0u8; zvi_image_len(width, height, channels as u64)?];
-    for row in 0..height as usize {
-        let src_offset = ((y as usize + row) * src.width as usize + x as usize) * channels;
-        let dst_offset = row * width as usize * channels;
-        let len = width as usize * channels;
-        out[dst_offset..dst_offset + len].copy_from_slice(&source[src_offset..src_offset + len]);
-    }
-    CpuTile::new(
-        width,
-        height,
-        src.channels,
-        src.color_space.clone(),
-        CpuTileLayout::Interleaved,
-        CpuTileData::u8(out),
-    )
 }
 
 #[cfg(test)]

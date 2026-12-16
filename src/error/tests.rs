@@ -171,3 +171,59 @@ fn tile_read_reports_the_request_tile() {
         "got: {err:?}"
     );
 }
+
+#[test]
+fn display_tile_read_reports_the_display_tile() {
+    let req = TileViewRequest::new(0, 0, 3, -2, 7, 256, 128);
+    let err = WsiError::display_tile_read(&req, "bad tile");
+    assert!(
+        matches!(
+            &err,
+            WsiError::TileRead {
+                col: -2,
+                row: 7,
+                level: 3,
+                reason,
+            } if reason == "bad tile"
+        ),
+        "got: {err:?}"
+    );
+}
+
+#[test]
+fn or_tile_read_keeps_a_tile_read_and_wraps_any_other_error() {
+    let req = TileRequest::new(0, 0, 3, -2, 7);
+    let kept = WsiError::TileRead {
+        col: 1,
+        row: 2,
+        level: 0,
+        reason: "inner".into(),
+    }
+    .or_tile_read(&req);
+    assert!(
+        matches!(
+            &kept,
+            WsiError::TileRead {
+                col: 1,
+                row: 2,
+                level: 0,
+                reason,
+            } if reason == "inner"
+        ),
+        "got: {kept:?}"
+    );
+
+    let wrapped = WsiError::Jpeg("bad marker".into()).or_tile_read(&req);
+    assert!(
+        matches!(
+            &wrapped,
+            WsiError::TileRead {
+                col: -2,
+                row: 7,
+                level: 3,
+                reason,
+            } if reason == "JPEG decode error: bad marker"
+        ),
+        "got: {wrapped:?}"
+    );
+}

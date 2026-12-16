@@ -4,12 +4,13 @@ use serde_json::Value;
 use wsi_rs_perf::Engine;
 
 use super::checksum::{
-    validate_capture_checksums, validate_declared_capture_plan, validate_worker_run_typed,
+    validate_capture_checksums, validate_declared_capture_plan, validate_worker_run,
 };
+use super::env_setting;
 use super::manifest::{load_manifest, resolve_manifest_slides, SlideSpec};
 use super::metadata::{capture_summary, CapturePlan, CaptureSubject};
-use super::process_metrics::annotate_run_resource_usage_typed;
-use super::schema::CaptureRun;
+use super::process_metrics::annotate_run_resource_usage;
+use super::schema::{CaptureDocument, CaptureRun};
 use super::worker::{
     cache_bytes, prepare_bench, prepare_pair, previous_invocation, result_dir, run_bench,
     run_pixel_comparison, BenchInvocation, WORKER_BINARY,
@@ -270,9 +271,9 @@ fn capture_run(
             )
         })?;
     let mut run = CaptureRun::from_worker(worker);
-    validate_worker_run_typed(&run, library.name(), &run_spec.slide.path, run_spec.repeat)?;
-    annotate_run_resource_usage_typed(&mut run, &output.process.stderr);
-    annotate_run_context_typed(
+    validate_worker_run(&run, library.name(), &run_spec.slide.path, run_spec.repeat)?;
+    annotate_run_resource_usage(&mut run, &output.process.stderr);
+    annotate_run_context(
         &mut run,
         output.decode_cpu_concurrency,
         run_spec.slide,
@@ -283,7 +284,7 @@ fn capture_run(
     Ok(run)
 }
 
-fn annotate_run_context_typed(
+fn annotate_run_context(
     run: &mut CaptureRun,
     decode_cpu_concurrency: Value,
     slide: &SlideSpec,
@@ -306,32 +307,6 @@ fn annotate_run_context_typed(
     Ok(())
 }
 
-#[cfg(test)]
-fn annotate_run_context(
-    run: &mut Value,
-    decode_cpu_concurrency: Value,
-    slide: &SlideSpec,
-    workers: usize,
-    engine_order: &[&str],
-    engine_position: usize,
-) -> Result<(), String> {
-    if !run.is_object() {
-        return Err("performance worker JSON must be an object".into());
-    }
-    let mut typed = serde_json::from_value::<CaptureRun>(run.clone())
-        .map_err(|error| format!("invalid test run JSON: {error}"))?;
-    annotate_run_context_typed(
-        &mut typed,
-        decode_cpu_concurrency,
-        slide,
-        workers,
-        engine_order,
-        engine_position,
-    )?;
-    *run = serde_json::to_value(typed).map_err(|error| error.to_string())?;
-    Ok(())
-}
-
 fn write_capture(
     label: &str,
     subject: CaptureSubject,
@@ -348,8 +323,9 @@ fn write_capture(
         .map(|run| serde_json::to_value(run).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
     let summary = capture_summary(label, subject, plan, runs)?;
-    validate_declared_capture_plan(&summary)?;
-    validate_capture_checksums(&summary)?;
+    let capture = CaptureDocument::parse(&summary)?;
+    validate_declared_capture_plan(&capture)?;
+    validate_capture_checksums(&capture)?;
     std::fs::write(
         &output_path,
         serde_json::to_vec_pretty(&summary).map_err(|err| err.to_string())?,
@@ -403,10 +379,9 @@ fn capture_task_name(library: Engine) -> &'static str {
 
 pub(super) fn requested_worker_matrix() -> Result<WorkerMatrix, String> {
     let (physical_core_count, physical_core_method) = physical_core_count();
-    let counts = match std::env::var(WORKERS_ENV) {
-        Ok(value) => parse_worker_matrix(&value)?,
-        Err(std::env::VarError::NotPresent) => default_worker_matrix(physical_core_count),
-        Err(err) => return Err(format!("failed to read {WORKERS_ENV}: {err}")),
+    let counts = match env_setting(WORKERS_ENV)? {
+        Some(value) => parse_worker_matrix(&value)?,
+        None => default_worker_matrix(physical_core_count),
     };
     Ok(WorkerMatrix {
         counts,
@@ -501,22 +476,18 @@ fn parse_linux_physical_cores(raw: &str) -> Option<usize> {
 }
 
 fn repeat_count() -> Result<u32, String> {
-    match std::env::var(REPEATS_ENV) {
-        Ok(value) => value
-            .parse::<u32>()
-            .map_err(|err| format!("invalid {REPEATS_ENV}={value:?}: {err}"))
-            .and_then(|value| {
-                if value >= DEFAULT_REPEAT_COUNT {
-                    Ok(value)
-                } else {
-                    Err(format!(
-                        "{REPEATS_ENV} must be at least {DEFAULT_REPEAT_COUNT}"
-                    ))
-                }
-            }),
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_REPEAT_COUNT),
-        Err(err) => Err(format!("failed to read {REPEATS_ENV}: {err}")),
+    let Some(value) = env_setting(REPEATS_ENV)? else {
+        return Ok(DEFAULT_REPEAT_COUNT);
+    };
+    let repeats = value
+        .parse::<u32>()
+        .map_err(|err| format!("invalid {REPEATS_ENV}={value:?}: {err}"))?;
+    if repeats < DEFAULT_REPEAT_COUNT {
+        return Err(format!(
+            "{REPEATS_ENV} must be at least {DEFAULT_REPEAT_COUNT}"
+        ));
     }
+    Ok(repeats)
 }
 
 #[cfg(test)]

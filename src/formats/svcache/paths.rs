@@ -1,4 +1,7 @@
-use super::storage::is_fresh_svcache;
+use super::storage::{
+    cache_names_source, metadata_matches_source, read_svcache_with_budget, source_snapshot,
+    SourceSnapshot,
+};
 use super::*;
 use std::io::ErrorKind;
 
@@ -30,9 +33,24 @@ pub fn svcache_candidate_paths(source_path: &Path) -> [PathBuf; 2] {
     ]
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_open_path_with_policy(
     path: &Path,
     policy: SvcachePolicy,
+) -> Result<PathBuf, WsiError> {
+    resolve_open_path_with_policy_and_config(
+        path,
+        policy,
+        &FormatRegistry::builtin_native(),
+        BackendOpenConfig::deterministic(),
+    )
+}
+
+pub(crate) fn resolve_open_path_with_policy_and_config(
+    path: &Path,
+    policy: SvcachePolicy,
+    registry: &FormatRegistry,
+    config: BackendOpenConfig,
 ) -> Result<PathBuf, WsiError> {
     if path
         .extension()
@@ -46,13 +64,31 @@ pub(crate) fn resolve_open_path_with_policy(
     }
 
     let mut stale_candidate = None;
+    let mut current_snapshot: Option<SourceSnapshot> = None;
     for candidate in svcache_candidate_paths(path) {
         match std::fs::metadata(&candidate) {
-            Ok(metadata) if metadata.is_file() => match is_fresh_svcache(&candidate, path) {
-                Ok(true) => return Ok(candidate),
-                Ok(false) => stale_candidate = Some(candidate),
-                Err(err) => return Err(err),
-            },
+            Ok(file_metadata) if file_metadata.is_file() => {
+                let budget = OpenBudget::new(config.limits);
+                let (_, _, metadata) = read_svcache_with_budget(&candidate, budget.as_ref())?;
+                if !metadata.complete || !cache_names_source(&metadata, path)? {
+                    stale_candidate = Some(candidate);
+                    continue;
+                }
+                let snapshot = match current_snapshot.as_ref() {
+                    Some(snapshot) => snapshot,
+                    None => current_snapshot.insert(source_snapshot(path, registry, config)?),
+                };
+                if metadata_matches_source(
+                    &metadata,
+                    &snapshot.source,
+                    &snapshot.dependencies,
+                    snapshot.has_display_metadata,
+                    snapshot.has_associated_icc,
+                ) {
+                    return Ok(candidate);
+                }
+                stale_candidate = Some(candidate);
+            }
             Ok(_) => continue,
             Err(source) if source.kind() == ErrorKind::NotFound => continue,
             Err(source) => {

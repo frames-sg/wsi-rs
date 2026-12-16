@@ -28,6 +28,29 @@ pub(crate) enum TileClaim<'a, K: Hash + Eq = CacheKey> {
     Uncoalesced,
 }
 
+impl<K: Hash + Eq> TileClaim<'_, K> {
+    /// Settles the claim without decoding when its tile is cached or another
+    /// reader produces it. `Err` hands the claim back: the caller decodes the
+    /// tile and passes it to [`Self::complete`].
+    pub(crate) fn settle(self) -> Result<Arc<CpuTile>, Self> {
+        match self {
+            Self::Ready(tile) => Ok(tile),
+            // A producer that failed publishes nothing. Its waiters decode for
+            // themselves, so each reports its own error.
+            Self::Waiter(flight) => flight.wait().ok_or(Self::Uncoalesced),
+            claim => Err(claim),
+        }
+    }
+
+    /// Hands the decoded `tile` to the readers waiting on a producer's
+    /// claim. Any other claim has no waiters.
+    pub(crate) fn complete(self, tile: &Arc<CpuTile>) {
+        if let Self::Producer(producer) = self {
+            producer.complete(tile.clone());
+        }
+    }
+}
+
 pub(crate) struct TileFlight {
     owner: ThreadId,
     result: Mutex<(bool, Option<Arc<CpuTile>>)>,
@@ -80,14 +103,8 @@ impl<K: Hash + Eq> Drop for TileProducer<'_, K> {
 
 impl TileCache {
     pub(crate) fn claim_miss(&self, key: &CacheKey) -> TileClaim<'_> {
-        self.flights.claim_miss(key, || {
-            self.inner
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .lru
-                .get(key)
-                .cloned()
-        })
+        self.flights
+            .claim_miss(key, || self.state().lru.get(key).cloned())
     }
 }
 

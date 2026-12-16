@@ -2,6 +2,34 @@ use super::*;
 use crate::commands::perf::PERF_CAPTURE_SCHEMA_VERSION;
 use serde_json::{json, Value};
 
+// These tests build captures as JSON. Each adapter parses it the way
+// `perf-compare` does before it evaluates a capture.
+fn evaluate_openslide_acceptance(
+    openslide: &Value,
+    wsi_rs: &Value,
+) -> Result<OpenSlideAcceptance, String> {
+    super::evaluate_openslide_acceptance(
+        &CaptureDocument::parse(openslide)?,
+        &CaptureDocument::parse(wsi_rs)?,
+    )
+}
+
+fn validate_declared_capture_plan(capture: &Value) -> Result<(), String> {
+    super::validate_declared_capture_plan(&CaptureDocument::parse(capture)?)
+}
+
+fn validate_mandatory_acceptance_matrix(capture: &Value) -> Result<(), String> {
+    super::validate_mandatory_acceptance_matrix(&CaptureDocument::parse(capture)?)
+}
+
+fn validate_cpu_decode_evidence(capture: &Value) -> Result<(), String> {
+    super::validate_cpu_decode_evidence(&CaptureDocument::parse(capture)?)
+}
+
+fn validate_paired_run_order(capture: &Value) -> Result<(), String> {
+    super::validate_paired_run_order(&CaptureDocument::parse(capture)?)
+}
+
 fn engine_capture(library: &str, p50: u64, p95: u64, p99: u64, rss: u64) -> Value {
     const SLIDES: [(&str, &str, &str); 7] = [
         ("svs-001", "aperio", "aperio/jpeg"),

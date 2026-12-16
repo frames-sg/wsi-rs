@@ -104,6 +104,17 @@ fn jpeg_preparation_combines_dimension_and_eoi_repairs() {
 }
 
 #[test]
+fn complete_jpeg_stays_borrowed_when_container_also_has_tables() {
+    let image = image::RgbImage::from_pixel(8, 4, image::Rgb([20, 80, 140]));
+    let jpeg = super::encode_test_jpeg(&image);
+    // Complete tile-local coding tables take precedence. The container's
+    // shared table payload is irrelevant and must not force a merged copy.
+    let prepared = prepare_jpeg_input(&jpeg, Some(&[0, 1, 2, 3]), 8, 4, false).unwrap();
+
+    assert!(matches!(prepared, Cow::Borrowed(_)));
+}
+
+#[test]
 fn forced_dimensions_patch_the_real_sof_not_sof_bytes_inside_app1() {
     let image = image::RgbImage::from_pixel(16, 8, image::Rgb([200, 40, 40]));
     let encoded = super::encode_test_jpeg(&image);

@@ -1,10 +1,12 @@
+use super::super::super::common::compression_from_tag;
+use super::super::super::TileSourceKey;
 use super::super::*;
-use super::fixtures::{build_aperio_tiff, SyntheticTag};
+use crate::formats::tiff_family::test_support::{build_tiff, SyntheticTag};
 // ── Interpretation tests ─────────────────────────────────────────
 
 #[test]
 fn interpret_single_level() {
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),
@@ -63,7 +65,7 @@ fn interpret_single_level() {
 #[test]
 fn interpret_populates_source_and_legacy_icc_from_tiff_tag() {
     let icc_bytes = vec![0, 1, 2, 3, 0, 255];
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),
@@ -100,7 +102,7 @@ fn interpret_populates_source_and_legacy_icc_from_tiff_tag() {
 #[test]
 fn interpret_ignores_associated_only_icc_for_main_series() {
     let associated_icc = vec![9, 8, 7, 6, 5];
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
             SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
@@ -140,7 +142,7 @@ fn interpret_clamps_associated_samples_per_pixel_instead_of_wrapping() {
             SyntheticTag::long(tags::SAMPLES_PER_PIXEL, samples_per_pixel),
         ]
     };
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
             SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
@@ -169,7 +171,7 @@ fn interpret_clamps_associated_samples_per_pixel_instead_of_wrapping() {
 
 #[test]
 fn interpret_multi_level_sorted_by_area() {
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         // IFD 0: large (level 0 after sorting)
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
@@ -209,7 +211,7 @@ fn interpret_multi_level_sorted_by_area() {
 #[test]
 fn interpret_multi_level_reverse_order() {
     // Small IFD first in chain, large IFD second; levels must still sort by size
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 512),
             SyntheticTag::long(tags::IMAGE_LENGTH, 384),
@@ -269,7 +271,7 @@ fn interpret_sorts_levels_whose_area_overflows_u64() {
 #[test]
 fn interpret_tiles_across_rounds_up() {
     // 4100 / 256 = 16.015... → tiles_across = 17
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4100),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),
@@ -293,7 +295,7 @@ fn interpret_tiles_across_rounds_up() {
 #[test]
 fn interpret_no_tiled_ifds_returns_error() {
     // All stripped: no pyramid levels
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 800),
         SyntheticTag::long(tags::IMAGE_LENGTH, 600),
         SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, "Aperio Image Library v1.0"),
@@ -315,7 +317,7 @@ fn interpret_no_tiled_ifds_returns_error() {
 
 #[test]
 fn interpret_thumbnail_at_index_1() {
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         // IFD 0: tiled pyramid
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
@@ -360,7 +362,7 @@ fn interpret_thumbnail_at_index_1() {
 #[test]
 fn thumbnail_inherits_main_icc_when_profile_names_match() {
     let icc = vec![1, 2, 3, 5, 8, 13];
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
             SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
@@ -397,7 +399,7 @@ fn thumbnail_inherits_main_icc_when_profile_names_match() {
 
 #[test]
 fn thumbnail_does_not_inherit_main_icc_when_profile_names_differ() {
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
             SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
@@ -431,7 +433,7 @@ fn thumbnail_does_not_inherit_main_icc_when_profile_names_differ() {
 
 #[test]
 fn interpret_label_and_macro_by_description() {
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         // IFD 0: tiled pyramid
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
@@ -488,7 +490,7 @@ fn interpret_label_and_macro_by_description() {
 
 #[test]
 fn interpret_newer_label_and_macro_by_subfile_type() {
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
             SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
@@ -543,7 +545,7 @@ fn interpret_newer_label_and_macro_by_subfile_type() {
 #[test]
 fn interpret_stripped_fallback_name() {
     // IFD at index 2 with no recognized description → "image_2"
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
             SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
@@ -583,7 +585,7 @@ fn interpret_stripped_fallback_name() {
 #[test]
 fn jpeg_tables_propagated_to_tile_source() {
     let fake_tables = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43]; // minimal JPEG header fragment
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),
@@ -618,7 +620,7 @@ fn jpeg_tables_propagated_to_tile_source() {
 fn jpeg_tables_are_kept_per_pyramid_ifd() {
     let level0_tables = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
     let level1_tables = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x01];
-    let file = build_aperio_tiff(&[
+    let file = build_tiff(&[
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
             SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
@@ -668,7 +670,7 @@ fn jpeg_tables_are_kept_per_pyramid_ifd() {
 
 #[test]
 fn dataset_id_deterministic() {
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),
@@ -695,4 +697,134 @@ fn compression_from_tag_values() {
     assert_eq!(compression_from_tag(33005), Compression::Jp2kYcbcr);
     assert_eq!(compression_from_tag(33004), Compression::Jp2kRgb);
     assert_eq!(compression_from_tag(9999), Compression::Other(9999));
+}
+
+// ── Shared-step characterization ─────────────────────────────────
+
+#[test]
+fn jpeg_tables_fall_back_to_level_0_for_jpeg_images_only() {
+    let level0_tables = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    let own_tables = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x01];
+    let level = |width, height, compression| {
+        vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, width),
+            SyntheticTag::long(tags::IMAGE_LENGTH, height),
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_LENGTH, 256),
+            SyntheticTag::short(tags::COMPRESSION, compression),
+        ]
+    };
+    let stripped = |compression| {
+        vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, 400),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 300),
+            SyntheticTag::short(tags::COMPRESSION, compression),
+            SyntheticTag::long(tags::STRIP_OFFSETS, 100),
+            SyntheticTag::long(tags::STRIP_BYTE_COUNTS, 5000),
+        ]
+    };
+    let mut level0 = level(4096, 3072, 7);
+    level0.push(SyntheticTag::ascii(
+        tags::IMAGE_DESCRIPTION,
+        "Aperio Image Library v1.0",
+    ));
+    level0.push(SyntheticTag::bytes(
+        tags::JPEG_TABLES,
+        level0_tables.clone(),
+    ));
+    let mut jp2k_level = level(1024, 768, 33005);
+    jp2k_level.push(SyntheticTag::bytes(tags::JPEG_TABLES, own_tables.clone()));
+    let mut label = stripped(7);
+    label.push(SyntheticTag::long(tags::SUBFILE_TYPE, 1));
+    label.push(SyntheticTag::bytes(tags::JPEG_TABLES, own_tables.clone()));
+    let mut lzw_macro = stripped(5);
+    lzw_macro.push(SyntheticTag::long(tags::SUBFILE_TYPE, 9));
+    lzw_macro.push(SyntheticTag::bytes(tags::JPEG_TABLES, own_tables.clone()));
+    let file = build_tiff(&[
+        level0,
+        stripped(7),
+        level(2048, 1536, 7),
+        jp2k_level,
+        label,
+        lzw_macro,
+    ]);
+
+    let container = TiffContainer::open(file.path()).unwrap();
+    let layout = AperioInterpreter.interpret(&container).unwrap();
+
+    let level_tables = |level| match &layout.tile_sources[&TileSourceKey::plane0(level)] {
+        TileSource::TiledIfd { jpeg_tables, .. } => jpeg_tables.clone(),
+        other => panic!("expected TiledIfd, got: {other:?}"),
+    };
+    assert_eq!(level_tables(0), Some(level0_tables.clone()));
+    assert_eq!(level_tables(1), Some(level0_tables.clone()));
+    assert_eq!(level_tables(2), None);
+
+    let associated_tables = |name: &str| match &layout.associated_sources[name] {
+        TileSource::Stripped { jpeg_tables, .. } => jpeg_tables.clone(),
+        other => panic!("expected Stripped, got: {other:?}"),
+    };
+    assert_eq!(associated_tables("thumbnail"), Some(level0_tables));
+    assert_eq!(associated_tables("label"), Some(own_tables));
+    assert_eq!(associated_tables("macro"), None);
+}
+
+#[test]
+fn stripped_ifds_without_a_size_are_skipped_and_missing_strip_tables_stay_empty() {
+    let file = build_tiff(&[
+        vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_LENGTH, 256),
+            SyntheticTag::short(tags::COMPRESSION, 7),
+            SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, "Aperio Image Library v1.0"),
+        ],
+        // No ImageLength: not a thumbnail.
+        vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, 400),
+            SyntheticTag::long(tags::STRIP_OFFSETS, 100),
+            SyntheticTag::long(tags::STRIP_BYTE_COUNTS, 5000),
+        ],
+        // Zero height: skipped.
+        vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, 400),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 0),
+            SyntheticTag::long(tags::STRIP_OFFSETS, 100),
+            SyntheticTag::long(tags::STRIP_BYTE_COUNTS, 5000),
+        ],
+        // No Compression and no strip tables: listed, uncompressed, empty tables.
+        vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, 40),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 30),
+        ],
+    ]);
+
+    let container = TiffContainer::open(file.path()).unwrap();
+    let layout = AperioInterpreter.interpret(&container).unwrap();
+
+    assert_eq!(
+        layout.dataset.associated_images.keys().collect::<Vec<_>>(),
+        ["image_3"]
+    );
+    assert_eq!(
+        layout.dataset.associated_images["image_3"].dimensions,
+        (40, 30)
+    );
+    match &layout.associated_sources["image_3"] {
+        TileSource::Stripped {
+            ifd_id,
+            jpeg_tables,
+            compression,
+            strip_offsets,
+            strip_byte_counts,
+        } => {
+            assert_eq!(*ifd_id, container.top_ifds()[3]);
+            assert_eq!(*jpeg_tables, None);
+            assert_eq!(*compression, Compression::None);
+            assert!(strip_offsets.is_empty());
+            assert!(strip_byte_counts.is_empty());
+        }
+        other => panic!("expected Stripped, got: {other:?}"),
+    }
 }

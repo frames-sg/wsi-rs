@@ -1,6 +1,6 @@
 use crate::output::download::{
     check_row_pitch, downloaded_bytes_to_cpu_tile, enforce_download_limit, tight_download_layout,
-    MAX_DEVICE_DOWNLOAD_BYTES,
+    try_reserve_download,
 };
 use crate::{error::WsiError, CpuTile, PixelFormat};
 use j2k_core::{BackendKind, DeviceSurface};
@@ -86,17 +86,9 @@ impl CudaDeviceTile {
         let (row_bytes, byte_len) =
             tight_download_layout(self.width, self.height, self.format, "CUDA")?;
         enforce_download_limit(byte_len, "CUDA host tile download")?;
-        let requested = u64::try_from(byte_len).unwrap_or(u64::MAX);
         let surface = &self.storage.surface;
         let bytes = if surface.dimensions() == (self.width, self.height) {
-            let mut bytes = try_download_buffer(byte_len, requested)?;
-            surface
-                .download_into(&mut bytes, row_bytes)
-                .map_err(|source| WsiError::Codec {
-                    codec: "cuda-j2k-download",
-                    source: Box::new(source),
-                })?;
-            bytes
+            download_surface(surface, row_bytes, byte_len)?
         } else {
             download_cropped_surface(surface, self.height, row_bytes)?
         };
@@ -176,16 +168,25 @@ impl CudaDeviceTile {
     }
 }
 
-fn try_download_buffer(byte_len: usize, requested: u64) -> Result<Vec<u8>, WsiError> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(byte_len)
-        .map_err(|_| WsiError::ResourceLimit {
-            resource: "CUDA host tile download",
-            requested,
-            limit: MAX_DEVICE_DOWNLOAD_BYTES,
-        })?;
+fn try_download_buffer(byte_len: usize) -> Result<Vec<u8>, WsiError> {
+    let mut bytes = try_reserve_download(byte_len, "CUDA host tile download")?;
     bytes.resize(byte_len, 0);
+    Ok(bytes)
+}
+
+/// The whole `surface` as `byte_len` tightly packed bytes, `row_bytes` a row.
+fn download_surface(
+    surface: &j2k_cuda::Surface,
+    row_bytes: usize,
+    byte_len: usize,
+) -> Result<Vec<u8>, WsiError> {
+    let mut bytes = try_download_buffer(byte_len)?;
+    surface
+        .download_into(&mut bytes, row_bytes)
+        .map_err(|source| WsiError::Codec {
+            codec: "cuda-j2k-download",
+            source: Box::new(source),
+        })?;
     Ok(bytes)
 }
 
@@ -202,22 +203,12 @@ fn download_cropped_surface(
         "CUDA",
     )?;
     enforce_download_limit(physical_len, "CUDA host tile download")?;
-    let mut physical = try_download_buffer(
-        physical_len,
-        u64::try_from(physical_len).unwrap_or(u64::MAX),
-    )?;
-    surface
-        .download_into(&mut physical, physical_row_bytes)
-        .map_err(|source| WsiError::Codec {
-            codec: "cuda-j2k-download",
-            source: Box::new(source),
-        })?;
+    let physical = download_surface(surface, physical_row_bytes, physical_len)?;
     let logical_len = usize::try_from(logical_height)
         .ok()
         .and_then(|height| height.checked_mul(logical_row_bytes))
         .ok_or_else(|| WsiError::DisplayConversion("CUDA crop output size overflow".into()))?;
-    let mut logical =
-        try_download_buffer(logical_len, u64::try_from(logical_len).unwrap_or(u64::MAX))?;
+    let mut logical = try_download_buffer(logical_len)?;
     for (source, destination) in physical
         .chunks_exact(physical_row_bytes)
         .take(logical_height as usize)

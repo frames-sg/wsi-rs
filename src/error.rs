@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::core::types::TileRequest;
+use crate::core::types::{TileRequest, TileViewRequest};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -109,6 +109,26 @@ impl WsiError {
             row: req.row,
             level: req.level.get(),
             reason: reason.into(),
+        }
+    }
+
+    /// `TileRead` at the column, row and level that the display tile `req`
+    /// names.
+    pub(crate) fn display_tile_read(req: &TileViewRequest, reason: impl Into<String>) -> Self {
+        Self::TileRead {
+            col: req.col,
+            row: req.row,
+            level: req.level.get(),
+            reason: reason.into(),
+        }
+    }
+
+    /// This error when it is already a `TileRead`; any other error becomes a
+    /// `TileRead` at `req` with that error's message as the reason.
+    pub(crate) fn or_tile_read(self, req: &TileRequest) -> Self {
+        match self {
+            Self::TileRead { .. } => self,
+            other => Self::tile_read(req, other.to_string()),
         }
     }
 }

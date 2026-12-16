@@ -68,6 +68,11 @@ the image when the stored image is larger than the tile:
   default), which is returned as the whole stored JPEG. `jpegtran -crop`, or decoding and slicing,
   extracts it.
 
+When several results are windows of one immutable encoded image, such as raw JPEG 2000 virtual
+tiles, one batch reuses the same Python `bytes` object for their `data`, and each result carries its
+own `tile_region`. Batch byte limits still count every requested result, including duplicates, so
+this does not increase the amount of input one call admits.
+
 A failed read raises an exception naming the failing input; a batch never returns a partial list, a
 black tile or decoded pixels in place of an error. The reader's resource limits apply, and one call
 returns at most 256 MiB of encoded data, so request fewer tiles if a batch exceeds it. Payloads stay

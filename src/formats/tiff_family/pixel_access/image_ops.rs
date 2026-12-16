@@ -25,14 +25,7 @@ pub(super) fn rgba_image_to_sample_buffer(rgba: image::RgbaImage) -> CpuTile {
         rgb.push(rgba_raw[i * 4 + 1]);
         rgb.push(rgba_raw[i * 4 + 2]);
     }
-    CpuTile {
-        width,
-        height,
-        channels: 3,
-        color_space: ColorSpace::Rgb,
-        layout: CpuTileLayout::Interleaved,
-        data: CpuTileData::u8(rgb),
-    }
+    CpuTile::rgb_u8(width, height, rgb)
 }
 
 pub(super) fn downsample_rgb_2x_box(source: &CpuTile) -> Result<CpuTile, WsiError> {
@@ -86,14 +79,7 @@ pub(super) fn downsample_rgb_2x_box(source: &CpuTile) -> Result<CpuTile, WsiErro
         }
     }
 
-    Ok(CpuTile {
-        width: out_w,
-        height: out_h,
-        channels: 3,
-        color_space: ColorSpace::Rgb,
-        layout: CpuTileLayout::Interleaved,
-        data: CpuTileData::u8(out),
-    })
+    Ok(CpuTile::rgb_u8(out_w, out_h, out))
 }
 
 pub(super) fn downsample_rgb_pow2_box(source: &CpuTile, factor: u32) -> Result<CpuTile, WsiError> {
@@ -152,25 +138,15 @@ pub(super) fn cpu_tile_from_rgb_pixels(
             height
         )));
     }
-    Ok(CpuTile {
-        width,
-        height,
-        channels: 3,
-        color_space: ColorSpace::Rgb,
-        layout: CpuTileLayout::Interleaved,
-        data: CpuTileData::u8(pixels),
-    })
+    Ok(CpuTile::rgb_u8(width, height, pixels))
 }
 
 pub(super) fn zero_rgb_interleaved_u8_tile(width: u32, height: u32) -> Result<CpuTile, WsiError> {
-    Ok(CpuTile {
+    Ok(CpuTile::rgb_u8(
         width,
         height,
-        channels: 3,
-        color_space: ColorSpace::Rgb,
-        layout: CpuTileLayout::Interleaved,
-        data: CpuTileData::u8(vec![0u8; checked_rgb_u8_len(width, height)?]),
-    })
+        vec![0u8; checked_rgb_u8_len(width, height)?],
+    ))
 }
 
 pub(super) fn paste_rgb_interleaved_u8_tile(
@@ -214,14 +190,7 @@ pub(super) fn paste_rgb_interleaved_u8_tile(
         out[dst_off..dst_off + src_stride].copy_from_slice(&src[src_off..src_off + src_stride]);
     }
 
-    Ok(CpuTile {
-        width,
-        height,
-        channels: 3,
-        color_space: ColorSpace::Rgb,
-        layout: CpuTileLayout::Interleaved,
-        data: CpuTileData::u8(out),
-    })
+    Ok(CpuTile::rgb_u8(width, height, out))
 }
 
 pub(super) fn ensure_interleaved_rgb_u8(tile: CpuTile) -> Result<CpuTile, WsiError> {

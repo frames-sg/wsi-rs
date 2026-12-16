@@ -11,30 +11,40 @@ fn usage() -> &'static str {
   svcache build-window <slide-path> --size <width>x<height> [--level <n>] [--z <n>] [--origin <x>,<y> | --center <x>,<y>] [--margin-tiles <n>] [--out <cache-path>]"
 }
 
+/// The value that follows an option, or `missing` when the arguments end.
+fn option_value<'a>(
+    args: &mut impl Iterator<Item = &'a String>,
+    missing: &str,
+) -> Result<&'a str, String> {
+    args.next()
+        .map(String::as_str)
+        .ok_or_else(|| missing.to_string())
+}
+
+/// Takes `value`, an argument no option claimed, as the slide path.
+fn set_slide_path(slide_path: &mut Option<PathBuf>, value: &str) -> Result<(), String> {
+    if value.starts_with('-') {
+        return Err(format!("unknown option {value}"));
+    }
+    if slide_path.is_some() {
+        return Err(format!("unexpected argument {value}"));
+    }
+    *slide_path = Some(PathBuf::from(value));
+    Ok(())
+}
+
 fn build(args: &[String]) -> Result<(), String> {
     let mut slide_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
             "--out" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--out requires a cache path".to_string())?;
+                let value = option_value(&mut args, "--out requires a cache path")?;
                 out_path = Some(PathBuf::from(value));
             }
-            value if value.starts_with('-') => {
-                return Err(format!("unknown option {value}"));
-            }
-            value => {
-                if slide_path.is_some() {
-                    return Err(format!("unexpected argument {value}"));
-                }
-                slide_path = Some(PathBuf::from(value));
-            }
+            value => set_slide_path(&mut slide_path, value)?,
         }
-        idx += 1;
     }
 
     let slide_path = slide_path.ok_or_else(|| usage().to_string())?;
@@ -56,15 +66,9 @@ struct WindowArgs {
     margin_tiles: u64,
 }
 
-fn parse_u32_option(name: &str, value: &str) -> Result<u32, String> {
+fn parse_unsigned<T: std::str::FromStr>(name: &str, value: &str) -> Result<T, String> {
     value
-        .parse::<u32>()
-        .map_err(|_| format!("{name} must be a non-negative integer"))
-}
-
-fn parse_u64_option(name: &str, value: &str) -> Result<u64, String> {
-    value
-        .parse::<u64>()
+        .parse()
         .map_err(|_| format!("{name} must be a non-negative integer"))
 }
 
@@ -72,8 +76,8 @@ fn parse_size(value: &str) -> Result<(u64, u64), String> {
     let (width, height) = value
         .split_once('x')
         .ok_or_else(|| "size must use <width>x<height>".to_string())?;
-    let width = parse_u64_option("width", width)?;
-    let height = parse_u64_option("height", height)?;
+    let width: u64 = parse_unsigned("width", width)?;
+    let height: u64 = parse_unsigned("height", height)?;
     if width == 0 || height == 0 {
         return Err("size dimensions must be > 0".into());
     }
@@ -84,7 +88,7 @@ fn parse_pair(value: &str, name: &str) -> Result<(u64, u64), String> {
     let (x, y) = value
         .split_once(',')
         .ok_or_else(|| format!("{name} must use <x>,<y>"))?;
-    Ok((parse_u64_option("x", x)?, parse_u64_option("y", y)?))
+    Ok((parse_unsigned("x", x)?, parse_unsigned("y", y)?))
 }
 
 fn parse_build_window_args(args: &[String]) -> Result<WindowArgs, String> {
@@ -96,74 +100,39 @@ fn parse_build_window_args(args: &[String]) -> Result<WindowArgs, String> {
     let mut origin = None;
     let mut center = None;
     let mut margin_tiles = 1;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
             "--out" => {
-                idx += 1;
-                out_path = Some(PathBuf::from(
-                    args.get(idx)
-                        .ok_or_else(|| "--out requires a cache path".to_string())?,
-                ));
+                let value = option_value(&mut args, "--out requires a cache path")?;
+                out_path = Some(PathBuf::from(value));
             }
             "--level" => {
-                idx += 1;
-                level = parse_u32_option(
-                    "--level",
-                    args.get(idx)
-                        .ok_or_else(|| "--level requires a value".to_string())?,
-                )?;
+                let value = option_value(&mut args, "--level requires a value")?;
+                level = parse_unsigned("--level", value)?;
             }
             "--z" => {
-                idx += 1;
-                z = parse_u32_option(
-                    "--z",
-                    args.get(idx)
-                        .ok_or_else(|| "--z requires a value".to_string())?,
-                )?;
+                let value = option_value(&mut args, "--z requires a value")?;
+                z = parse_unsigned("--z", value)?;
             }
             "--size" | "--viewport" => {
-                idx += 1;
-                size =
-                    Some(parse_size(args.get(idx).ok_or_else(|| {
-                        "--size requires <width>x<height>".to_string()
-                    })?)?);
+                let value = option_value(&mut args, "--size requires <width>x<height>")?;
+                size = Some(parse_size(value)?);
             }
             "--origin" => {
-                idx += 1;
-                origin = Some(parse_pair(
-                    args.get(idx)
-                        .ok_or_else(|| "--origin requires <x>,<y>".to_string())?,
-                    "--origin",
-                )?);
+                let value = option_value(&mut args, "--origin requires <x>,<y>")?;
+                origin = Some(parse_pair(value, "--origin")?);
             }
             "--center" => {
-                idx += 1;
-                center = Some(parse_pair(
-                    args.get(idx)
-                        .ok_or_else(|| "--center requires <x>,<y>".to_string())?,
-                    "--center",
-                )?);
+                let value = option_value(&mut args, "--center requires <x>,<y>")?;
+                center = Some(parse_pair(value, "--center")?);
             }
             "--margin-tiles" => {
-                idx += 1;
-                margin_tiles = parse_u64_option(
-                    "--margin-tiles",
-                    args.get(idx)
-                        .ok_or_else(|| "--margin-tiles requires a value".to_string())?,
-                )?;
+                let value = option_value(&mut args, "--margin-tiles requires a value")?;
+                margin_tiles = parse_unsigned("--margin-tiles", value)?;
             }
-            value if value.starts_with('-') => {
-                return Err(format!("unknown option {value}"));
-            }
-            value => {
-                if slide_path.is_some() {
-                    return Err(format!("unexpected argument {value}"));
-                }
-                slide_path = Some(PathBuf::from(value));
-            }
+            value => set_slide_path(&mut slide_path, value)?,
         }
-        idx += 1;
     }
 
     if origin.is_some() && center.is_some() {
@@ -183,6 +152,9 @@ fn parse_build_window_args(args: &[String]) -> Result<WindowArgs, String> {
 }
 
 fn cache_grid(level: &wsi_rs::Level) -> Result<(u32, u32, u64, u64), String> {
+    // Levels without a stored regular grid are cached as 256 px display tiles.
+    let display_grid =
+        |width: u64, height: u64| (256, 256, width.div_ceil(256), height.div_ceil(256));
     match level.tile_layout {
         TileLayout::Regular {
             tile_width,
@@ -190,18 +162,8 @@ fn cache_grid(level: &wsi_rs::Level) -> Result<(u32, u32, u64, u64), String> {
             tiles_across,
             tiles_down,
         } => Ok((tile_width, tile_height, tiles_across, tiles_down)),
-        TileLayout::WholeLevel { width, height, .. } => {
-            Ok((256, 256, width.div_ceil(256), height.div_ceil(256)))
-        }
-        TileLayout::Irregular { .. } => {
-            let tile = 256_u32;
-            Ok((
-                tile,
-                tile,
-                level.dimensions.0.div_ceil(u64::from(tile)),
-                level.dimensions.1.div_ceil(u64::from(tile)),
-            ))
-        }
+        TileLayout::WholeLevel { width, height, .. } => Ok(display_grid(width, height)),
+        TileLayout::Irregular { .. } => Ok(display_grid(level.dimensions.0, level.dimensions.1)),
         _ => Err("unsupported future tile layout for svcache window selection".into()),
     }
 }
@@ -257,8 +219,18 @@ fn selections_for_window(
         .min(max_y);
     let start_col = (origin_x / u64::from(tile_width)).saturating_sub(args.margin_tiles);
     let start_row = (origin_y / u64::from(tile_height)).saturating_sub(args.margin_tiles);
-    let end_col = ((end_x / u64::from(tile_width)) + args.margin_tiles).min(tiles_across - 1);
-    let end_row = ((end_y / u64::from(tile_height)) + args.margin_tiles).min(tiles_down - 1);
+    let end_col = (end_x / u64::from(tile_width))
+        .saturating_add(args.margin_tiles)
+        .min(tiles_across - 1);
+    let end_row = (end_y / u64::from(tile_height))
+        .saturating_add(args.margin_tiles)
+        .min(tiles_down - 1);
+    if start_col > end_col || start_row > end_row {
+        return Err(format!(
+            "window at {origin_x},{origin_y} lies outside level {} ({}x{})",
+            args.level, level.dimensions.0, level.dimensions.1
+        ));
+    }
 
     let mut selections =
         Vec::with_capacity(((end_col - start_col + 1) * (end_row - start_row + 1)) as usize);

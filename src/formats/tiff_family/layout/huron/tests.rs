@@ -1,5 +1,6 @@
+use super::super::TileSource;
 use super::*;
-use crate::formats::tiff_family::test_support::{build_tiff, SyntheticTag};
+use crate::formats::tiff_family::test_support::{build_bigtiff, build_tiff, SyntheticTag};
 
 fn tiled(width: u32, height: u32, compression: u16) -> Vec<SyntheticTag> {
     vec![
@@ -144,4 +145,73 @@ fn missing_description_and_zero_tile_dimensions_are_rejected() {
         .unwrap_err()
         .to_string()
         .contains("tile dimensions must be > 0"));
+}
+
+#[test]
+fn associated_images_reject_oversized_ifds_and_skip_empty_ones() {
+    let first = || {
+        let mut first = tiled(1024, 512, 7);
+        first.push(SyntheticTag::ascii(tags::MAKE, "Huron LE176"));
+        first.push(SyntheticTag::ascii(
+            tags::IMAGE_DESCRIPTION,
+            "Scanner = LE176",
+        ));
+        first
+    };
+    let oversized = |width: u64, height: u64, subfile_type: u32| {
+        vec![
+            SyntheticTag::long8(tags::IMAGE_WIDTH, width),
+            SyntheticTag::long8(tags::IMAGE_LENGTH, height),
+            SyntheticTag::short(tags::COMPRESSION, 1),
+            SyntheticTag::long(tags::STRIP_OFFSETS, 8),
+            SyntheticTag::long(tags::STRIP_BYTE_COUNTS, 1),
+            SyntheticTag::long(tags::SUBFILE_TYPE, subfile_type),
+        ]
+    };
+    for (ifds, expected) in [
+        (
+            vec![first(), oversized(1 << 32, 16, 0)],
+            "Huron thumbnail width exceeds u32",
+        ),
+        (
+            vec![first(), stripped(100, 50, None), oversized(16, 1 << 32, 1)],
+            "Huron label height exceeds u32",
+        ),
+    ] {
+        let file = build_bigtiff(&ifds);
+        let container = TiffContainer::open(file.path()).unwrap();
+        let error = HuronInterpreter.interpret(&container).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    // Empty and unnamed stripped images are not listed.
+    let file = build_tiff(&[
+        first(),
+        stripped(0, 50, None),
+        stripped(80, 40, Some(9)),
+        stripped(60, 30, None),
+    ]);
+    let container = TiffContainer::open(file.path()).unwrap();
+    let layout = HuronInterpreter.interpret(&container).unwrap();
+    assert_eq!(layout.dataset.associated_images.len(), 1);
+    assert_eq!(layout.associated_sources.len(), 1);
+    let macro_image = &layout.dataset.associated_images["macro"];
+    assert_eq!(
+        (
+            macro_image.dimensions,
+            macro_image.sample_type,
+            macro_image.channels
+        ),
+        ((80, 40), SampleType::Uint8, 3)
+    );
+    assert!(matches!(
+        &layout.associated_sources["macro"],
+        TileSource::Stripped {
+            jpeg_tables: None,
+            compression: Compression::None,
+            strip_offsets,
+            strip_byte_counts,
+            ..
+        } if strip_offsets == &[8] && strip_byte_counts == &[1]
+    ));
 }

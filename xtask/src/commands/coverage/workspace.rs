@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::lcov::{CoverageTotals, FileCoverage};
 use super::paths::{is_production_coverage_path, path_matches_root};
@@ -165,23 +165,24 @@ pub(super) fn validate_coverage_totals(
 }
 
 pub(super) fn workspace_coverage(coverage: &HashMap<PathBuf, FileCoverage>) -> CoverageTotals {
-    coverage
-        .iter()
-        .filter(|(path, _)| is_production_coverage_path(path))
-        .fold(CoverageTotals::default(), |totals, (_, file)| {
-            add_file_coverage(totals, file)
-        })
+    production_coverage(coverage, |_| true)
 }
 
 pub(super) fn component_coverage(
     coverage: &HashMap<PathBuf, FileCoverage>,
     component: CoverageComponent,
 ) -> CoverageTotals {
+    production_coverage(coverage, |path| path_matches_root(path, component.root))
+}
+
+/// Totals over the production files that `include` selects.
+fn production_coverage(
+    coverage: &HashMap<PathBuf, FileCoverage>,
+    include: impl Fn(&Path) -> bool,
+) -> CoverageTotals {
     coverage
         .iter()
-        .filter(|(path, _)| {
-            is_production_coverage_path(path) && path_matches_root(path, component.root)
-        })
+        .filter(|(path, _)| is_production_coverage_path(path) && include(path))
         .fold(CoverageTotals::default(), |totals, (_, file)| {
             add_file_coverage(totals, file)
         })

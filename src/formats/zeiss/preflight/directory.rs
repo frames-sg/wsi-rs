@@ -2,7 +2,10 @@
 
 use std::io::{Read, Seek};
 
-use super::{checked_add, preflight_error, read_exact_at, read_i32};
+use super::{
+    checked_add, preflight_error, read_i32, read_within, DIMENSION_ENTRY_BYTES,
+    DIRECTORY_ENTRY_FIXED_BYTES,
+};
 use crate::error::WsiError;
 
 pub(super) fn checked_dimension_bounds(start: i32, size: i32) -> Result<(i32, i32), WsiError> {
@@ -26,7 +29,14 @@ pub(super) fn validate_entries(
     let mut cursor = start;
     let mut bounds: [Option<(i32, i32)>; 2] = [None, None];
     for _ in 0..entry_count {
-        let header = read_within(reader, file_len, &mut cursor, end, 32)?;
+        let header = read_within(
+            reader,
+            file_len,
+            &mut cursor,
+            end,
+            DIRECTORY_ENTRY_FIXED_BYTES,
+            "directory entry",
+        )?;
         if header.get(..2) != Some(b"DV".as_slice()) {
             return Err(preflight_error("unsupported CZI directory schema"));
         }
@@ -35,7 +45,14 @@ pub(super) fn validate_entries(
             return Err(preflight_error("invalid CZI directory dimension count"));
         }
         for _ in 0..dimensions {
-            let dimension = read_within(reader, file_len, &mut cursor, end, 20)?;
+            let dimension = read_within(
+                reader,
+                file_len,
+                &mut cursor,
+                end,
+                DIMENSION_ENTRY_BYTES,
+                "directory entry",
+            )?;
             let range = checked_dimension_bounds(
                 read_i32(&dimension, 4, "dimension start")?,
                 read_i32(&dimension, 8, "dimension size")?,
@@ -64,20 +81,4 @@ pub(super) fn validate_entries(
         }
     }
     Ok(())
-}
-
-fn read_within(
-    reader: &mut (impl Read + Seek),
-    file_len: u64,
-    cursor: &mut u64,
-    end: u64,
-    length: usize,
-) -> Result<Vec<u8>, WsiError> {
-    let next = checked_add(*cursor, length as u64, "directory entry")?;
-    if next > end {
-        return Err(preflight_error("CZI directory entry exceeds its segment"));
-    }
-    let value = read_exact_at(reader, file_len, *cursor, length, "directory entry")?;
-    *cursor = next;
-    Ok(value)
 }

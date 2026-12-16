@@ -111,8 +111,8 @@ fn decode_options_default_to_automatic_acceleration_and_hide_sampling_policy() {
 
 #[test]
 fn default_decode_options_reuse_the_process_runtime() {
-    let first = DecodeRuntime::arc_for_options(DecodeExecutionOptions::default()).unwrap();
-    let second = DecodeRuntime::arc_for_options(DecodeExecutionOptions::default()).unwrap();
+    let first = DecodeRuntime::arc_for_options(DecodeExecutionOptions::default());
+    let second = DecodeRuntime::arc_for_options(DecodeExecutionOptions::default());
 
     assert!(Arc::ptr_eq(&first, &second));
 }
@@ -120,8 +120,8 @@ fn default_decode_options_reuse_the_process_runtime() {
 #[test]
 fn cpu_only_options_reuse_one_runtime_and_process_pool() {
     let options = DecodeExecutionOptions::default().with_acceleration(DecodeAcceleration::CpuOnly);
-    let first = DecodeRuntime::arc_for_options(options).unwrap();
-    let second = DecodeRuntime::arc_for_options(options).unwrap();
+    let first = DecodeRuntime::arc_for_options(options);
+    let second = DecodeRuntime::arc_for_options(options);
 
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(first.options().acceleration(), DecodeAcceleration::CpuOnly);

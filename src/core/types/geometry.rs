@@ -55,37 +55,37 @@ fn i64_exclusive_tile_bound(count: u64) -> i128 {
     i128::from(count).min(i128::from(i64::MAX) + 1)
 }
 
-#[derive(Clone, Copy)]
-struct GridRegion {
-    x: i64,
-    y: i64,
-    width: u32,
-    height: u32,
+/// Tile size and tile counts of a layout whose tiles are grid cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TileGrid {
+    pub(crate) tile_width: u32,
+    pub(crate) tile_height: u32,
+    pub(crate) tiles_across: u64,
+    pub(crate) tiles_down: u64,
 }
 
-#[derive(Clone, Copy)]
-struct GridTileBounds {
-    tile_width: i128,
-    tile_height: i128,
-    max_col: i128,
-    max_row: i128,
-}
-
-fn grid_tiles_for_region(region: GridRegion, bounds: GridTileBounds) -> Vec<TileHit> {
-    let region_x = i128::from(region.x);
-    let region_y = i128::from(region.y);
-    let region_x2 = region_x + i128::from(region.width);
-    let region_y2 = region_y + i128::from(region.height);
-    let start_col = floor_div_i128(region_x, bounds.tile_width).clamp(0, bounds.max_col);
-    let start_row = floor_div_i128(region_y, bounds.tile_height).clamp(0, bounds.max_row);
-    let end_col = ceil_div_i128(region_x2, bounds.tile_width).clamp(0, bounds.max_col);
-    let end_row = ceil_div_i128(region_y2, bounds.tile_height).clamp(0, bounds.max_row);
+fn grid_tiles_for_region(grid: TileGrid, x: i64, y: i64, width: u32, height: u32) -> Vec<TileHit> {
+    if grid.tile_width == 0 || grid.tile_height == 0 {
+        return Vec::new();
+    }
+    let tile_width = i128::from(grid.tile_width);
+    let tile_height = i128::from(grid.tile_height);
+    let max_col = i64_exclusive_tile_bound(grid.tiles_across);
+    let max_row = i64_exclusive_tile_bound(grid.tiles_down);
+    let region_x = i128::from(x);
+    let region_y = i128::from(y);
+    let region_x2 = region_x + i128::from(width);
+    let region_y2 = region_y + i128::from(height);
+    let start_col = floor_div_i128(region_x, tile_width).clamp(0, max_col);
+    let start_row = floor_div_i128(region_y, tile_height).clamp(0, max_row);
+    let end_col = ceil_div_i128(region_x2, tile_width).clamp(0, max_col);
+    let end_row = ceil_div_i128(region_y2, tile_height).clamp(0, max_row);
 
     let mut hits = Vec::new();
     for row in start_row..end_row {
         for col in start_col..end_col {
-            let dest_x = col * bounds.tile_width - region_x;
-            let dest_y = row * bounds.tile_height - region_y;
+            let dest_x = col * tile_width - region_x;
+            let dest_y = row * tile_height - region_y;
             if let (Ok(col), Ok(row), Ok(dest_x), Ok(dest_y)) = (
                 i64::try_from(col),
                 i64::try_from(row),
@@ -109,15 +109,16 @@ fn grid_tiles_for_region(region: GridRegion, bounds: GridTileBounds) -> Vec<Tile
 }
 
 fn fractional_grid_tiles_for_region(
-    origin: (f64, f64),
-    size: (u32, u32),
-    tile_width: u32,
-    tile_height: u32,
-    tiles_across: u64,
-    tiles_down: u64,
+    grid: TileGrid,
+    (x, y): (f64, f64),
+    (width, height): (u32, u32),
 ) -> Vec<TileHit> {
-    let (x, y) = origin;
-    let (width, height) = size;
+    let TileGrid {
+        tile_width,
+        tile_height,
+        tiles_across,
+        tiles_down,
+    } = grid;
     if !x.is_finite()
         || !y.is_finite()
         || tile_width == 0
@@ -266,71 +267,40 @@ pub struct TileHit {
 }
 
 impl TileLayout {
-    /// Compute which tiles intersect the given pixel region.
-    pub fn tiles_for_region(&self, x: i64, y: i64, w: u32, h: u32) -> Vec<TileHit> {
-        match self {
+    /// The grid of a regular layout, or the virtual grid a whole-level layout
+    /// is read through. `None` for an irregular layout, whose tiles are map
+    /// entries, and for a whole-level layout with a zero virtual tile size.
+    pub(crate) fn grid(&self) -> Option<TileGrid> {
+        match *self {
             TileLayout::Regular {
                 tile_width,
                 tile_height,
                 tiles_across,
                 tiles_down,
-            } => {
-                if *tile_width == 0 || *tile_height == 0 || *tiles_across == 0 || *tiles_down == 0 {
-                    return Vec::new();
-                }
-
-                let tw = i128::from(*tile_width);
-                let th = i128::from(*tile_height);
-                let max_col = i64_exclusive_tile_bound(*tiles_across);
-                let max_row = i64_exclusive_tile_bound(*tiles_down);
-                grid_tiles_for_region(
-                    GridRegion {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    },
-                    GridTileBounds {
-                        tile_width: tw,
-                        tile_height: th,
-                        max_col,
-                        max_row,
-                    },
-                )
-            }
+            } => Some(TileGrid {
+                tile_width,
+                tile_height,
+                tiles_across,
+                tiles_down,
+            }),
             TileLayout::WholeLevel {
                 width,
                 height,
                 virtual_tile_width,
                 virtual_tile_height,
-            } => {
-                if *width == 0
-                    || *height == 0
-                    || *virtual_tile_width == 0
-                    || *virtual_tile_height == 0
-                {
-                    return Vec::new();
-                }
+            } => (virtual_tile_width > 0 && virtual_tile_height > 0).then(|| TileGrid {
+                tile_width: virtual_tile_width,
+                tile_height: virtual_tile_height,
+                tiles_across: width.div_ceil(u64::from(virtual_tile_width)),
+                tiles_down: height.div_ceil(u64::from(virtual_tile_height)),
+            }),
+            TileLayout::Irregular { .. } => None,
+        }
+    }
 
-                let vtw = i128::from(*virtual_tile_width);
-                let vth = i128::from(*virtual_tile_height);
-                let max_col = ceil_div_i128(i128::from(*width), vtw).min(i128::from(i64::MAX) + 1);
-                let max_row = ceil_div_i128(i128::from(*height), vth).min(i128::from(i64::MAX) + 1);
-                grid_tiles_for_region(
-                    GridRegion {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    },
-                    GridTileBounds {
-                        tile_width: vtw,
-                        tile_height: vth,
-                        max_col,
-                        max_row,
-                    },
-                )
-            }
+    /// Compute which tiles intersect the given pixel region.
+    pub fn tiles_for_region(&self, x: i64, y: i64, w: u32, h: u32) -> Vec<TileHit> {
+        match self {
             TileLayout::Irregular {
                 tile_advance,
                 extra_tiles,
@@ -344,6 +314,9 @@ impl TileLayout {
                 w,
                 h,
             ),
+            _ => self
+                .grid()
+                .map_or_else(Vec::new, |grid| grid_tiles_for_region(grid, x, y, w, h)),
         }
     }
 
@@ -355,32 +328,6 @@ impl TileLayout {
         h: u32,
     ) -> Vec<TileHit> {
         match self {
-            TileLayout::Regular {
-                tile_width,
-                tile_height,
-                tiles_across,
-                tiles_down,
-            } => fractional_grid_tiles_for_region(
-                (x, y),
-                (w, h),
-                *tile_width,
-                *tile_height,
-                *tiles_across,
-                *tiles_down,
-            ),
-            TileLayout::WholeLevel {
-                width,
-                height,
-                virtual_tile_width,
-                virtual_tile_height,
-            } => fractional_grid_tiles_for_region(
-                (x, y),
-                (w, h),
-                *virtual_tile_width,
-                *virtual_tile_height,
-                width.div_ceil(u64::from(*virtual_tile_width)),
-                height.div_ceil(u64::from(*virtual_tile_height)),
-            ),
             TileLayout::Irregular {
                 tile_advance,
                 extra_tiles,
@@ -394,6 +341,9 @@ impl TileLayout {
                 w,
                 h,
             ),
+            _ => self.grid().map_or_else(Vec::new, |grid| {
+                fractional_grid_tiles_for_region(grid, (x, y), (w, h))
+            }),
         }
     }
 }

@@ -54,12 +54,12 @@ fn cache_grid_uses_each_supported_layout_geometry() {
 
 #[test]
 fn numeric_size_and_pair_parsers_reject_malformed_values() {
-    assert_eq!(parse_u32_option("level", "42").unwrap(), 42);
-    assert!(parse_u32_option("level", "-1")
+    assert_eq!(parse_unsigned::<u32>("level", "42").unwrap(), 42);
+    assert!(parse_unsigned::<u32>("level", "-1")
         .unwrap_err()
         .contains("level"));
-    assert_eq!(parse_u64_option("margin", "42").unwrap(), 42);
-    assert!(parse_u64_option("margin", "nope")
+    assert_eq!(parse_unsigned::<u64>("margin", "42").unwrap(), 42);
+    assert!(parse_unsigned::<u64>("margin", "nope")
         .unwrap_err()
         .contains("margin"));
 
@@ -234,4 +234,47 @@ fn complete_and_window_build_commands_write_readable_caches() {
         slide.dataset().scenes[0].series[0].levels.len(),
         source_levels
     );
+}
+
+#[test]
+fn window_outside_the_level_is_an_error_and_a_huge_margin_covers_the_level() {
+    let source = raw_jp2k_source();
+    let dir = tempfile::tempdir().unwrap();
+    let slide_path = source.path().to_str().unwrap();
+
+    for position in ["--origin", "--center"] {
+        let out = dir.path().join("outside.svcache");
+        let error = build_window(&args(&[
+            slide_path,
+            "--size",
+            "1x1",
+            position,
+            "100000,100000",
+            "--margin-tiles",
+            "0",
+            "--out",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(error.contains("lies outside level 0"), "{error}");
+        assert!(!out.exists());
+    }
+
+    let slide = Slide::open(source.path()).unwrap();
+    let mut window = parse_build_window_args(&args(&[
+        slide_path,
+        "--size",
+        "1x1",
+        "--margin-tiles",
+        "18446744073709551615",
+    ]))
+    .unwrap();
+    let whole_level = selections_for_window(&slide, &window).unwrap();
+    let (_, _, tiles_across, tiles_down) =
+        cache_grid(&slide.dataset().scenes[0].series[0].levels[0]).unwrap();
+    assert_eq!(whole_level.len() as u64, tiles_across * tiles_down);
+
+    // A margin can still bring a window that starts past the level back onto it.
+    window.origin = Some((100_000, 0));
+    assert_eq!(selections_for_window(&slide, &window).unwrap(), whole_level);
 }

@@ -16,6 +16,8 @@ pub enum DicomIndexMapping {
     BasicOffsetTableItems,
     /// A single frame owns every scanned fragment.
     SingleFrameItems,
+    /// JPEG 2000 Part 1 codestream markers delimit frames spanning multiple Items.
+    Jpeg2000CodestreamItems,
     /// An empty table was safely resolved as one fragment per frame.
     OneFragmentPerFrame,
 }

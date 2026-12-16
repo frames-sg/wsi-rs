@@ -31,8 +31,7 @@ pub(super) fn read_jpeg_dimensions_from_record(
     record: &MiraxRecord,
 ) -> Result<(u32, u32), WsiError> {
     let file = &mut cached_file(quickhash_files, &record.path)?.file;
-    file.seek(SeekFrom::Start(record.offset))
-        .map_err(|source| WsiError::io_with_path(&record.path, source))?;
+    seek_to(file, &record.path, record.offset)?;
 
     let probe_len = record.len.min(MIRAX_ASSOCIATED_DIMENSION_PROBE_BYTES) as usize;
     let mut probe = vec![0u8; probe_len];
@@ -107,8 +106,7 @@ pub(super) fn quickhash_file_part_cached(
             ),
         ));
     }
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
+    seek_to(file, path, offset)?;
 
     let mut staged = quickhash.clone();
     let mut remaining = len;
@@ -164,15 +162,24 @@ pub(super) fn bgr_to_rgb(bgr: u32) -> u32 {
     ((bgr << 16) & 0x00FF0000) | (bgr & 0x0000FF00) | ((bgr >> 16) & 0x000000FF)
 }
 
+/// The value of `key`, which the group must hold.
+fn required_ini_value<'a>(
+    path: &Path,
+    group: &'a HashMap<String, String>,
+    key: &str,
+) -> Result<&'a str, WsiError> {
+    group
+        .get(key)
+        .map(String::as_str)
+        .ok_or_else(|| WsiError::invalid_slide(path, format!("missing MIRAX key {key}")))
+}
+
 pub(super) fn required_ini_string(
     path: &Path,
     group: &HashMap<String, String>,
     key: &str,
 ) -> Result<String, WsiError> {
-    group
-        .get(key)
-        .cloned()
-        .ok_or_else(|| WsiError::invalid_slide(path, format!("missing MIRAX key {key}")))
+    required_ini_value(path, group, key).map(str::to_owned)
 }
 
 pub(super) fn parse_ini_i32(
@@ -180,9 +187,7 @@ pub(super) fn parse_ini_i32(
     group: &HashMap<String, String>,
     key: &str,
 ) -> Result<i32, WsiError> {
-    group
-        .get(key)
-        .ok_or_else(|| WsiError::invalid_slide(path, format!("missing MIRAX key {key}")))?
+    required_ini_value(path, group, key)?
         .parse::<i32>()
         .map_err(|_| WsiError::invalid_slide(path, format!("invalid MIRAX integer for {key}")))
 }
@@ -210,13 +215,7 @@ pub(super) fn parse_ini_u32(
     group: &HashMap<String, String>,
     key: &str,
 ) -> Result<u32, WsiError> {
-    parse_u32_value(
-        path,
-        key,
-        group
-            .get(key)
-            .ok_or_else(|| WsiError::invalid_slide(path, format!("missing MIRAX key {key}")))?,
-    )
+    parse_u32_value(path, key, required_ini_value(path, group, key)?)
 }
 
 pub(super) fn parse_u32_value(path: &Path, key: &str, value: &str) -> Result<u32, WsiError> {
@@ -230,9 +229,7 @@ pub(super) fn parse_ini_f64(
     group: &HashMap<String, String>,
     key: &str,
 ) -> Result<f64, WsiError> {
-    let value = group
-        .get(key)
-        .ok_or_else(|| WsiError::invalid_slide(path, format!("missing MIRAX key {key}")))?
+    let value = required_ini_value(path, group, key)?
         .parse::<f64>()
         .map_err(|_| WsiError::invalid_slide(path, format!("invalid MIRAX float for {key}")))?;
     if value.is_finite() {
@@ -254,6 +251,13 @@ pub(super) fn read_exact_string(
     file.read_exact(&mut buf)
         .map_err(|source| WsiError::io_with_path(path, source))?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Moves `file` to `offset` from its start, naming `path` in the error.
+pub(super) fn seek_to(file: &mut impl Seek, path: &Path, offset: u64) -> Result<(), WsiError> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|source| WsiError::io_with_path(path, source))?;
+    Ok(())
 }
 
 pub(super) fn read_i32_le(file: &mut impl Read, path: &Path) -> Result<i32, WsiError> {

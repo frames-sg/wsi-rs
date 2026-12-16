@@ -3,7 +3,7 @@ use super::schema::CaptureRun;
 pub(super) const PEAK_RSS_METRIC: &str = "peak_rss_bytes";
 const MACOS_TIME_METHOD: &str = "macos:/usr/bin/time -l";
 
-pub(super) fn annotate_run_resource_usage_typed(run: &mut CaptureRun, stderr: &[u8]) {
+pub(super) fn annotate_run_resource_usage(run: &mut CaptureRun, stderr: &[u8]) {
     let stderr = String::from_utf8_lossy(stderr);
     if let Some((rss, method)) = parse_peak_rss_bytes(&stderr) {
         run.peak_rss_bytes = Some(rss);
@@ -14,17 +14,6 @@ pub(super) fn annotate_run_resource_usage_typed(run: &mut CaptureRun, stderr: &[
         run.cpu_system_seconds = Some(system);
         run.cpu_time_seconds = Some(user + system);
         run.cpu_time_method = Some(method.into());
-    }
-}
-
-#[cfg(test)]
-fn annotate_run_resource_usage(run: &mut serde_json::Value, stderr: &[u8]) {
-    let Ok(mut typed) = serde_json::from_value::<CaptureRun>(run.clone()) else {
-        return;
-    };
-    annotate_run_resource_usage_typed(&mut typed, stderr);
-    if let Ok(value) = serde_json::to_value(typed) {
-        *run = value;
     }
 }
 

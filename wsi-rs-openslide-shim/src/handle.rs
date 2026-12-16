@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use wsi_rs::{
-    CacheConfig, Dataset, FormatRegistry, IccProfileKey, SampleType, SceneId, SeriesId, Slide,
-    SlideOpenOptions, TileCache, TileLayout, WsiError,
+    CacheConfig, Dataset, FormatRegistry, IccProfileKey, SampleType, SceneId, Series, SeriesId,
+    Slide, SlideOpenOptions, TileCache, TileLayout, WsiError,
 };
 
 mod geometry;
@@ -417,10 +417,7 @@ fn build_properties(slide: &Slide, geometry: &OpenSlideGeometry) -> BTreeMap<Str
                 format!("openslide.level[{idx}].downsample"),
                 format_float(downsample),
             );
-            let tile_layout = dataset
-                .scenes
-                .first()
-                .and_then(|scene| scene.series.first())
+            let tile_layout = primary_series(dataset)
                 .and_then(|series| series.levels.get(idx))
                 .map(|level| &level.tile_layout);
             if let Some((tile_width, tile_height)) = tile_layout.and_then(tile_size) {
@@ -446,6 +443,14 @@ fn build_properties(slide: &Slide, geometry: &OpenSlideGeometry) -> BTreeMap<Str
         .into_iter()
         .map(|(key, value)| (key, cstring_sanitized(value)))
         .collect()
+}
+
+/// The series OpenSlide callers see: the first series of the first scene.
+pub(crate) fn primary_series(dataset: &Dataset) -> Option<&Series> {
+    dataset
+        .scenes
+        .first()
+        .and_then(|scene| scene.series.first())
 }
 
 fn primary_icc_profile_key() -> IccProfileKey {

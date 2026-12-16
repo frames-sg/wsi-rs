@@ -45,6 +45,7 @@ fn mixed_readback_batches_stage_once_and_preserve_duplicate_cropped_rows() {
 
 #[test]
 fn completed_shared_readback_copies_only_logical_rows_without_staging() {
+    use crate::core::execution_telemetry::{test_count, Event};
     let Some(device) = test_device() else {
         return;
     };
@@ -58,19 +59,27 @@ fn completed_shared_readback_copies_only_logical_rows_without_staging() {
         j2k_metal_support::MetalImageLayout::new(2, (1, 2), 4, j2k_core::PixelFormat::Rgb8)
             .unwrap();
     let tile = MetalDeviceTile::from_resident(image.view(layout).unwrap()).unwrap();
-    let staged_before = crate::core::execution_telemetry::test_count(
-        crate::core::execution_telemetry::Event::ReadbackStagingBytes,
-    );
+    let staged_before = test_count(Event::ReadbackStagingBytes);
+    let queues_before = test_count(Event::ReadbackQueueCreations);
+    let bytes_before = test_count(Event::ReadbackBytes);
     assert_eq!(
         tile.download_cpu().unwrap().as_u8().unwrap(),
         &[1, 2, 3, 4, 5, 6]
     );
     assert_eq!(
-        crate::core::execution_telemetry::test_count(
-            crate::core::execution_telemetry::Event::ReadbackStagingBytes
-        ),
+        test_count(Event::ReadbackBytes) - bytes_before,
+        6,
+        "a readback counts its logical bytes once"
+    );
+    assert_eq!(
+        test_count(Event::ReadbackStagingBytes),
         staged_before,
         "completed shared storage needs no GPU staging allocation"
+    );
+    assert_eq!(
+        test_count(Event::ReadbackQueueCreations),
+        queues_before,
+        "completed shared storage needs no Metal command queue"
     );
 }
 

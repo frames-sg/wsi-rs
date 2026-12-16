@@ -19,21 +19,17 @@ pub(super) fn build_channels(summary: &MetadataSummary) -> Vec<ChannelInfo> {
         .collect()
 }
 
+/// Parses a channel color written as `RRGGBB` or `AARRGGBB`, ignoring
+/// surrounding whitespace and leading `#`s. The alpha pair is skipped
+/// unchecked.
 fn parse_channel_color(value: &str) -> Option<[u8; 3]> {
     let trimmed = value.trim().trim_start_matches('#');
-    if trimmed.len() == 8 {
-        let r = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
-        let g = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
-        let b = u8::from_str_radix(&trimmed[6..8], 16).ok()?;
-        Some([r, g, b])
-    } else if trimmed.len() == 6 {
-        let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
-        let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
-        let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
-        Some([r, g, b])
+    let rgb = if trimmed.len() == 8 {
+        trimmed.get(2..)?
     } else {
-        None
-    }
+        trimmed
+    };
+    crate::properties::parse_rgb_hex(rgb)
 }
 
 pub(super) fn scene_indices(

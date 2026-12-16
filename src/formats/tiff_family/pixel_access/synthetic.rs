@@ -1,10 +1,8 @@
 use super::*;
 
 impl TiffPixelReader {
-    pub(super) fn synthetic_level_key_for_region(
-        req: &RegionRequest,
-        base_level: u32,
-    ) -> SyntheticLevelKey {
+    /// The cache key of the synthetic level and plane `req` names.
+    fn synthetic_level_key(req: &TileRequest, base_level: u32) -> SyntheticLevelKey {
         let plane = req.plane.get();
         SyntheticLevelKey {
             scene: req.scene.get(),
@@ -14,21 +12,6 @@ impl TiffPixelReader {
             z: plane.z,
             c: plane.c,
             t: plane.t,
-        }
-    }
-
-    pub(super) fn synthetic_level_key_for_tile(
-        req: &TileRequest,
-        base_level: u32,
-    ) -> SyntheticLevelKey {
-        SyntheticLevelKey {
-            scene: req.scene.get(),
-            series: req.series.get(),
-            base_level,
-            target_level: req.level.get(),
-            z: req.plane.get().z,
-            c: req.plane.get().c,
-            t: req.plane.get().t,
         }
     }
 
@@ -336,7 +319,7 @@ impl TiffPixelReader {
                 return Ok(Arc::new(image));
             }
         }
-        let mut current = if matches!(
+        let current = if matches!(
             self.tile_source_for(&base_tile_req),
             Ok(TileSource::NdpiFullDecode { .. })
         ) {
@@ -360,21 +343,14 @@ impl TiffPixelReader {
             )?
         };
 
-        if current.layout != CpuTileLayout::Interleaved
-            || current.channels != 3
-            || current.color_space != ColorSpace::Rgb
-            || current.data.as_u8().is_none()
-        {
-            current = rgba_image_to_sample_buffer(current.to_rgba()?);
-        }
-
-        current = fit_synthetic_rgb_tile_to_dimensions(
-            downsample_rgb_pow2_box(&current, factor)?,
+        let base_image = ensure_interleaved_rgb_u8(current)?;
+        let image = fit_synthetic_rgb_tile_to_dimensions(
+            downsample_rgb_pow2_box(&base_image, factor)?,
             target.dimensions.0 as u32,
             target.dimensions.1 as u32,
         )?;
 
-        Ok(Arc::new(current))
+        Ok(Arc::new(image))
     }
 
     pub(super) fn read_full_synthetic_region_fastpath(
@@ -420,7 +396,8 @@ impl TiffPixelReader {
             }
         }
 
-        let synthetic_key = Self::synthetic_level_key_for_region(req, base_level);
+        let tile_req = req.tile_at(0, 0);
+        let synthetic_key = Self::synthetic_level_key(&tile_req, base_level);
         if let Some(cached) = self.get_cached_synthetic_level(&synthetic_key) {
             if let Some(cache) = cache {
                 cache.put(key, cached.clone());
@@ -430,7 +407,7 @@ impl TiffPixelReader {
 
         let base_req = TileRequest {
             level: LevelIdx::new(base_level),
-            ..req.tile_at(0, 0)
+            ..tile_req
         };
         let TileSource::NdpiFullDecode {
             ifd_id,
@@ -442,7 +419,6 @@ impl TiffPixelReader {
             return composite_region_from_source(self, cache, req, max_region_pixels);
         };
 
-        let tile_req = req.tile_at(0, 0);
         let scaled = if let Some(image) =
             self.try_decode_synthetic_level_with_j2k(&tile_req, base_level, factor)?
         {
@@ -457,9 +433,6 @@ impl TiffPixelReader {
             downsample_rgb_pow2_box(full.as_ref(), factor)?
         };
         let image = Arc::new(fit_synthetic_rgb_tile_to_dimensions(scaled, w, h)?);
-        if image.width != w || image.height != h {
-            return composite_region_from_source(self, cache, req, max_region_pixels);
-        }
         self.put_synthetic_level_cache(synthetic_key, image.clone());
         if let Some(cache) = cache {
             cache.put(key, image.clone());
@@ -617,13 +590,19 @@ impl TiffPixelReader {
         let level_w = i64::try_from(level.dimensions.0).unwrap_or(i64::MAX);
         let level_h = i64::try_from(level.dimensions.1).unwrap_or(i64::MAX);
         if origin_x >= level_w || origin_y >= level_h {
-            return Err(WsiError::TileRead {
-                col: req.col,
-                row: req.row,
-                level: req.level.get(),
-                reason: "display tile origin out of bounds".into(),
-            });
+            return Err(WsiError::display_tile_read(
+                req,
+                "display tile origin out of bounds",
+            ));
         }
+        // The tile clipped to the level's right and bottom edges. A negative
+        // origin lies further from them than any tile reaches.
+        let clipped = |tile_extent: u32, level_extent: i64, origin: i64| {
+            let to_edge = i128::from(level_extent) - i128::from(origin);
+            tile_extent.min(u32::try_from(to_edge).unwrap_or(u32::MAX))
+        };
+        let crop_width = clipped(req.tile_width, level_w, origin_x);
+        let crop_height = clipped(req.tile_height, level_h, origin_y);
         if origin_x >= 0 && origin_y >= 0 && self.synthetic_level_cache_can_hold(level.dimensions) {
             let tile_req = TileRequest {
                 col: 0,
@@ -631,8 +610,6 @@ impl TiffPixelReader {
                 ..req.source_tile()
             };
             let image = self.get_or_decode_synthetic_level(&tile_req, base_level, factor)?;
-            let crop_width = req.tile_width.min((level_w - origin_x) as u32);
-            let crop_height = req.tile_height.min((level_h - origin_y) as u32);
             return crop_rgb_interleaved_u8_buffer(
                 image.as_ref(),
                 origin_x as u32,
@@ -642,20 +619,17 @@ impl TiffPixelReader {
             );
         }
 
-        let clipped = RegionRequest {
+        let region = RegionRequest {
             scene: req.scene,
             series: req.series,
             level: req.level,
             plane: req.plane,
             origin_px: (origin_x, origin_y),
-            size_px: (
-                req.tile_width.min((level_w - origin_x) as u32),
-                req.tile_height.min((level_h - origin_y) as u32),
-            ),
+            size_px: (crop_width, crop_height),
         };
         self.read_full_synthetic_region_fastpath(
             None,
-            &clipped,
+            &region,
             base_level,
             factor,
             DEFAULT_MAX_REGION_PIXELS,
@@ -668,7 +642,7 @@ impl TiffPixelReader {
         base_level: u32,
         factor: u32,
     ) -> Result<Arc<CpuTile>, WsiError> {
-        let key = Self::synthetic_level_key_for_tile(req, base_level);
+        let key = Self::synthetic_level_key(req, base_level);
         self.synthetic_level_cache
             .get_or_try_insert_with(key, || {
                 self.decode_synthetic_level(req, base_level, factor)

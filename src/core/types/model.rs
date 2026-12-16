@@ -811,8 +811,38 @@ pub struct RawCompressedTile {
     samples_per_pixel: u16,
     photometric_interpretation: EncodedTilePhotometricInterpretation,
     tile_region: Option<PixelRect>,
-    data: Vec<u8>,
+    data: RawCompressedTileData,
 }
+
+#[derive(Debug, Clone)]
+enum RawCompressedTileData {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl RawCompressedTileData {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(data) => data,
+            Self::Shared(data) => data,
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(data) => data,
+            Self::Shared(data) => data.as_ref().to_vec(),
+        }
+    }
+}
+
+impl PartialEq for RawCompressedTileData {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for RawCompressedTileData {}
 
 impl RawCompressedTile {
     pub fn builder(compression: Compression) -> RawCompressedTileBuilder {
@@ -873,11 +903,11 @@ impl RawCompressedTile {
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.data
+        self.data.as_slice()
     }
 
     pub fn into_data(self) -> Vec<u8> {
-        self.data
+        self.data.into_vec()
     }
 }
 
@@ -917,7 +947,7 @@ pub struct RawCompressedTileBuilder {
     samples_per_pixel: Option<u16>,
     photometric_interpretation: Option<EncodedTilePhotometricInterpretation>,
     tile_region: Option<PixelRect>,
-    data: Option<Vec<u8>>,
+    data: Option<RawCompressedTileData>,
 }
 
 impl RawCompressedTileBuilder {
@@ -958,7 +988,13 @@ impl RawCompressedTileBuilder {
     }
 
     pub fn data(mut self, data: Vec<u8>) -> Self {
-        self.data = Some(data);
+        self.data = Some(RawCompressedTileData::Owned(data));
+        self
+    }
+
+    /// Uses immutable encoded bytes already shared by the source reader.
+    pub(crate) fn shared_data(mut self, data: Arc<[u8]>) -> Self {
+        self.data = Some(RawCompressedTileData::Shared(data));
         self
     }
 
@@ -986,7 +1022,7 @@ impl RawCompressedTileBuilder {
         if samples_per_pixel == 0 {
             return Err(RawCompressedTileBuildError::InvalidSamplesPerPixel);
         }
-        if data.is_empty() {
+        if data.as_slice().is_empty() {
             return Err(RawCompressedTileBuildError::EmptyData);
         }
         if self

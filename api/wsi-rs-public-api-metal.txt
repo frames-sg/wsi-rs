@@ -447,6 +447,7 @@ pub wsi_rs::DecodeAcceleration::CpuOnly
 pub wsi_rs::DicomIndexMapping::BasicOffsetTableItems
 pub wsi_rs::DicomIndexMapping::ExtendedOffsetTableDirect
 pub wsi_rs::DicomIndexMapping::ExtendedOffsetTableItems
+pub wsi_rs::DicomIndexMapping::Jpeg2000CodestreamItems
 pub wsi_rs::DicomIndexMapping::OneFragmentPerFrame
 pub wsi_rs::DicomIndexMapping::SingleFrameItems
 #[non_exhaustive] pub enum wsi_rs::DicomIndexOutcome
@@ -1170,6 +1171,7 @@ pub fn wsi_rs::SlideReader::read_tile_cpu(&self, &wsi_rs::TileRequest) -> core::
 pub fn wsi_rs::SlideReader::read_tiles_cpu(&self, &[wsi_rs::TileRequest]) -> core::result::Result<alloc::vec::Vec<wsi_rs::CpuTile>, wsi_rs::error::WsiError>
 pub fn wsi_rs::SlideReader::read_tiles_cpu_controlled(&self, &[wsi_rs::TileRequest], &wsi_rs::ReadControl) -> core::result::Result<alloc::vec::Vec<wsi_rs::CpuTile>, wsi_rs::error::WsiError>
 pub fn wsi_rs::SlideReader::read_tiles_metal(&self, &[wsi_rs::TileRequest], &wsi_rs::output::metal::MetalBackendSessions) -> core::result::Result<alloc::vec::Vec<wsi_rs::output::metal::MetalDeviceTile>, wsi_rs::error::WsiError>
+pub fn wsi_rs::SlideReader::source_dependencies(&self) -> alloc::vec::Vec<std::path::PathBuf>
 pub fn wsi_rs::SlideReader::tile_codec_kind(&self, &wsi_rs::TileRequest) -> wsi_rs::TileCodecKind
 pub fn wsi_rs::SlideReader::tile_is_present(&self, &wsi_rs::TileRequest) -> core::result::Result<core::option::Option<bool>, wsi_rs::error::WsiError>
 pub fn wsi_rs::SlideReader::tile_location(&self, &wsi_rs::TileRequest) -> core::result::Result<wsi_rs::TileLocation, wsi_rs::error::WsiError>

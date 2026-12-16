@@ -75,15 +75,15 @@ impl TiffContainer {
 
     // ── Tag resolution ─────────────────────────────────────────
 
-    /// Resolve a tag's raw bytes. For Inline, returns the bytes directly.
-    /// For Lazy, performs a pread on first access and caches the result
-    /// (including errors) permanently via OnceLock.
-    pub(crate) fn resolve_tag(&self, ifd_id: IfdId, tag: u16) -> Result<&[u8], TiffParseError> {
+    /// A tag's raw bytes, without type interpretation. For Inline, returns
+    /// the bytes directly. For Lazy, performs a pread on first access and
+    /// caches the result (including errors) permanently via OnceLock.
+    pub(crate) fn get_bytes(&self, ifd_id: IfdId, tag: u16) -> Result<&[u8], TiffParseError> {
         let (_, entry) = self.tag_entry(ifd_id, tag)?;
         self.entry_bytes(entry)
     }
 
-    /// [`Self::resolve_tag`] for an entry that has already been looked up.
+    /// [`Self::get_bytes`] for an entry that has already been looked up.
     fn entry_bytes<'a>(&'a self, entry: &'a TagEntry) -> Result<&'a [u8], TiffParseError> {
         match &entry.value {
             TagValue::Inline(v) => Ok(v.as_bytes()),
@@ -98,11 +98,6 @@ impl TiffContainer {
                 result.as_ref().map(|v| v.as_slice()).map_err(|e| e.clone())
             }
         }
-    }
-
-    /// Alias for resolve_tag. Returns raw bytes without type interpretation.
-    pub(crate) fn get_bytes(&self, ifd_id: IfdId, tag: u16) -> Result<&[u8], TiffParseError> {
-        self.resolve_tag(ifd_id, tag)
     }
 
     // ── Typed scalar accessors ─────────────────────────────────
@@ -386,7 +381,7 @@ fn invalid_tag(ifd_offset: u64, tag: u16, message: String) -> TiffParseError {
     }
 }
 
-fn read_u16(endian: Endian, bytes: &[u8]) -> u16 {
+pub(super) fn read_u16(endian: Endian, bytes: &[u8]) -> u16 {
     let raw = [bytes[0], bytes[1]];
     match endian {
         Endian::Little => u16::from_le_bytes(raw),
@@ -394,7 +389,7 @@ fn read_u16(endian: Endian, bytes: &[u8]) -> u16 {
     }
 }
 
-fn read_u32(endian: Endian, bytes: &[u8]) -> u32 {
+pub(super) fn read_u32(endian: Endian, bytes: &[u8]) -> u32 {
     let raw = [bytes[0], bytes[1], bytes[2], bytes[3]];
     match endian {
         Endian::Little => u32::from_le_bytes(raw),
@@ -402,7 +397,7 @@ fn read_u32(endian: Endian, bytes: &[u8]) -> u32 {
     }
 }
 
-fn read_u64(endian: Endian, bytes: &[u8]) -> u64 {
+pub(super) fn read_u64(endian: Endian, bytes: &[u8]) -> u64 {
     let raw = [
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ];

@@ -44,6 +44,24 @@ fn background_color_hex() {
 }
 
 #[test]
+fn background_color_ignores_malformed_values() {
+    // The last value is six bytes whose second pair splits a character.
+    for malformed in ["", "#FFF", "#GG0000", "#FF00000", "a\u{e9}123"] {
+        let mut props = Properties::new();
+        props.insert("openslide.background-color", malformed);
+        assert_eq!(props.background_color(), [255, 255, 255], "{malformed:?}");
+    }
+}
+
+#[test]
+fn rgb_hex_parses_six_digits_only() {
+    assert_eq!(parse_rgb_hex("0a1B2c"), Some([0x0a, 0x1b, 0x2c]));
+    assert_eq!(parse_rgb_hex("#0a1B2c"), None);
+    assert_eq!(parse_rgb_hex("0a1B2"), None);
+    assert_eq!(parse_rgb_hex("\u{e9}\u{e9}\u{e9}"), None);
+}
+
+#[test]
 fn names_sorted() {
     let mut props = Properties::new();
     props.insert("z.last", "1");

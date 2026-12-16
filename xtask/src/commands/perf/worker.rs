@@ -3,15 +3,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{json, Value};
-use wsi_rs_perf::{Engine, WorkerConfig, DEFAULT_CACHE_BYTES, PINNED_OPENSLIDE_VERSION};
+use wsi_rs_perf::{
+    canonical_file, Engine, WorkerConfig, DEFAULT_CACHE_BYTES, PINNED_OPENSLIDE_VERSION,
+};
 use wsi_rs_test_support::openslide::{configured_library, LIBRARY_ENV_VARS};
 
+use super::env_setting;
 use crate::commands::process::{capture, cargo, git, git_dirty, run_cargo, workspace_root};
 
 const CACHE_BYTES_ENV: &str = "WSI_RS_PERF_CACHE_BYTES";
 const RESULT_DIR_ENV: &str = "WSI_RS_PERF_RESULTS_DIR";
 const WSI_RS_LIBRARY_ENV: &str = "WSI_RS_BENCH_WSI_RS_LIBRARY";
 const PREVIOUS_LIBRARY_ENV: &str = "WSI_RS_BENCH_PREVIOUS_LIBRARY";
+const GPU_FEATURE_ENV: &str = "WSI_RS_PERF_GPU_FEATURE";
 pub(super) const RAYON_NUM_THREADS_ENV: &str = "RAYON_NUM_THREADS";
 /// wsi-rs 0.6 shims read this per-handle JP2K pool width and otherwise use
 /// every core, ignoring RAYON_NUM_THREADS. Later shims ignore it.
@@ -21,13 +25,12 @@ pub(super) const LEGACY_SHIM_JP2K_THREADS_ENV: &str = "WSI_RS_SHIM_JP2K_CPU_THRE
 pub(super) const WORKER_BINARY: &str = "wsi-rs-perf";
 
 pub(super) fn performance_gpu_feature() -> Result<Option<String>, String> {
-    match std::env::var("WSI_RS_PERF_GPU_FEATURE") {
-        Ok(feature) if matches!(feature.as_str(), "metal" | "cuda") => Ok(Some(feature)),
-        Ok(feature) => Err(format!(
-            "invalid WSI_RS_PERF_GPU_FEATURE={feature:?}; expected metal or cuda"
+    match env_setting(GPU_FEATURE_ENV)? {
+        Some(feature) if matches!(feature.as_str(), "metal" | "cuda") => Ok(Some(feature)),
+        Some(feature) => Err(format!(
+            "invalid {GPU_FEATURE_ENV}={feature:?}; expected metal or cuda"
         )),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(format!("failed to read WSI_RS_PERF_GPU_FEATURE: {error}")),
+        None => Ok(None),
     }
 }
 
@@ -225,7 +228,7 @@ pub(super) fn previous_invocation(
         .map(|path| {
             Ok(BenchInvocation {
                 worker: current.worker.clone(),
-                library: exact_library_path(Path::new(&path), "previous wsi-rs OpenSlide shim")?,
+                library: canonical_file(Path::new(&path), "previous wsi-rs OpenSlide shim")?,
             })
         })
         .transpose()
@@ -239,7 +242,7 @@ fn invocation(library: Engine, target_dir: &Path) -> Result<BenchInvocation, Str
                 target_dir,
                 std::env::var_os(WSI_RS_LIBRARY_ENV).as_deref(),
             );
-            exact_library_path(&candidate, "wsi-rs OpenSlide shim")?
+            canonical_file(&candidate, "wsi-rs OpenSlide shim")?
         }
         Engine::OpenSlide => explicit_openslide_library()?,
     };
@@ -262,11 +265,13 @@ pub(super) fn worker_path(target_dir: &Path) -> PathBuf {
         .join(format!("{WORKER_BINARY}{}", std::env::consts::EXE_SUFFIX))
 }
 
+/// The release OpenSlide shim in `target_dir`.
+pub(super) fn release_shim_path(target_dir: &Path) -> PathBuf {
+    target_dir.join("release").join(shim_library_name())
+}
+
 fn wsi_rs_library_candidate(target_dir: &Path, override_path: Option<&OsStr>) -> PathBuf {
-    override_path.map_or_else(
-        || target_dir.join("release").join(shim_library_name()),
-        PathBuf::from,
-    )
+    override_path.map_or_else(|| release_shim_path(target_dir), PathBuf::from)
 }
 
 fn explicit_openslide_library() -> Result<PathBuf, String> {
@@ -281,15 +286,7 @@ fn explicit_openslide_library_from(configured: Option<PathBuf>) -> Result<PathBu
                  {primary} (or {fallback})"
         )
     })?;
-    exact_library_path(&path, "OpenSlide library")
-}
-
-fn exact_library_path(path: &Path, description: &str) -> Result<PathBuf, String> {
-    if !path.is_file() {
-        return Err(format!("{description} is not a file: {}", path.display()));
-    }
-    path.canonicalize()
-        .map_err(|err| format!("failed to canonicalize {}: {err}", path.display()))
+    canonical_file(&path, "OpenSlide library")
 }
 
 fn build_package(package: &str) -> Result<(), String> {
@@ -318,19 +315,13 @@ fn build_wsi_rs_shim() -> Result<(), String> {
 /// Build the release OpenSlide shim as the benchmarks do and return its path.
 pub(in crate::commands) fn build_release_shim() -> Result<PathBuf, String> {
     build_wsi_rs_shim()?;
-    Ok(target_directory()?
-        .join("release")
-        .join(shim_library_name()))
+    Ok(release_shim_path(&target_directory()?))
 }
 
 pub(super) fn target_directory() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("CARGO_TARGET_DIR") {
-        let path = PathBuf::from(path);
-        return Ok(if path.is_absolute() {
-            path
-        } else {
-            workspace_root().join(path)
-        });
+        // A relative target directory is relative to the workspace root.
+        return Ok(workspace_root().join(path));
     }
     let stdout = capture(cargo(), ["metadata", "--format-version", "1", "--no-deps"])?;
     let metadata: Value = serde_json::from_str(&stdout)
@@ -342,7 +333,7 @@ pub(super) fn target_directory() -> Result<PathBuf, String> {
         .ok_or_else(|| "cargo metadata did not report target_directory".into())
 }
 
-pub(super) fn shim_library_name() -> &'static str {
+fn shim_library_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "wsi_rs_openslide_shim.dll"
     } else if cfg!(target_os = "macos") {
@@ -353,19 +344,16 @@ pub(super) fn shim_library_name() -> &'static str {
 }
 
 pub(super) fn cache_bytes() -> Result<usize, String> {
-    match std::env::var(CACHE_BYTES_ENV) {
-        Ok(value) => {
-            let bytes = value
-                .parse::<usize>()
-                .map_err(|err| format!("invalid {CACHE_BYTES_ENV}={value:?}: {err}"))?;
-            if bytes == 0 {
-                return Err(format!("{CACHE_BYTES_ENV} must be positive"));
-            }
-            Ok(bytes)
-        }
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_CACHE_BYTES),
-        Err(err) => Err(format!("failed to read {CACHE_BYTES_ENV}: {err}")),
+    let Some(value) = env_setting(CACHE_BYTES_ENV)? else {
+        return Ok(DEFAULT_CACHE_BYTES);
+    };
+    let bytes = value
+        .parse::<usize>()
+        .map_err(|err| format!("invalid {CACHE_BYTES_ENV}={value:?}: {err}"))?;
+    if bytes == 0 {
+        return Err(format!("{CACHE_BYTES_ENV} must be positive"));
     }
+    Ok(bytes)
 }
 
 pub(super) fn result_dir() -> PathBuf {

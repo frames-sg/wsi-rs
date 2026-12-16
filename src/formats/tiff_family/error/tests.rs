@@ -176,3 +176,22 @@ fn from_wsi_error_keeps_io_paths_and_resource_limits_typed() {
         "got: {other:?}"
     );
 }
+
+#[test]
+fn optional_tag_reads_a_missing_tag_as_absent_and_keeps_other_errors() {
+    assert_eq!(optional_tag(Ok(7)).unwrap(), Some(7));
+    let missing = Err::<u8, _>(TiffParseError::TagNotFound {
+        ifd_offset: 8,
+        tag: 330,
+    });
+    assert_eq!(optional_tag(missing).unwrap(), None);
+    let invalid = Err::<u8, _>(TiffParseError::InvalidTag {
+        ifd_offset: 8,
+        tag: 330,
+        message: "expected LONG".into(),
+    });
+    assert!(matches!(
+        optional_tag(invalid),
+        Err(TiffParseError::InvalidTag { tag: 330, .. })
+    ));
+}

@@ -96,57 +96,96 @@ pub(super) fn build_ndpi_tiff(entries: &[(u32, u32, f32)]) -> NamedTempFile {
 pub(super) fn build_aperio_tiff(width: u32, height: u32) -> NamedTempFile {
     let tw = 256u32.min(width);
     let th = 256u32.min(height);
-    let rgb = image::RgbImage::new(tw, th);
-    let jpeg = encode_test_jpeg(&rgb);
+    let jpeg = encode_test_jpeg(&image::RgbImage::new(tw, th));
+    build_tiff_tree(&[SyntheticIfd {
+        tags: vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, width),
+            SyntheticTag::long(tags::IMAGE_LENGTH, height),
+            SyntheticTag::short(tags::COMPRESSION, 7),
+            SyntheticTag::ascii(
+                tags::IMAGE_DESCRIPTION,
+                "Aperio Image Library|AppMag = 40|MPP = 0.25",
+            ),
+            SyntheticTag::long(tags::TILE_WIDTH, tw),
+            SyntheticTag::long(tags::TILE_LENGTH, th),
+            SyntheticTag::long(tags::TILE_BYTE_COUNTS, jpeg.len() as u32),
+            SyntheticTag::blob_offsets(tags::TILE_OFFSETS, vec![jpeg]),
+        ],
+        sub_ifds: Vec::new(),
+    }])
+}
 
-    // Write Aperio ImageDescription as out-of-line ASCII
-    let desc = b"Aperio Image Library|AppMag = 40|MPP = 0.25\0";
+/// Build a generic tiled TIFF (no vendor-specific tags).
+pub(super) fn build_generic_tiled_tiff(width: u32, height: u32) -> NamedTempFile {
+    let tw = 256u32.min(width);
+    let th = 256u32.min(height);
+    let jpeg = encode_test_jpeg(&image::RgbImage::new(tw, th));
+    build_single_tile_tiff(
+        (width, height),
+        (tw, th),
+        &jpeg,
+        &[(tags::COMPRESSION, 7)],
+        false,
+    )
+}
 
+/// TIFF of one `width` x `height` image stored as a single `tile_width` x
+/// `tile_height` tile holding `tile`, in either byte order. `short_tags` are
+/// the `(tag, value)` SHORT tags beyond geometry and the tile.
+fn build_single_tile_tiff(
+    (width, height): (u32, u32),
+    (tile_width, tile_height): (u32, u32),
+    tile: &[u8],
+    short_tags: &[(u16, u16)],
+    big_endian: bool,
+) -> NamedTempFile {
+    let u16_bytes = |value: u16| {
+        if big_endian {
+            value.to_be_bytes()
+        } else {
+            value.to_le_bytes()
+        }
+    };
+    let u32_bytes = |value: u32| {
+        if big_endian {
+            value.to_be_bytes()
+        } else {
+            value.to_le_bytes()
+        }
+    };
+
+    // The tile follows the 8-byte header, and the IFD follows the tile.
+    let tile_offset = 8u32;
+    let tile_byte_count = tile.len() as u32;
     let mut buf = Vec::new();
-    // TIFF header
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    let first_ifd_pos = buf.len();
-    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+    buf.extend_from_slice(&u16_bytes(42));
+    buf.extend_from_slice(&u32_bytes(tile_offset + tile_byte_count));
+    buf.extend_from_slice(tile);
 
-    // Write JPEG tile data
-    let tile_offset = buf.len() as u32;
-    let tile_byte_count = jpeg.len() as u32;
-    buf.extend_from_slice(&jpeg);
-
-    // Write ImageDescription string
-    let desc_offset = buf.len() as u32;
-    buf.extend_from_slice(desc);
-
-    // Write IFD
-    let ifd_offset = buf.len() as u32;
-    buf[first_ifd_pos..first_ifd_pos + 4].copy_from_slice(&ifd_offset.to_le_bytes());
-
-    let mut tags_vec: Vec<(u16, u16, u32, [u8; 4])> = vec![
-        (256, 4, 1, width.to_le_bytes()),  // IMAGE_WIDTH
-        (257, 4, 1, height.to_le_bytes()), // IMAGE_LENGTH
-        (259, 3, 1, {
-            // COMPRESSION = JPEG (7)
-            let mut v = [0u8; 4];
-            v[..2].copy_from_slice(&7u16.to_le_bytes());
-            v
-        }),
-        (270, 2, desc.len() as u32, desc_offset.to_le_bytes()), // IMAGE_DESCRIPTION (out-of-line)
-        (322, 4, 1, tw.to_le_bytes()),                          // TILE_WIDTH
-        (323, 4, 1, th.to_le_bytes()),                          // TILE_LENGTH
-        (324, 4, 1, tile_offset.to_le_bytes()),                 // TILE_OFFSETS
-        (325, 4, 1, tile_byte_count.to_le_bytes()),             // TILE_BYTE_COUNTS
+    let mut ifd_tags: Vec<(u16, u16, u32, [u8; 4])> = vec![
+        (tags::IMAGE_WIDTH, 4, 1, u32_bytes(width)),
+        (tags::IMAGE_LENGTH, 4, 1, u32_bytes(height)),
+        (tags::TILE_WIDTH, 4, 1, u32_bytes(tile_width)),
+        (tags::TILE_LENGTH, 4, 1, u32_bytes(tile_height)),
+        (tags::TILE_OFFSETS, 4, 1, u32_bytes(tile_offset)),
+        (tags::TILE_BYTE_COUNTS, 4, 1, u32_bytes(tile_byte_count)),
     ];
-    tags_vec.sort_by_key(|t| t.0);
+    ifd_tags.extend(short_tags.iter().map(|&(tag, value)| {
+        let mut slot = [0u8; 4];
+        slot[..2].copy_from_slice(&u16_bytes(value));
+        (tag, 3, 1, slot)
+    }));
+    ifd_tags.sort_by_key(|tag| tag.0);
 
-    buf.extend_from_slice(&(tags_vec.len() as u16).to_le_bytes());
-    for (tag, typ, count, val) in &tags_vec {
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&typ.to_le_bytes());
-        buf.extend_from_slice(&count.to_le_bytes());
-        buf.extend_from_slice(val);
+    buf.extend_from_slice(&u16_bytes(ifd_tags.len() as u16));
+    for (tag, tiff_type, count, value) in ifd_tags {
+        buf.extend_from_slice(&u16_bytes(tag));
+        buf.extend_from_slice(&u16_bytes(tiff_type));
+        buf.extend_from_slice(&u32_bytes(count));
+        buf.extend_from_slice(&value);
     }
-    buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+    buf.extend_from_slice(&u32_bytes(0)); // next IFD = 0
 
     let mut file = NamedTempFile::new().unwrap();
     file.write_all(&buf).unwrap();
@@ -154,54 +193,11 @@ pub(super) fn build_aperio_tiff(width: u32, height: u32) -> NamedTempFile {
     file
 }
 
-/// Build a generic tiled TIFF (no vendor-specific tags).
-pub(super) fn build_generic_tiled_tiff(width: u32, height: u32) -> NamedTempFile {
-    let tw = 256u32.min(width);
-    let th = 256u32.min(height);
-    let rgb = image::RgbImage::new(tw, th);
-    let jpeg = encode_test_jpeg(&rgb);
-
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    let first_ifd_pos = buf.len();
-    buf.extend_from_slice(&0u32.to_le_bytes());
-
-    let tile_offset = buf.len() as u32;
-    let tile_byte_count = jpeg.len() as u32;
-    buf.extend_from_slice(&jpeg);
-
-    let ifd_offset = buf.len() as u32;
-    buf[first_ifd_pos..first_ifd_pos + 4].copy_from_slice(&ifd_offset.to_le_bytes());
-
-    let mut tags_vec: Vec<(u16, u16, u32, [u8; 4])> = vec![
-        (256, 4, 1, width.to_le_bytes()),
-        (257, 4, 1, height.to_le_bytes()),
-        (259, 3, 1, {
-            let mut v = [0u8; 4];
-            v[..2].copy_from_slice(&7u16.to_le_bytes());
-            v
-        }),
-        (322, 4, 1, tw.to_le_bytes()),
-        (323, 4, 1, th.to_le_bytes()),
-        (324, 4, 1, tile_offset.to_le_bytes()),
-        (325, 4, 1, tile_byte_count.to_le_bytes()),
-    ];
-    tags_vec.sort_by_key(|t| t.0);
-
-    buf.extend_from_slice(&(tags_vec.len() as u16).to_le_bytes());
-    for (tag, typ, count, val) in &tags_vec {
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&typ.to_le_bytes());
-        buf.extend_from_slice(&count.to_le_bytes());
-        buf.extend_from_slice(val);
-    }
-    buf.extend_from_slice(&0u32.to_le_bytes());
-
-    let mut file = NamedTempFile::new().unwrap();
-    file.write_all(&buf).unwrap();
-    file.flush().unwrap();
-    file
+/// A little-endian SHORT in the 4-byte tag value slot.
+fn short_slot(value: u16) -> [u8; 4] {
+    let mut slot = [0u8; 4];
+    slot[..2].copy_from_slice(&value.to_le_bytes());
+    slot
 }
 
 /// Build an uncompressed RGB TIFF with separate sample planes and no native tiles.
@@ -255,16 +251,16 @@ pub(super) fn build_planar_stripped_rgb_tiff(
         (256, 4, 1, width.to_le_bytes()),
         (257, 4, 1, height.to_le_bytes()),
         (258, 3, 3, bits_per_sample_offset.to_le_bytes()),
-        (259, 3, 1, to_short_in_long(1, false)),
-        (262, 3, 1, to_short_in_long(2, false)),
+        (259, 3, 1, short_slot(1)),
+        (262, 3, 1, short_slot(2)),
         (
             273,
             4,
             strip_offsets.len() as u32,
             strip_offsets_offset.to_le_bytes(),
         ),
-        (274, 3, 1, to_short_in_long(1, false)),
-        (277, 3, 1, to_short_in_long(3, false)),
+        (274, 3, 1, short_slot(1)),
+        (277, 3, 1, short_slot(3)),
         (278, 4, 1, rows_per_strip.to_le_bytes()),
         (
             279,
@@ -272,7 +268,7 @@ pub(super) fn build_planar_stripped_rgb_tiff(
             strip_byte_counts.len() as u32,
             strip_byte_counts_offset.to_le_bytes(),
         ),
-        (284, 3, 1, to_short_in_long(2, false)),
+        (284, 3, 1, short_slot(2)),
     ];
     tags.sort_by_key(|tag| tag.0);
     buf.extend_from_slice(&(tags.len() as u16).to_le_bytes());
@@ -298,10 +294,8 @@ pub(super) fn build_uncompressed_tiled_tiff(
     height: u32,
     big_endian: bool,
 ) -> NamedTempFile {
-    let spp: u32 = 3;
-    let raw_size = width as usize * height as usize * spp as usize;
     // Write test pattern: pixel (x, y) = (x % 256, y % 256, 128)
-    let mut raw = vec![0u8; raw_size];
+    let mut raw = vec![0u8; width as usize * height as usize * 3];
     for y in 0..height as usize {
         for x in 0..width as usize {
             let idx = (y * width as usize + x) * 3;
@@ -310,94 +304,24 @@ pub(super) fn build_uncompressed_tiled_tiff(
             raw[idx + 2] = 128;
         }
     }
-
-    let bom: &[u8] = if big_endian { b"MM" } else { b"II" };
-
-    let mut buf = Vec::new();
-    buf.extend_from_slice(bom);
-    buf.extend_from_slice(&to_bytes_u16(42, big_endian));
-    let first_ifd_pos = buf.len();
-    buf.extend_from_slice(&to_bytes_u32(0, big_endian)); // placeholder
-
-    // Write raw tile data
-    let tile_offset = buf.len() as u32;
-    let tile_byte_count = raw.len() as u32;
-    buf.extend_from_slice(&raw);
-
-    // IFD
-    let ifd_offset = buf.len() as u32;
-    {
-        let p = first_ifd_pos;
-        let bytes = to_bytes_u32(ifd_offset, big_endian);
-        buf[p..p + 4].copy_from_slice(&bytes);
-    }
-
-    // Tags: sorted by ID
-    let mut tags_data: Vec<(u16, u16, u32, [u8; 4])> = vec![
-        (256, 4, 1, to_bytes_u32_arr(width, big_endian)), // IMAGE_WIDTH
-        (257, 4, 1, to_bytes_u32_arr(height, big_endian)), // IMAGE_LENGTH
-        (258, 3, 1, to_short_in_long(8, big_endian)),     // BITS_PER_SAMPLE
-        (259, 3, 1, to_short_in_long(1, big_endian)),     // COMPRESSION = None
-        (262, 3, 1, to_short_in_long(2, big_endian)),     // PHOTOMETRIC = RGB
-        (277, 3, 1, to_short_in_long(spp as u16, big_endian)), // SAMPLES_PER_PIXEL
-        (322, 4, 1, to_bytes_u32_arr(width, big_endian)), // TILE_WIDTH
-        (323, 4, 1, to_bytes_u32_arr(height, big_endian)), // TILE_LENGTH
-        (324, 4, 1, to_bytes_u32_arr(tile_offset, big_endian)), // TILE_OFFSETS
-        (325, 4, 1, to_bytes_u32_arr(tile_byte_count, big_endian)), // TILE_BYTE_COUNTS
-    ];
-    tags_data.sort_by_key(|t| t.0);
-
-    buf.extend_from_slice(&to_bytes_u16(tags_data.len() as u16, big_endian));
-    for (tag, typ, count, val) in &tags_data {
-        buf.extend_from_slice(&to_bytes_u16(*tag, big_endian));
-        buf.extend_from_slice(&to_bytes_u16(*typ, big_endian));
-        buf.extend_from_slice(&to_bytes_u32(*count, big_endian));
-        buf.extend_from_slice(val);
-    }
-    buf.extend_from_slice(&to_bytes_u32(0, big_endian)); // next IFD = 0
-
-    let mut file = NamedTempFile::new().unwrap();
-    file.write_all(&buf).unwrap();
-    file.flush().unwrap();
-    file
-}
-
-fn to_bytes_u16(v: u16, big_endian: bool) -> [u8; 2] {
-    if big_endian {
-        v.to_be_bytes()
-    } else {
-        v.to_le_bytes()
-    }
-}
-
-fn to_bytes_u32(v: u32, big_endian: bool) -> [u8; 4] {
-    if big_endian {
-        v.to_be_bytes()
-    } else {
-        v.to_le_bytes()
-    }
-}
-
-fn to_bytes_u32_arr(v: u32, big_endian: bool) -> [u8; 4] {
-    to_bytes_u32(v, big_endian)
-}
-
-/// Encode a SHORT value in the 4-byte tag value slot.
-fn to_short_in_long(v: u16, big_endian: bool) -> [u8; 4] {
-    let mut arr = [0u8; 4];
-    let bytes = to_bytes_u16(v, big_endian);
-    arr[..2].copy_from_slice(&bytes);
-    arr
+    build_single_tile_tiff(
+        (width, height),
+        (width, height),
+        &raw,
+        &[
+            (tags::BITS_PER_SAMPLE, 8),
+            (tags::COMPRESSION, 1),
+            (tags::PHOTOMETRIC, 2), // RGB
+            (tags::SAMPLES_PER_PIXEL, 3),
+        ],
+        big_endian,
+    )
 }
 
 /// Build a tiled TIFF with uncompressed u16 grayscale data to test endianness.
 pub(super) fn build_u16_grayscale_tiff(width: u32, height: u32, big_endian: bool) -> NamedTempFile {
-    let bom: &[u8] = if big_endian { b"MM" } else { b"II" };
-    let spp: u32 = 1;
-    let pixel_count = (width * height) as usize;
-
     // Write u16 test pattern: value = x + y * width
-    let mut raw = Vec::with_capacity(pixel_count * 2);
+    let mut raw = Vec::with_capacity((width * height) as usize * 2);
     for y in 0..height {
         for x in 0..width {
             let val = (x + y * width) as u16;
@@ -408,120 +332,41 @@ pub(super) fn build_u16_grayscale_tiff(width: u32, height: u32, big_endian: bool
             }
         }
     }
-
-    let mut buf = Vec::new();
-    buf.extend_from_slice(bom);
-    buf.extend_from_slice(&to_bytes_u16(42, big_endian));
-    let first_ifd_pos = buf.len();
-    buf.extend_from_slice(&to_bytes_u32(0, big_endian));
-
-    let tile_offset = buf.len() as u32;
-    let tile_byte_count = raw.len() as u32;
-    buf.extend_from_slice(&raw);
-
-    let ifd_offset = buf.len() as u32;
-    {
-        let p = first_ifd_pos;
-        buf[p..p + 4].copy_from_slice(&to_bytes_u32(ifd_offset, big_endian));
-    }
-
-    let mut tags_data: Vec<(u16, u16, u32, [u8; 4])> = vec![
-        (256, 4, 1, to_bytes_u32_arr(width, big_endian)),
-        (257, 4, 1, to_bytes_u32_arr(height, big_endian)),
-        (258, 3, 1, to_short_in_long(16, big_endian)), // BITS_PER_SAMPLE = 16
-        (259, 3, 1, to_short_in_long(1, big_endian)),  // COMPRESSION = None
-        (262, 3, 1, to_short_in_long(1, big_endian)),  // PHOTOMETRIC = MinIsBlack
-        (277, 3, 1, to_short_in_long(spp as u16, big_endian)),
-        (322, 4, 1, to_bytes_u32_arr(width, big_endian)),
-        (323, 4, 1, to_bytes_u32_arr(height, big_endian)),
-        (324, 4, 1, to_bytes_u32_arr(tile_offset, big_endian)),
-        (325, 4, 1, to_bytes_u32_arr(tile_byte_count, big_endian)),
-    ];
-    tags_data.sort_by_key(|t| t.0);
-
-    buf.extend_from_slice(&to_bytes_u16(tags_data.len() as u16, big_endian));
-    for (tag, typ, count, val) in &tags_data {
-        buf.extend_from_slice(&to_bytes_u16(*tag, big_endian));
-        buf.extend_from_slice(&to_bytes_u16(*typ, big_endian));
-        buf.extend_from_slice(&to_bytes_u32(*count, big_endian));
-        buf.extend_from_slice(val);
-    }
-    buf.extend_from_slice(&to_bytes_u32(0, big_endian));
-
-    let mut file = NamedTempFile::new().unwrap();
-    file.write_all(&buf).unwrap();
-    file.flush().unwrap();
-    file
+    build_single_tile_tiff(
+        (width, height),
+        (width, height),
+        &raw,
+        &[
+            (tags::BITS_PER_SAMPLE, 16),
+            (tags::COMPRESSION, 1),
+            (tags::PHOTOMETRIC, 1), // MinIsBlack
+            (tags::SAMPLES_PER_PIXEL, 1),
+        ],
+        big_endian,
+    )
 }
 
 /// Build a MinIsWhite grayscale TIFF.
 pub(super) fn build_min_is_white_tiff(width: u32, height: u32) -> NamedTempFile {
-    let spp: u32 = 1;
-    let raw_size = (width * height) as usize;
     // White background (0 = white in MinIsWhite), pattern: value = x
-    let mut raw = vec![0u8; raw_size];
+    let mut raw = vec![0u8; (width * height) as usize];
     for y in 0..height as usize {
         for x in 0..width as usize {
             raw[y * width as usize + x] = (x % 256) as u8;
         }
     }
-
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    let first_ifd_pos = buf.len();
-    buf.extend_from_slice(&0u32.to_le_bytes());
-
-    let tile_offset = buf.len() as u32;
-    let tile_byte_count = raw.len() as u32;
-    buf.extend_from_slice(&raw);
-
-    let ifd_offset = buf.len() as u32;
-    buf[first_ifd_pos..first_ifd_pos + 4].copy_from_slice(&ifd_offset.to_le_bytes());
-
-    let mut tags_data: Vec<(u16, u16, u32, [u8; 4])> = vec![
-        (256, 4, 1, width.to_le_bytes()),
-        (257, 4, 1, height.to_le_bytes()),
-        (258, 3, 1, {
-            let mut v = [0u8; 4];
-            v[..2].copy_from_slice(&8u16.to_le_bytes());
-            v
-        }),
-        (259, 3, 1, {
-            let mut v = [0u8; 4];
-            v[..2].copy_from_slice(&1u16.to_le_bytes());
-            v
-        }), // None
-        (262, 3, 1, {
-            let mut v = [0u8; 4];
-            v[..2].copy_from_slice(&0u16.to_le_bytes());
-            v
-        }), // MinIsWhite
-        (277, 3, 1, {
-            let mut v = [0u8; 4];
-            v[..2].copy_from_slice(&(spp as u16).to_le_bytes());
-            v
-        }),
-        (322, 4, 1, width.to_le_bytes()),
-        (323, 4, 1, height.to_le_bytes()),
-        (324, 4, 1, tile_offset.to_le_bytes()),
-        (325, 4, 1, tile_byte_count.to_le_bytes()),
-    ];
-    tags_data.sort_by_key(|t| t.0);
-
-    buf.extend_from_slice(&(tags_data.len() as u16).to_le_bytes());
-    for (tag, typ, count, val) in &tags_data {
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&typ.to_le_bytes());
-        buf.extend_from_slice(&count.to_le_bytes());
-        buf.extend_from_slice(val);
-    }
-    buf.extend_from_slice(&0u32.to_le_bytes());
-
-    let mut file = NamedTempFile::new().unwrap();
-    file.write_all(&buf).unwrap();
-    file.flush().unwrap();
-    file
+    build_single_tile_tiff(
+        (width, height),
+        (width, height),
+        &raw,
+        &[
+            (tags::BITS_PER_SAMPLE, 8),
+            (tags::COMPRESSION, 1),
+            (tags::PHOTOMETRIC, 0), // MinIsWhite
+            (tags::SAMPLES_PER_PIXEL, 1),
+        ],
+        false,
+    )
 }
 
 // ── Strip-only TIFF fixtures ─────────────────────────────────

@@ -1,5 +1,5 @@
 //! Source-block I/O and bounded reuse across neighboring CZI output tiles.
-use super::preflight::preflight_czi_open_subblock_bounds;
+use super::preflight::preflight_czi_open_subblock_extent;
 use super::*;
 
 impl ZeissSlide {
@@ -16,14 +16,14 @@ impl ZeissSlide {
             .preflight_file
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (actual_identity, bytes) =
-            preflight_czi_open_subblock_bounds(&self.source_path, &mut file, offset, self.limits)?;
+        let (actual_identity, extent) =
+            preflight_czi_open_subblock_extent(&self.source_path, &mut file, offset, self.limits)?;
         self.source_identity.ensure_same(
             &actual_identity,
             &self.source_path,
             "CZI source identity check failed for the open preflight file",
         )?;
-        Ok(bytes)
+        Ok(extent.used_bytes)
     }
 
     pub(super) fn read_source_subblock(
@@ -49,18 +49,7 @@ impl ZeissSlide {
         &self,
         info: &DirectorySubBlockInfo,
     ) -> crate::core::cache::TileClaim<'_, u64> {
-        let cached = || {
-            self.subblock_cache
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&info.file_position)
-                .cloned()
-        };
-        if let Some(tile) = cached() {
-            return crate::core::cache::TileClaim::Ready(tile);
-        }
-        self.probe.wait_before_miss();
-        self.source_flights.claim_miss(&info.file_position, cached)
+        self.subblock_cache.claim(&info.file_position, &self.probe)
     }
 
     pub(super) fn resolve_subblock_claim(
@@ -68,35 +57,20 @@ impl ZeissSlide {
         info: &DirectorySubBlockInfo,
         claim: crate::core::cache::TileClaim<'_, u64>,
     ) -> Result<Arc<CpuTile>, WsiError> {
-        use crate::core::cache::TileClaim;
-        let (cached, producer) = match claim {
-            TileClaim::Ready(tile) => (Some(tile), None),
-            TileClaim::Waiter(flight) => (flight.wait(), None),
-            TileClaim::Producer(producer) => (None, Some(producer)),
-            TileClaim::Uncoalesced => (None, None),
+        let claim = match claim.settle() {
+            Ok(tile) => {
+                self.source_identity.ensure_matches(
+                    &self.source_path,
+                    "CZI source identity changed before subblock read",
+                )?;
+                return Ok(tile);
+            }
+            Err(claim) => claim,
         };
-        if let Some(tile) = cached {
-            self.source_identity.ensure_matches(
-                &self.source_path,
-                "CZI source identity changed before subblock read",
-            )?;
-            return Ok(tile);
-        }
         let raw = self.read_source_subblock(info)?;
         // Neither the seek lock nor the cache lock is held during decoding.
         self.probe.record_decode();
-        let tile = Arc::new(super::subblock::tile_from_raw_subblock(&raw, self.limits)?);
-        self.subblock_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(
-                info.file_position,
-                tile.clone(),
-                tile.data.byte_size() as u64,
-            );
-        if let Some(producer) = producer {
-            producer.complete(tile.clone());
-        }
-        Ok(tile)
+        let tile = super::subblock::tile_from_raw_subblock(&raw, self.limits)?;
+        Ok(self.subblock_cache.publish(info.file_position, tile, claim))
     }
 }

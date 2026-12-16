@@ -8,9 +8,9 @@ use crate::formats::tiff_family::container::{tags, TiffContainer};
 use crate::formats::tiff_family::error::TiffParseError;
 use crate::properties::Properties;
 
-use super::common::{
-    averaged_downsample, checked_tile_grid, compression_from_tag, SingleSceneTiffLayout,
-};
+use super::common::{averaged_downsample, checked_tile_grid, SingleSceneTiffLayout};
+use super::ifd::{compression_or_none, is_tiled, tiled_source};
+use super::metadata::key_value_entries;
 use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
 
 const TRESTLE_SOFTWARE_PREFIX: &str = "MedScan";
@@ -41,12 +41,10 @@ impl TiffLayoutInterpreter for TrestleInterpreter {
             return false;
         }
 
-        container.top_ifds().iter().all(|&ifd_id| {
-            container
-                .ifd_by_id(ifd_id)
-                .map(|ifd| ifd.tags.contains_key(&tags::TILE_WIDTH))
-                .unwrap_or(false)
-        })
+        container
+            .top_ifds()
+            .iter()
+            .all(|&ifd_id| is_tiled(container, ifd_id))
     }
 
     fn interpret(&self, container: &TiffContainer) -> Result<DatasetLayout, TiffParseError> {
@@ -71,8 +69,7 @@ impl TiffLayoutInterpreter for TrestleInterpreter {
             let height = container.get_u64(ifd_id, tags::IMAGE_LENGTH)?;
             let tile_width = container.get_u32(ifd_id, tags::TILE_WIDTH)?;
             let tile_height = container.get_u32(ifd_id, tags::TILE_LENGTH)?;
-            let compression_val = container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1);
-            let compression = compression_from_tag(compression_val);
+            let compression = compression_or_none(container, ifd_id);
             let (tiles_across, tiles_down, tile_count) =
                 checked_tile_grid("Trestle", width, height, tile_width, tile_height)?;
 
@@ -131,14 +128,7 @@ impl TiffLayoutInterpreter for TrestleInterpreter {
 
             tile_sources.insert(
                 TileSourceKey::plane0(level_idx as u32),
-                TileSource::TiledIfd {
-                    ifd_id,
-                    jpeg_tables: container
-                        .get_bytes(ifd_id, tags::JPEG_TABLES)
-                        .ok()
-                        .map(|bytes| bytes.to_vec()),
-                    compression,
-                },
+                tiled_source(container, ifd_id, compression),
             );
         }
 
@@ -237,18 +227,10 @@ impl TiffLayoutInterpreter for TrestleInterpreter {
 }
 
 fn parse_trestle_description(desc: &str) -> HashMap<String, String> {
-    let mut props = HashMap::new();
-    for entry in desc.split(';') {
-        let Some((key, value)) = entry.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        if !key.is_empty() && !value.is_empty() {
-            props.insert(key.to_string(), value.to_string());
-        }
-    }
-    props
+    key_value_entries(desc.split(';'))
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
 }
 
 fn parse_overlap_pairs(value: Option<&String>) -> Vec<(u32, u32)> {

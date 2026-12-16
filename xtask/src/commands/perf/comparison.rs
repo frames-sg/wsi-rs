@@ -117,9 +117,13 @@ pub(in crate::commands) fn compare(args: Vec<String>) -> Result<(), String> {
     if args.len() != 2 {
         return Err("usage: cargo xtask perf-compare <before.json> <after.json>".into());
     }
-    let before = read_json(Path::new(&args[0]))?;
-    let after = read_json(Path::new(&args[1]))?;
+    let before_json = read_json(Path::new(&args[0]))?;
+    let after_json = read_json(Path::new(&args[1]))?;
+    // Each capture is parsed once. The first is checked before the second is
+    // parsed, so its errors are reported first.
+    let before = CaptureDocument::parse(&before_json)?;
     validate_capture_checksums(&before)?;
+    let after = CaptureDocument::parse(&after_json)?;
     validate_capture_checksums(&after)?;
     if let Some((openslide, wsi_rs)) = openslide_capture_pair(&before, &after) {
         let report = evaluate_openslide_acceptance(openslide, wsi_rs)?;
@@ -198,12 +202,10 @@ pub(in crate::commands) fn compare(args: Vec<String>) -> Result<(), String> {
 }
 
 fn comparable_previous_summaries(
-    before: &Value,
-    after: &Value,
+    before: &CaptureDocument,
+    after: &CaptureDocument,
     summaries: Vec<MetricSummary>,
 ) -> Result<Vec<MetricSummary>, String> {
-    let before = CaptureDocument::parse(before)?;
-    let after = CaptureDocument::parse(after)?;
     let output_map = |capture: &CaptureDocument| {
         capture
             .runs
@@ -222,8 +224,8 @@ fn comparable_previous_summaries(
             })
             .collect::<BTreeMap<_, _>>()
     };
-    let previous = output_map(&before);
-    let current = output_map(&after);
+    let previous = output_map(before);
+    let current = output_map(after);
     let changed = current
         .iter()
         .filter_map(|(key, value)| (previous.get(key) != Some(value)).then_some(key.clone()))
@@ -261,11 +263,14 @@ fn comparable_previous_summaries(
     Ok(comparable)
 }
 
-fn validate_same_engine_inputs(before: &Value, after: &Value) -> Result<(), String> {
+fn validate_same_engine_inputs(
+    before: &CaptureDocument,
+    after: &CaptureDocument,
+) -> Result<(), String> {
     validate_declared_capture_plan(before)?;
     validate_declared_capture_plan(after)?;
     for (label, capture) in [("baseline", before), ("candidate", after)] {
-        let repeats = CaptureDocument::parse(capture)?.repeat_count;
+        let repeats = capture.repeat_count;
         if repeats != REQUIRED_REPEAT_COUNT as u64 {
             return Err(format!(
                 "previous-release comparison {label} requires exactly {REQUIRED_REPEAT_COUNT} repeats, found {repeats}"
@@ -284,27 +289,19 @@ fn read_json(path: &Path) -> Result<Value, String> {
 }
 
 fn openslide_capture_pair<'a>(
-    first: &'a Value,
-    second: &'a Value,
-) -> Option<(&'a Value, &'a Value)> {
-    match (capture_library(first), capture_library(second)) {
-        (Some("openslide"), Some("wsi_rs")) => Some((first, second)),
-        (Some("wsi_rs"), Some("openslide")) => Some((second, first)),
+    first: &'a CaptureDocument,
+    second: &'a CaptureDocument,
+) -> Option<(&'a CaptureDocument, &'a CaptureDocument)> {
+    match (first.library(), second.library()) {
+        ("openslide", "wsi_rs") => Some((first, second)),
+        ("wsi_rs", "openslide") => Some((second, first)),
         _ => None,
     }
 }
 
-pub(super) fn capture_library(capture: &Value) -> Option<&str> {
-    capture
-        .get("metadata")?
-        .get("benchmark")?
-        .get("library")?
-        .as_str()
-}
-
 pub(super) fn comparison_summaries(
-    before: &Value,
-    after: &Value,
+    before: &CaptureDocument,
+    after: &CaptureDocument,
 ) -> Result<Vec<MetricSummary>, String> {
     let include_process_metrics = workload_sets_match(before, after);
     let before_metrics = metric_map(before, include_process_metrics)?;
@@ -410,14 +407,11 @@ fn metric_ratio(before: u64, after: u64) -> f64 {
     }
 }
 
-fn workload_sets_match(before: &Value, after: &Value) -> bool {
+fn workload_sets_match(before: &CaptureDocument, after: &CaptureDocument) -> bool {
     capture_workload_set(before) == capture_workload_set(after)
 }
 
-fn capture_workload_set(capture: &Value) -> BTreeSet<String> {
-    let Ok(capture) = CaptureDocument::parse(capture) else {
-        return BTreeSet::new();
-    };
+fn capture_workload_set(capture: &CaptureDocument) -> BTreeSet<String> {
     let declared = if capture.metadata.benchmark.planned_workloads.is_empty() {
         &capture.metadata.benchmark.workloads
     } else {
@@ -446,29 +440,31 @@ struct RunMetricKey {
 }
 
 fn metric_map(
-    capture: &Value,
+    capture: &CaptureDocument,
     include_process_metrics: bool,
 ) -> Result<BTreeMap<RunMetricKey, u64>, String> {
-    if capture.get("runs").and_then(Value::as_array).is_none() {
-        return Err("capture JSON missing runs array".into());
-    }
-    let capture = CaptureDocument::parse(capture)?;
+    capture.require_runs()?;
     let mut out = BTreeMap::new();
     for run in &capture.runs {
         if run.slide_path.is_empty() {
             return Err("run missing slide_path".into());
         }
-        let slide_path = run.slide_path.clone();
-        let alias = run.alias().to_string();
-        let format = run.format().to_string();
-        let benchmark_group = run.benchmark_group().to_string();
-        let worker_count = run.worker_count();
         let repeat_index = run
             .repeat_index
             .ok_or_else(|| "run missing repeat_index".to_string())
             .and_then(|value| {
                 u32::try_from(value).map_err(|_| format!("repeat_index {value} exceeds u32"))
             })?;
+        let key = |workload: &str, metric: &'static str| RunMetricKey {
+            slide_path: run.slide_path.clone(),
+            alias: run.alias().to_string(),
+            format: run.format().to_string(),
+            benchmark_group: run.benchmark_group().to_string(),
+            workload: workload.to_string(),
+            worker_count: run.worker_count(),
+            repeat_index,
+            metric,
+        };
         for workload in &run.workloads {
             if workload.name.is_empty() {
                 continue;
@@ -478,19 +474,7 @@ fn metric_map(
                     continue;
                 }
                 if let Some(value) = workload.metric(metric) {
-                    out.insert(
-                        RunMetricKey {
-                            slide_path: slide_path.clone(),
-                            alias: alias.clone(),
-                            format: format.clone(),
-                            benchmark_group: benchmark_group.clone(),
-                            workload: workload.name.clone(),
-                            worker_count,
-                            repeat_index,
-                            metric,
-                        },
-                        value,
-                    );
+                    out.insert(key(&workload.name, metric), value);
                 }
             }
             for diagnostic in DIAGNOSTIC_METRICS {
@@ -503,36 +487,12 @@ fn metric_map(
                 else {
                     continue;
                 };
-                out.insert(
-                    RunMetricKey {
-                        slide_path: slide_path.clone(),
-                        alias: alias.clone(),
-                        format: format.clone(),
-                        benchmark_group: benchmark_group.clone(),
-                        workload: workload.name.clone(),
-                        worker_count,
-                        repeat_index,
-                        metric: diagnostic.metric,
-                    },
-                    value,
-                );
+                out.insert(key(&workload.name, diagnostic.metric), value);
             }
         }
         if include_process_metrics {
             if let Some(value) = run.peak_rss_bytes {
-                out.insert(
-                    RunMetricKey {
-                        slide_path,
-                        alias,
-                        format,
-                        benchmark_group,
-                        workload: PROCESS_METRICS_WORKLOAD.to_string(),
-                        worker_count,
-                        repeat_index,
-                        metric: PEAK_RSS_METRIC,
-                    },
-                    value,
-                );
+                out.insert(key(PROCESS_METRICS_WORKLOAD, PEAK_RSS_METRIC), value);
             }
         }
     }

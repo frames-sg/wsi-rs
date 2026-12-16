@@ -630,6 +630,18 @@ pub enum TileLocation {
     NotAddressable(NotAddressableReason),
 }
 
+impl TileLocation {
+    /// A stored tile of `tile_width` x `tile_height` pixels that is the one
+    /// `unit`.
+    pub(crate) fn stored_unit(
+        tile_width: u32,
+        tile_height: u32,
+        unit: EncodedUnit,
+    ) -> Result<Self, WsiError> {
+        StoredTile::new(tile_width, tile_height, vec![unit]).map(Self::Stored)
+    }
+}
+
 /// One entry of [`LevelTileLocations`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

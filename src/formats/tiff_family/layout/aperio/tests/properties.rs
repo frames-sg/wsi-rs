@@ -1,10 +1,10 @@
 use super::super::*;
-use super::fixtures::{build_aperio_tiff, SyntheticTag};
+use crate::formats::tiff_family::test_support::{build_tiff, SyntheticTag};
 // ── Property parsing tests ───────────────────────────────────────
 
 #[test]
 fn properties_vendor_and_comment() {
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),
@@ -29,7 +29,7 @@ fn properties_vendor_and_comment() {
 
 #[test]
 fn properties_aperio_keys_parsed() {
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),
@@ -55,7 +55,7 @@ fn properties_aperio_keys_parsed() {
 
 #[test]
 fn properties_objective_power_and_mpp() {
-    let file = build_aperio_tiff(&[vec![
+    let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 4096),
         SyntheticTag::long(tags::IMAGE_LENGTH, 3072),
         SyntheticTag::long(tags::TILE_WIDTH, 256),

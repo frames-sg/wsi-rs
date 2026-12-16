@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
+use crate::core::limits::{entry_bytes, reserved_vec};
 use crate::core::registry::{BackendOpenConfig, OpenBudget};
 use crate::core::types::{Dataset, Level, Scene, Series, TileLayout};
 use crate::error::WsiError;
@@ -33,18 +34,14 @@ impl OlympusVsiSlide {
             return Err(WsiError::invalid_slide(path, "no ETS frame files found"));
         }
 
-        let scene_index_bytes = u64::try_from(ets_paths.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(u64::try_from(std::mem::size_of::<EtsScene>()).unwrap_or(u64::MAX));
+        let scene_index_bytes = entry_bytes::<EtsScene>(ets_paths.len());
         budget.retain_index(scene_index_bytes)?;
-        let mut scenes = Vec::new();
-        scenes
-            .try_reserve_exact(ets_paths.len())
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "Olympus ETS scene index",
-                requested: scene_index_bytes,
-                limit: config.limits.tile_index_bytes(),
-            })?;
+        let mut scenes = reserved_vec(
+            ets_paths.len(),
+            "Olympus ETS scene index",
+            scene_index_bytes,
+            config.limits.tile_index_bytes(),
+        )?;
         for ets_path in ets_paths.drain(..) {
             scenes.push(EtsScene::parse_with_budget(&ets_path, &budget)?);
         }
