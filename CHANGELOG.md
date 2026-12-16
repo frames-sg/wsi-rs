@@ -6,11 +6,21 @@
 
 ### Changed
 
-- J2K and JXR come from crates.io, J2K 0.14 and JXR 0.5.3, instead of
+- J2K and JXR come from crates.io, J2K 0.15 and JXR 0.5.3, instead of
   following their `main` branches. Every build uses the committed
   `Cargo.lock`: the `cargo latest` alias and the CI step that ran it are
   removed. cargo-vet exempts the locked J2K and JXR versions, which are
-  reviewed in their own repositories.
+  reviewed in their own repositories. JXR 0.5.3 is built on `j2k-core`
+  0.14, so a build compiles that crate twice until JXR moves to J2K 0.15.
+- A raw read cut from a single-component JPEG whose frame header declares
+  sampling factors other than 1x1 now returns a lossless crop, as it does
+  for one declaring 1x1, instead of the whole stored JPEG. J2K 0.15 reads a
+  lone component's MCU as one block whatever its sampling factors.
+- A JPEG tile with data between its last MCU and the marker that follows,
+  which a damaged scan leaves behind, now fails to decode with
+  `WsiError::Jpeg` instead of returning the pixels decoded up to there. J2K
+  0.15's strict decoding reports it; `0xFF` fill before the marker is still
+  accepted.
 
 ## [0.9.2] - 2026-11-01
 

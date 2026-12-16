@@ -477,11 +477,12 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "j2k"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "505afd1045f2cc7b7570789a435978d5a059773ac3a2868876e330185c9daeb2"
+checksum = "7fd6823c81101998d5d22c8b9032050a36394bba9f5a57711a7511ffcfa22690"
 dependencies = [
- "j2k-core",
+ "bytemuck",
+ "j2k-core 0.15.0",
  "j2k-native",
  "j2k-types",
  "moxcms",
@@ -491,9 +492,9 @@ dependencies = [
 
 [[package]]
 name = "j2k-codec-math"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fca2353bc4e3e990c7f749491d132095d9475fa2bb2227a4aecd62441494323"
+checksum = "36edb466964327dd7b6a881ae7994b20ee61725e3a53c40442d69a4b1b6d1e4a"
 dependencies = [
  "j2k-types",
 ]
@@ -510,14 +511,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "j2k-jpeg"
-version = "0.14.0"
+name = "j2k-core"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51514617bb0cc7fc25fce534e864084f8ba5d7f597e567903e1b541bd8352564"
+checksum = "aeabb607a3f7d5addeb4962ad03341db9c3a2b9714d22e48874a28fb8d7e57b5"
+dependencies = [
+ "libc",
+ "thiserror",
+ "windows-sys",
+]
+
+[[package]]
+name = "j2k-jpeg"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "daf1a07a487b9d40a4a0d85516ddf4a7a39740d39a14b8936e3c589569fe8859"
 dependencies = [
  "fearless_simd",
  "j2k-codec-math",
- "j2k-core",
+ "j2k-core 0.15.0",
  "j2k-profile",
  "memchr",
  "rayon",
@@ -526,9 +538,9 @@ dependencies = [
 
 [[package]]
 name = "j2k-native"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dd69d012d7ec6040f7b8b6b783f8a1239a5575a155ee7941eea5185ead39a37"
+checksum = "d23bb5194ac84ec02422820fe929aedb44ce98e44a16fcfd6b722db29e2ece4c"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -541,18 +553,18 @@ dependencies = [
 
 [[package]]
 name = "j2k-profile"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0d6fe6c9e6ea9ca7fd3425fcc8fca7d4facb46c5517a29070828879ee83f05a"
+checksum = "63c53b14c571b23ae00f40a1e8aba3922ade5ffc136c585c4462f7b2baddaa41"
 
 [[package]]
 name = "j2k-tilecodec"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "433377af3ec8d21d3097c5a23ec1b92502ba75e8f1a35e9f2f0bd44773281655"
+checksum = "a8f53d549de266350f74ff529298add716b4135c2db45b503aa944c196cfac89"
 dependencies = [
  "flate2",
- "j2k-core",
+ "j2k-core 0.15.0",
  "thiserror",
  "weezl",
  "zstd",
@@ -560,9 +572,9 @@ dependencies = [
 
 [[package]]
 name = "j2k-types"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b15b058e26501024f6b593100165c86b3af4c19af9fc7383e67310aad412cd1"
+checksum = "75b49d7aa2b189e6a6a721dd745ae1e527f0d7b249a65534b64d378ec04d92ed"
 
 [[package]]
 name = "jiff"
@@ -655,7 +667,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebbbaa060c5cc23ae03b32d24aeeaf9fe2ed96da319c6f74f8454f249c29845"
 dependencies = [
- "j2k-core",
+ "j2k-core 0.14.0",
 ]
 
 [[package]]
@@ -1209,7 +1221,7 @@ dependencies = [
  "dicom-transfer-syntax-registry",
  "image",
  "j2k",
- "j2k-core",
+ "j2k-core 0.15.0",
  "j2k-jpeg",
  "j2k-tilecodec",
  "jxr",

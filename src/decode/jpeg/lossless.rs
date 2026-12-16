@@ -247,8 +247,8 @@ impl From<LosslessCropError> for CropFailure {
         match err {
             LosslessCropError::Decode(err) => Self::from_decode(err),
             // The coefficients are valid but baseline JPEG cannot hold them:
-            // 16-bit quantization values, a lone component sampled 2x2, or
-            // magnitudes beyond the baseline Huffman categories.
+            // 16-bit quantization values, or magnitudes beyond the baseline
+            // Huffman categories.
             LosslessCropError::Encode(JpegEncodeError::InvalidDctImage { reason }) => {
                 Self::Unavailable(WsiError::Unsupported {
                     reason: format!(
@@ -311,8 +311,9 @@ fn check_blocks_per_mcu(sampling: &[(u8, u8)]) -> Result<(), WsiError> {
 /// tables it is coded with can make of a source coded with optimized ones,
 /// also returns `standalone` when that fits. So does an 8-bit gray or
 /// 3-component baseline or progressive JPEG the crop does not cut, such as a
-/// single component sampled 2x2. Other coding processes stay unsupported,
-/// and a malformed or corrupt stream is always an error ([`CropFailure`]).
+/// progressive one with a restart interval. Other coding processes stay
+/// unsupported, and a malformed or corrupt stream is always an error
+/// ([`CropFailure`]).
 pub(crate) fn lossless_crop_or_whole_jpeg(
     standalone: Vec<u8>,
     rect: (u32, u32, u32, u32),

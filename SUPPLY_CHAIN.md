@@ -26,9 +26,11 @@ hardware and software paths agree. Building on macOS needs the system C toolchai
 
 J2K ([frames-sg/j2k](https://github.com/frames-sg/j2k)) and JXR
 ([frames-sg/jxr](https://github.com/frames-sg/jxr)) are first-party. wsi-rs depends on their
-crates.io releases, J2K 0.14 and JXR 0.5.3, and `Cargo.lock` pins them like every other dependency:
-every CI job builds with `--locked` from the committed lockfile. JXR 0.5.3 is built on the J2K 0.14
-release, so a build compiles one J2K.
+crates.io releases, J2K 0.15 and JXR 0.5.3, and `Cargo.lock` pins them like every other dependency:
+every CI job builds with `--locked` from the committed lockfile. JXR 0.5.3 is built on `j2k-core`
+0.14, so a build compiles `j2k-core` twice, 0.14 for JXR and 0.15 for everything else, until JXR
+moves to J2K 0.15. wsi-rs reaches JXR's copy only through JXR's own re-exports, so the two never
+meet in one type, and cargo-deny reports the duplicate as a warning.
 
 cargo-vet exempts the locked J2K and JXR versions in `supply-chain/config.toml`; they are reviewed
 in their own repositories.

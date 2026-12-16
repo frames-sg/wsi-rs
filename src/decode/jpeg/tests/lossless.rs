@@ -994,16 +994,39 @@ fn crop_over_its_coefficient_budget_returns_the_whole_jpeg_before_decoding() {
 }
 
 #[test]
-fn valid_jpegs_the_crop_cannot_handle_return_whole() {
-    // A lone component's MCU is one block whatever its sampling factors, so
-    // 2x2 codes the same image as 1x1; the crop accepts only 1x1.
-    let mut source = encode(ColorType::Luma, SamplingFactor::F_1_1);
+fn a_lone_component_declared_2x2_crops_as_1x1() {
+    // A lone component's MCU is one block whatever its sampling factors
+    // (T.81 A.2.2), so 2x2 codes the same image as 1x1 and crops the same.
+    let plain = encode(ColorType::Luma, SamplingFactor::F_1_1);
+    let mut source = plain.clone();
     let sof = source
         .windows(2)
         .position(|marker| marker == [0xFF, 0xC0])
         .unwrap();
     assert_eq!(source[sof + 11], 0x11, "Luma SOF samples 1x1");
     source[sof + 11] = 0x22;
+
+    for rect in RECTS {
+        let crop = assert_crop_matches(&source, rect, "gray 2x2");
+        assert_crop_pixels(&source, &crop, rect);
+        let as_1x1 = crop_or_whole(plain.clone(), rect, BUDGET).unwrap();
+        assert_eq!(crop.data, as_1x1.data, "{rect:?}");
+        assert_eq!(crop.tile_region, as_1x1.tile_region, "{rect:?}");
+    }
+}
+
+#[test]
+fn valid_jpegs_the_crop_cannot_handle_return_whole() {
+    // j2k-jpeg has no restart index for a progressive stream, so it extracts
+    // no coefficients from this one; the stored JPEG is still a valid answer.
+    let source = encode_with(WIDTH, HEIGHT, ColorType::Luma, SamplingFactor::F_1_1, |e| {
+        e.set_progressive(true);
+        e.set_restart_interval(2);
+    });
+    assert!(matches!(
+        extract_dct_blocks(&source, DctExtractOptions::quantized_only()),
+        Err(j2k_jpeg::JpegError::NotImplemented { .. })
+    ));
     let rect = (21, 40, 30, 20);
 
     let whole = crop_or_whole(source.clone(), rect, BUDGET).unwrap();

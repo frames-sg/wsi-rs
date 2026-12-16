@@ -94,9 +94,9 @@ and `src/decode/jpeg/lossless.rs` holds the policy around it:
 
 - `lossless_crop_or_whole_jpeg` crops one stored JPEG with `j2k_jpeg::transcode::lossless_crop`.
   When j2k-jpeg's estimate of the crop's working set exceeds its budget, when the crop's output
-  would exceed `encoded_unit_bytes`, or when the crop cannot cut the source (such as a single
-  component sampled 2x2), it returns the whole standalone JPEG with `tile_region` locating the tile:
-  the same bytes `tile_location` and `EncodedUnit::assemble` give.
+  would exceed `encoded_unit_bytes`, or when the crop cannot cut the source (such as a progressive
+  JPEG with a restart interval), it returns the whole standalone JPEG with `tile_region` locating
+  the tile: the same bytes `tile_location` and `EncodedUnit::assemble` give.
 - `lossless_crop_jpeg_stack` crops vertically stacked JPEGs such as TIFF strips. It extracts each
   part's coefficient window and re-emits the assembled image through `dct_reemit.rs`, a thin wrapper
   over j2k-jpeg's baseline encoder. With no single JPEG to fall back to, a crop that does not fit
