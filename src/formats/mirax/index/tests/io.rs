@@ -25,7 +25,7 @@ impl Seek for ObservedReader {
 
 fn index_input(records: i32, max_read: usize) -> ObservedReader {
     // Two hierarchy roots, a populated page, then an empty reduced-level page.
-    // Repeated coordinates intentionally exercise the existing last-record rule.
+    // Repeated coordinates exercise the last-record rule.
     let empty_page = 32 + records * 16;
     let mut words = vec![8, 16, 0, 24, 0, empty_page, records, 0];
     for offset in 0..records {
@@ -62,8 +62,6 @@ fn parse_index(input: &mut ObservedReader) -> Result<Vec<MiraxLevelBuilder>, Wsi
         tile_count_divisor: 1,
         tiles_per_image: 1,
         positions_per_tile: 1,
-        tile_advance_x: 1.0,
-        tile_advance_y: 1.0,
     }; 2];
     process_hier_data_pages_from_indexfile(MiraxIndexBuildContext {
         path: Path::new("slide.mrxs"),

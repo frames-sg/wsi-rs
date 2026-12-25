@@ -1,4 +1,6 @@
 use super::super::*;
+use crate::core::registry::crop_interleaved_samples;
+use crate::formats::tiff_family::raw_sample_layout;
 
 fn codec_error(
     codec: &'static str,
@@ -18,19 +20,6 @@ impl TiffPixelReader {
         data: &[u8],
         tables: Option<&[u8]>,
     ) -> TiffJpegDecodeOptions {
-        self.tiff_jpeg_decode_options_with_hint(
-            ifd_id,
-            force_dimensions,
-            jpeg_bitstream_color_hint(data, tables),
-        )
-    }
-
-    pub(in super::super) fn tiff_jpeg_decode_options_with_hint(
-        &self,
-        ifd_id: IfdId,
-        force_dimensions: bool,
-        bitstream_hint: JpegBitstreamColorHint,
-    ) -> TiffJpegDecodeOptions {
         if self.layout.dataset.properties.vendor() == Some("philips") {
             return TiffJpegDecodeOptions {
                 force_dimensions,
@@ -46,11 +35,13 @@ impl TiffPixelReader {
             .container
             .get_u32(ifd_id, tags::SAMPLES_PER_PIXEL)
             .unwrap_or(3);
-        let color_transform =
-            tiff_jpeg_color_transform(photometric, samples_per_pixel, bitstream_hint);
         TiffJpegDecodeOptions {
             force_dimensions,
-            color_transform,
+            color_transform: tiff_jpeg_color_transform(
+                photometric,
+                samples_per_pixel,
+                jpeg_bitstream_color_hint(data, tables),
+            ),
         }
     }
 
@@ -63,15 +54,7 @@ impl TiffPixelReader {
         height: u32,
     ) -> Result<CpuTile, WsiError> {
         let options = self.tiff_jpeg_decode_options_for_data(ifd_id, false, tile_data, jpeg_tables);
-        decode_one_jpeg(JpegDecodeJob {
-            data: Cow::Borrowed(tile_data),
-            tables: jpeg_tables.map(Cow::Borrowed),
-            expected_width: width,
-            expected_height: height,
-            color_transform: options.color_transform,
-            force_dimensions: options.force_dimensions,
-            requested_size: None,
-        })
+        decode_one_jpeg(options.job(Cow::Borrowed(tile_data), jpeg_tables, width, height))
     }
 
     pub(in super::super) fn empty_tiled_ifd_tile(
@@ -79,8 +62,7 @@ impl TiffPixelReader {
         width: u32,
         height: u32,
     ) -> Result<CpuTile, WsiError> {
-        // Missing Philips and generic TIFF tiles represent transparent holes,
-        // including when the JPEG batch path bypasses single-tile decoding.
+        // Missing Philips and generic TIFF tiles represent transparent holes.
         if matches!(
             self.layout.dataset.properties.vendor(),
             Some("generic-tiff" | "philips")
@@ -111,7 +93,6 @@ impl TiffPixelReader {
         CpuTile::from_u8_interleaved(width, height, 4, ColorSpace::Rgba, vec![0; byte_len])
     }
 
-    /// Decode an uncompressed TIFF tile using IFD metadata.
     pub(in super::super) fn decode_uncompressed_tile(
         &self,
         ifd_id: IfdId,
@@ -121,24 +102,12 @@ impl TiffPixelReader {
     ) -> Result<CpuTile, WsiError> {
         use crate::formats::tiff_family::container::Endian;
 
-        // Resolve TIFF metadata from container
         let spp = self
             .container
             .get_u32(ifd_id, tags::SAMPLES_PER_PIXEL)
             .unwrap_or(1);
-        let bps_val = self
-            .container
-            .get_u32(ifd_id, tags::BITS_PER_SAMPLE)
-            .unwrap_or(8);
-        // Tag 339 SAMPLE_FORMAT: 1=unsigned int (default), 2=signed int, 3=float
-        let sample_format = self
-            .container
-            .get_u32(ifd_id, tags::SAMPLE_FORMAT)
-            .unwrap_or(1);
         // Tag 262 PHOTOMETRIC: 0=MinIsWhite, 1=MinIsBlack, 2=RGB, 3=Palette, 6=YCbCr.
-        // When the tag is absent, prefer grayscale for single-sample images and
-        // RGB otherwise. Real NDPI associated thumbnails omit PHOTOMETRIC while
-        // still storing 8-bit grayscale strips.
+        // Real NDPI associated thumbnails omit the tag on 8-bit grayscale strips.
         let photometric = self
             .container
             .get_u32(ifd_id, tags::PHOTOMETRIC)
@@ -157,30 +126,23 @@ impl TiffPixelReader {
             ));
         }
 
-        let effective_photometric = if spp == 1 && photometric == 2 {
-            1
-        } else {
-            photometric
-        };
+        let bps_val = self
+            .container
+            .bits_per_sample(ifd_id)
+            .map_err(|err| err.into_wsi_error(self.container.path()))?;
+        // Tag 339 SAMPLE_FORMAT: 1=unsigned int (default), 2=signed int, 3=float
+        let sample_format = self
+            .container
+            .sample_format(ifd_id)
+            .map_err(|err| err.into_wsi_error(self.container.path()))?;
 
-        // Determine sample type and color space. Some NDPI associated images
-        // report RGB photometric with a single 8-bit sample plane; treat those
-        // contradictory tags as grayscale because the byte layout is 1 channel.
-        let (sample_type, color_space) = match (bps_val, sample_format, spp, effective_photometric)
-        {
-            (8, 1, 3, 2) => (SampleType::Uint8, ColorSpace::Rgb), // RGB u8
-            (8, 1, 1, 0) => (SampleType::Uint8, ColorSpace::Grayscale), // MinIsWhite (inverted below)
-            (8, 1, 1, 1) => (SampleType::Uint8, ColorSpace::Grayscale), // MinIsBlack
-            (8, 1, 3, 6) => (SampleType::Uint8, ColorSpace::YCbCr),     // YCbCr u8
-            (16, 1, 1, 0) | (16, 1, 1, 1) => (SampleType::Uint16, ColorSpace::Grayscale),
-            (16, 1, 3, 2) => (SampleType::Uint16, ColorSpace::Rgb), // RGB u16
-            (32, 3, 1, _) => (SampleType::Float32, ColorSpace::Grayscale), // Float32 grayscale
-            _ => {
-                return Err(WsiError::UnsupportedFormat(format!(
-                    "unsupported uncompressed format: bps={}, format={}, spp={}, photometric={}",
-                    bps_val, sample_format, spp, photometric,
-                )));
-            }
+        let Some((sample_type, color_space)) =
+            raw_sample_layout(bps_val, sample_format, spp, photometric)
+        else {
+            return Err(WsiError::UnsupportedFormat(format!(
+                "unsupported uncompressed format: bps={}, format={}, spp={}, photometric={}",
+                bps_val, sample_format, spp, photometric,
+            )));
         };
 
         let expected_bytes = crate::core::limits::checked_product_to_usize(
@@ -211,7 +173,7 @@ impl TiffPixelReader {
             SampleType::Uint8 => {
                 let mut bytes = data[..expected_bytes].to_vec();
                 // MinIsWhite: invert grayscale values
-                if effective_photometric == 0 {
+                if photometric == 0 {
                     for b in &mut bytes {
                         *b = 255 - *b;
                     }
@@ -228,8 +190,7 @@ impl TiffPixelReader {
                         Endian::Big => u16::from_be_bytes(*c),
                     })
                     .collect();
-                // MinIsWhite: invert
-                if effective_photometric == 0 {
+                if photometric == 0 {
                     for s in &mut samples {
                         *s = u16::MAX - *s;
                     }
@@ -273,20 +234,15 @@ impl TiffPixelReader {
             .unwrap_or(1);
         let bps = self
             .container
-            .get_u32(ifd_id, tags::BITS_PER_SAMPLE)
-            .unwrap_or(8);
+            .bits_per_sample(ifd_id)
+            .map_err(|err| err.into_wsi_error(self.container.path()))?;
         if bps == 0 || !bps.is_multiple_of(8) {
             return Err(WsiError::UnsupportedFormat(format!(
                 "unsupported compressed TIFF bits per sample: {bps}"
             )));
         }
         checked_product_to_usize(
-            &[
-                u64::from(width),
-                u64::from(height),
-                u64::from(spp),
-                u64::from(bps / 8),
-            ],
+            &[u64::from(width), u64::from(height), u64::from(spp), bps / 8],
             MAX_DECODED_IMAGE_BYTES,
             "compressed TIFF tile",
         )
@@ -307,7 +263,7 @@ impl TiffPixelReader {
         Ok(out)
     }
 
-    pub(in super::super) fn apply_tiff_predictor(
+    fn apply_tiff_predictor(
         &self,
         ifd_id: IfdId,
         width: u32,
@@ -330,15 +286,15 @@ impl TiffPixelReader {
             .container
             .get_u32(ifd_id, tags::SAMPLES_PER_PIXEL)
             .unwrap_or(1) as usize;
-        let bps = self
-            .container
-            .get_u32(ifd_id, tags::BITS_PER_SAMPLE)
-            .unwrap_or(8) as usize;
         let width = width as usize;
         let height = height as usize;
         if width == 0 || height == 0 || spp == 0 {
             return Ok(());
         }
+        let bps = self
+            .container
+            .bits_per_sample(ifd_id)
+            .map_err(|err| err.into_wsi_error(self.container.path()))?;
 
         match bps {
             8 => {
@@ -443,39 +399,22 @@ impl TiffPixelReader {
             )));
         }
         let channels = usize::from(tile.channels);
-        let source_stride = usize::try_from(tile.width)
-            .ok()
-            .and_then(|value| value.checked_mul(channels))
-            .ok_or_else(|| WsiError::DisplayConversion("TIFF source stride overflow".into()))?;
-        let target_stride = usize::try_from(width)
-            .ok()
-            .and_then(|value| value.checked_mul(channels))
-            .ok_or_else(|| WsiError::DisplayConversion("TIFF target stride overflow".into()))?;
-        let rows = usize::try_from(height)
-            .map_err(|_| WsiError::DisplayConversion("TIFF crop height overflow".into()))?;
-
-        macro_rules! crop_samples {
-            ($samples:expr, $constructor:expr) => {{
-                let samples = $samples;
-                let mut cropped = Vec::with_capacity(target_stride.saturating_mul(rows));
-                for row in 0..rows {
-                    let start = row.checked_mul(source_stride).ok_or_else(|| {
-                        WsiError::DisplayConversion("TIFF crop row offset overflow".into())
-                    })?;
-                    let end = start.checked_add(target_stride).ok_or_else(|| {
-                        WsiError::DisplayConversion("TIFF crop row end overflow".into())
-                    })?;
-                    cropped.extend_from_slice(&samples[start..end]);
-                }
-                $constructor(cropped)
-            }};
-        }
-
-        let data = match &tile.data {
-            CpuTileData::U8(samples) => crop_samples!(samples, CpuTileData::u8),
-            CpuTileData::U16(samples) => crop_samples!(samples, CpuTileData::u16),
-            CpuTileData::F32(samples) => crop_samples!(samples, CpuTileData::f32),
+        let cropped = match &tile.data {
+            CpuTileData::U8(samples) => {
+                crop_interleaved_samples(samples, channels, tile.width, 0, 0, width, height)
+                    .map(CpuTileData::u8)
+            }
+            CpuTileData::U16(samples) => {
+                crop_interleaved_samples(samples, channels, tile.width, 0, 0, width, height)
+                    .map(CpuTileData::u16)
+            }
+            CpuTileData::F32(samples) => {
+                crop_interleaved_samples(samples, channels, tile.width, 0, 0, width, height)
+                    .map(CpuTileData::f32)
+            }
         };
+        let data =
+            cropped.map_err(|reason| WsiError::DisplayConversion(format!("TIFF crop {reason}")))?;
         CpuTile::new(
             width,
             height,
@@ -487,8 +426,7 @@ impl TiffPixelReader {
     }
 }
 
-/// The `expected_bytes` a TIFF LZW, Deflate, Zstandard or PackBits payload
-/// inflates to, before any predictor is undone.
+/// Leaves any TIFF predictor in place.
 pub(in super::super) fn inflate_tiff_payload(
     compression: Compression,
     input: &[u8],

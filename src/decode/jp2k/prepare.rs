@@ -5,9 +5,9 @@ use super::cpu::decoded_region_dimensions;
 use super::output::sample_buffer_from_rgb8_bytes;
 use crate::core::types::CpuTile;
 use crate::decode::jp2k::{codec_error, Jp2kColorSpace, Jp2kDecodeJob};
-use crate::decode::jp2k_backend::effective_output_colorspace;
 use crate::decode::jp2k_codestream::{
-    codestream_header_from_view, validate_pixel_contract, Jp2kCodestreamInfo,
+    codestream_header_from_view, effective_output_colorspace, validate_pixel_contract,
+    Jp2kCodestreamInfo,
 };
 use crate::error::WsiError;
 
@@ -22,15 +22,14 @@ pub(super) struct PreparedJp2kJob<'a> {
     pub(super) row_bytes: usize,
     pub(super) output_len: usize,
     pub(super) backend: BackendRequest,
-    /// The pixels to decode: the full image, or a region at a reduction for
-    /// device batches. `decoded_*` is this request's output size.
+    /// Device batches may request a reduced region. `decoded_*` is this request's
+    /// output size.
     #[cfg_attr(not(feature = "metal"), allow(dead_code))]
     pub(super) request: DecodeRequest,
 }
 
 impl PreparedJp2kJob<'_> {
-    /// The job's CPU tile from its decoded RGB8 `pixels`: cropped to the
-    /// expected size and converted to RGB when the components are YCbCr.
+    /// Crops to the expected size and converts YCbCr components to RGB.
     pub(super) fn cpu_tile(&self, pixels: Vec<u8>) -> Result<CpuTile, WsiError> {
         sample_buffer_from_rgb8_bytes(
             pixels,
@@ -43,8 +42,7 @@ impl PreparedJp2kJob<'_> {
     }
 }
 
-/// The device downscale for `reduction` wavelet reductions. Device decoders
-/// reduce by at most three levels.
+/// Device decoders reduce by at most three wavelet levels.
 #[cfg_attr(not(feature = "metal"), allow(dead_code))]
 pub(crate) fn device_downscale(reduction: u8) -> Option<Downscale> {
     match reduction {
@@ -56,9 +54,8 @@ pub(crate) fn device_downscale(reduction: u8) -> Option<Downscale> {
     }
 }
 
-/// A device job for `region` of `data`, in full-resolution coordinates, at
-/// `reduction` wavelet reductions. As on the CPU region path, only the
-/// region's output is bounded.
+/// `region` uses full-resolution coordinates. Only its output is bounded, as on
+/// the CPU region path.
 #[cfg_attr(not(feature = "metal"), allow(dead_code))]
 pub(super) fn prepare_jp2k_region_job<'a>(
     data: &'a [u8],

@@ -113,24 +113,6 @@ fn builtin_registry_opens_zeiss_zvi_variants_and_reads_u16_regions() {
     }
 }
 
-/// The bytes at each of `unit`'s segments in its file.
-fn located_bytes(unit: &wsi_rs::EncodedUnit) -> Vec<u8> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(unit.path()).expect("open located ZVI file");
-    let segments = unit
-        .segments()
-        .iter()
-        .map(|range| {
-            let mut bytes = vec![0; range.length as usize];
-            file.seek(SeekFrom::Start(range.offset)).unwrap();
-            file.read_exact(&mut bytes).unwrap();
-            bytes
-        })
-        .collect::<Vec<_>>();
-    unit.assemble(segments.iter().map(Vec::as_slice))
-        .expect("assemble located ZVI payload")
-}
-
 #[test]
 #[ignore = "requires WSI_RS_ZVI_ROOT or local Zeiss ZVI testdata"]
 fn zeiss_zvi_tile_locations_name_the_raw_plane_payloads() {
@@ -161,7 +143,7 @@ fn zeiss_zvi_tile_locations_name_the_raw_plane_payloads() {
             {
                 assert_eq!(
                     raw.data(),
-                    located_bytes(unit).as_slice(),
+                    support::assemble_from_file(unit).as_slice(),
                     "{} tile ({}, {})",
                     path.display(),
                     tile.col,

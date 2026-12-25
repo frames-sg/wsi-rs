@@ -1,13 +1,10 @@
-//! Layer 2 types for TIFF-family layout interpretation.
-//!
-//! A `TiffLayoutInterpreter` maps raw IFDs from a `TiffContainer` into the
-//! normalized `Dataset` model plus a `DatasetLayout` that records how to
-//! access each level's pixel data at decode time.
+//! Interpreters map TIFF IFDs to a normalized `Dataset` and the pixel source of
+//! each plane.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::core::hash::Quickhash1;
+use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
 use crate::core::types::{Compression, Dataset, DatasetId, TileRequest};
 use crate::formats::tiff_family::container::{tags, TiffContainer};
 use crate::formats::tiff_family::error::{optional_tag, IfdId, TiffParseError};
@@ -33,47 +30,29 @@ pub(crate) struct DatasetIdentity {
     pub quickhash1: Option<String>,
 }
 
-// ── Interpreter trait ────────────────────────────────────────────────────────
-
-/// Trait for vendor-specific TIFF layout interpretation.
-/// Implementations map raw IFDs into the normalized Dataset model.
 pub(crate) trait TiffLayoutInterpreter: Send + Sync {
-    /// Returns true if this interpreter can handle the given container.
-    /// Must be cheap: only inspect tags already loaded into `container`.
+    /// Must be cheap and inspect only tags already loaded into `container`.
     fn detect(&self, container: &TiffContainer) -> bool;
 
-    /// Interpret the container, producing a `DatasetLayout`.
-    /// Returns `TiffParseError`; callers convert to `WsiError` at the
-    /// `TiffFamilyBackend` boundary.
+    /// Callers convert errors to `WsiError` at the `TiffFamilyBackend` boundary.
     fn interpret(&self, container: &TiffContainer) -> Result<DatasetLayout, TiffParseError>;
 
-    /// Short vendor identifier for probe results (e.g., "aperio", "leica").
+    /// Identifier used in probe results.
     fn vendor_name(&self) -> &'static str;
 }
 
-// ── Output types ─────────────────────────────────────────────────────────────
-
-/// Output of a layout interpreter. Bundles the normalized metadata `Dataset`
-/// with the two maps the pixel reader needs for dispatch.
 #[derive(Debug)]
 pub(crate) struct DatasetLayout {
-    /// Normalized metadata tree for this file.
     pub dataset: Dataset,
 
-    /// Maps each (scene, series, level, z, c, t) plane to its pixel source.
-    /// The pixel reader uses this to dispatch `TileRequest`s to the correct
-    /// IFD or NDPI JPEG path.
     pub tile_sources: HashMap<TileSourceKey, TileSource>,
 
-    /// Maps associated image names ("macro", "label", "thumbnail") to their
-    /// pixel sources. `Dataset::associated_images` stores only metadata
-    /// (dimensions, sample_type); this map provides the IFD/strip reference
-    /// needed to decode.
+    /// Pixel sources by associated image name. `Dataset::associated_images` holds
+    /// only metadata.
     pub associated_sources: HashMap<String, TileSource>,
 }
 
-/// Composite key for tile source lookup. Identifies a plane, not a tile.
-/// The pixel reader computes tile addressing within the plane.
+/// Identifies a plane, not a tile.
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 pub(crate) struct TileSourceKey {
     pub scene: usize,
@@ -85,7 +64,6 @@ pub(crate) struct TileSourceKey {
 }
 
 impl TileSourceKey {
-    /// Key of `level`'s single plane in scene 0, series 0.
     pub(crate) fn plane0(level: u32) -> Self {
         Self {
             scene: 0,
@@ -112,56 +90,34 @@ impl From<&TileRequest> for TileSourceKey {
     }
 }
 
-/// Describes how to access a level's or associated image's pixel data.
 #[derive(Debug, Clone)]
 pub(crate) enum TileSource {
-    /// Standard tiled TIFF IFD, including SubIFD pyramid levels (Aperio SVS,
-    /// OME-TIFF, etc.).
+    /// Tiled IFD, including SubIFD pyramid levels.
     TiledIfd {
         ifd_id: IfdId,
-        /// JPEG tables from JPEGTables tag (tag 347), if present.
         jpeg_tables: Option<Vec<u8>>,
         compression: Compression,
     },
 
-    /// NDPI giant JPEG with MCU-boundary extraction (fast path).
-    ///
-    /// `tiles_across` and `tiles_down` are derived from
-    /// `ceil(image_width / virtual_tile_width)` and
-    /// `ceil(image_height / virtual_tile_height)` at layout time.
-    /// The pixel reader uses row-major indexing:
-    ///   `idx = row * tiles_across + col`
-    ///
-    /// `strip_offset` and `strip_byte_count` are needed to compute the
-    /// end boundary for the last tile:
-    ///   `end = strip_offset + strip_byte_count` when
-    ///   `idx + 1 == mcu_starts.len()`
+    /// NDPI giant JPEG whose virtual tiles are extracted at MCU boundaries. Tiles are
+    /// indexed row-major and the last ends at `strip_offset + strip_byte_count`. The
+    /// pixel reader resolves the MCU starts on first tile access.
     NdpiJpeg {
         ifd_id: IfdId,
-        /// JPEG header bytes (SOI through end of SOS segment).
+        /// SOI through the end of the SOS segment.
         jpeg_header: Vec<u8>,
-        /// Tag number of the MCU-starts array (NDPI tag 65426).
-        /// Resolved lazily by the pixel reader on first tile access.
-        mcu_starts_tag: u16,
-        /// Number of virtual tiles per row.
         tiles_across: u32,
-        /// Number of virtual tile rows.
         tiles_down: u32,
-        /// Restart interval in MCUs (from DRI marker).
+        /// In MCUs, from the DRI marker.
         restart_interval: u16,
-        /// Strip byte offset, used to compute the last tile's end boundary.
         strip_offset: u64,
-        /// Strip byte count, used to compute the last tile's end boundary.
         strip_byte_count: u64,
     },
 
-    /// NDPI level without restart markers; requires a full decode.
-    ///
-    /// The pixel reader decodes the entire JPEG once, caches it in
-    /// `FullDecodeCache`, and extracts virtual tile regions on demand.
+    /// NDPI level without restart markers. The pixel reader decodes the whole JPEG
+    /// once into `FullDecodeCache` and extracts virtual tiles on demand.
     NdpiFullDecode {
         ifd_id: IfdId,
-        /// JPEG header bytes (SOI through end of SOS segment).
         jpeg_header: Vec<u8>,
         strip_offset: u64,
         strip_byte_count: u64,
@@ -178,33 +134,26 @@ pub(crate) enum TileSource {
         subtiles_per_tile: u32,
     },
 
-    /// Synthetic NDPI power-of-two level derived from a higher-resolution level.
-    ///
-    /// The compatibility model exposes a complete power-of-two NDPI pyramid even when the
-    /// underlying file only stores sparse physical resolutions. `base_level`
-    /// points at the nearest higher-resolution level already present in the
-    /// public pyramid, and `factor` is the power-of-two reduction relative to
-    /// that level.
+    /// Fill gaps in NDPI's power-of-two pyramid. For `base_level`, prefer the
+    /// nearest higher physical level if `factor` is 2, 4 or 8. Otherwise halve
+    /// the previous public level.
     SyntheticDownsample { base_level: u32, factor: u32 },
 
     /// Stripped TIFF (associated images, older formats).
     Stripped {
         ifd_id: IfdId,
-        /// JPEG tables from JPEGTables tag (tag 347), if present.
         jpeg_tables: Option<Vec<u8>>,
         compression: Compression,
         strip_offsets: Vec<u64>,
         strip_byte_counts: Vec<u64>,
     },
 
-    /// Generic strip-based TIFF exposed as a synthetic regular tile grid.
-    ///
-    /// A tile read decodes only the strips its rows fall in. Planar images
-    /// store `strip_offsets.len() / 3` strips per sample plane, plane by plane.
+    /// Strip-based level exposed as a regular tile grid. A tile read decodes only
+    /// the strips its rows fall in. Planar images store `strip_offsets.len() / 3`
+    /// strips per sample plane, plane by plane.
     StrippedLevel {
         ifd_id: IfdId,
         compression: Compression,
-        /// JPEG tables from JPEGTables tag (tag 347), if present.
         jpeg_tables: Option<Vec<u8>>,
         /// Rows in every strip but the last, clamped to the image height.
         rows_per_strip: u32,
@@ -242,7 +191,7 @@ pub(crate) fn compute_tiff_dataset_identity_with_extra_strings(
         extra_strings,
     )?;
     let dataset_id = match quickhash1.as_deref() {
-        Some(hash) => dataset_id_from_hex(hash)?,
+        Some(hash) => dataset_id_from_quickhash(container.path(), hash, "quickhash")?,
         None => fallback_dataset_id(
             container,
             lowest_resolution_ifd,
@@ -281,7 +230,9 @@ fn hash_tiff_level(
     ifd_id: IfdId,
 ) -> Result<bool, TiffParseError> {
     let ranges = tiff_data_ranges(container, ifd_id)?;
-    let total_bytes: u64 = ranges.iter().map(|(_, len)| *len).sum();
+    let total_bytes = ranges
+        .iter()
+        .fold(0u64, |total, (_, len)| total.saturating_add(*len));
     if total_bytes > QUICKHASH_MAX_LEVEL_BYTES {
         hash.disable();
         return Ok(false);
@@ -365,21 +316,6 @@ fn hash_named_tiff_string_property(
     hash.hash_string(container.get_string(ifd_id, tag).unwrap_or(""));
 }
 
-fn dataset_id_from_hex(hex: &str) -> Result<DatasetId, TiffParseError> {
-    if hex.len() < 32 {
-        return Err(TiffParseError::Structure(format!(
-            "quickhash too short: expected at least 32 hex chars, got {}",
-            hex.len()
-        )));
-    }
-
-    let prefix = &hex[..32];
-    let value = u128::from_str_radix(prefix, 16).map_err(|err| {
-        TiffParseError::Structure(format!("invalid quickhash hex prefix '{prefix}': {err}"))
-    })?;
-    Ok(DatasetId::new(value))
-}
-
 fn fallback_dataset_id(
     container: &TiffContainer,
     lowest_resolution_ifd: IfdId,
@@ -387,8 +323,7 @@ fn fallback_dataset_id(
     extra_strings: &[&str],
 ) -> Result<DatasetId, TiffParseError> {
     let mut hash = Quickhash1::new();
-    // Main-chain count twice: these bytes predate SubIFD parsing, when the
-    // IFD arena held only the main chain, and must stay stable.
+    // Hash the main-chain count twice, excluding SubIFDs, to keep dataset IDs stable.
     hash.update(&container.top_ifds().len().to_le_bytes());
     hash.update(&(container.top_ifds().len() as u64).to_le_bytes());
     hash.update(&[match container.endian() {
@@ -411,10 +346,8 @@ fn fallback_dataset_id(
     let hex = hash.finish().ok_or_else(|| {
         TiffParseError::Structure("fallback dataset hash unexpectedly disabled".into())
     })?;
-    dataset_id_from_hex(&hex)
+    dataset_id_from_quickhash(container.path(), &hex, "quickhash").map_err(TiffParseError::from)
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests;

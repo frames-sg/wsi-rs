@@ -16,7 +16,7 @@ pub(super) fn ensure_clean_worktree() -> Result<(), String> {
 }
 
 fn ensure_clean_worktree_at(path: &Path) -> Result<(), String> {
-    let status = git_in(path, &["status", "--porcelain"])?;
+    let status = git_status_in(path)?;
     if status.trim().is_empty() {
         Ok(())
     } else {
@@ -42,7 +42,6 @@ pub(super) fn run_program(
     run_status(&mut echoed_command(&program, args, envs))
 }
 
-/// Echoes `program args` to stderr and returns the command with `envs` set.
 fn echoed_command(program: &OsStr, args: &[&str], envs: &[(&str, &str)]) -> Command {
     eprintln!("+ {} {}", program.to_string_lossy(), args.join(" "));
     let mut command = Command::new(program);
@@ -50,8 +49,7 @@ fn echoed_command(program: &OsStr, args: &[&str], envs: &[(&str, &str)]) -> Comm
     command
 }
 
-/// Run `program` without echoing it first. Its arguments may be paths that
-/// are not UTF-8.
+/// Accepts path arguments that are not UTF-8.
 pub(super) fn run_quiet(program: impl AsRef<OsStr>, args: &[OsString]) -> Result<(), String> {
     run_status(Command::new(program).args(args))
 }
@@ -75,7 +73,7 @@ pub(super) fn run_program_capture(
 ) -> Result<String, String> {
     let display = program.to_string_lossy();
     let mut command = echoed_command(&program, args, envs);
-    // Capture API text on stdout while keeping build progress visible in CI.
+    // Inherit stderr so build progress stays visible in CI.
     command.stderr(Stdio::inherit());
     let output = command
         .output()
@@ -90,8 +88,6 @@ pub(super) fn run_program_capture(
     }
 }
 
-/// The stdout of `program`, run quietly. A failure reports the command and
-/// its stderr.
 pub(super) fn capture<I, S>(program: impl AsRef<OsStr>, args: I) -> Result<String, String>
 where
     I: IntoIterator<Item = S>,
@@ -100,14 +96,11 @@ where
     capture_output(Command::new(program).args(args))
 }
 
-/// The trimmed stdout of `program`, or why it was unavailable. Capture
-/// metadata records the reason rather than failing the capture.
+/// Capture metadata records why a command failed instead of failing the capture.
 pub(super) fn run_capture_lenient(program: &str, args: &[&str]) -> String {
     lenient(capture(program, args))
 }
 
-/// [`git`]'s trimmed stdout, or why it was unavailable, as
-/// [`run_capture_lenient`] reports it.
 pub(super) fn git_lenient(args: &[&str]) -> String {
     lenient(git(args))
 }
@@ -119,27 +112,28 @@ fn lenient(stdout: Result<String, String>) -> String {
     )
 }
 
-/// The stdout of `git args` run in the workspace root.
 pub(super) fn git(args: &[&str]) -> Result<String, String> {
     git_in(&workspace_root(), args)
 }
 
-/// The stdout of `git args` run in `directory`.
 pub(super) fn git_in(directory: &Path, args: &[&str]) -> Result<String, String> {
     capture_output(Command::new("git").current_dir(directory).args(args))
 }
 
-/// Whether the workspace has uncommitted changes, counting untracked files.
 pub(super) fn git_dirty() -> Result<bool, String> {
     git_dirty_in(&workspace_root())
 }
 
 fn git_dirty_in(directory: &Path) -> Result<bool, String> {
+    git_status_in(directory).map(|status| !status.trim().is_empty())
+}
+
+/// Overrides `status.showUntrackedFiles`, which could otherwise hide untracked files.
+fn git_status_in(directory: &Path) -> Result<String, String> {
     git_in(
         directory,
         &["status", "--porcelain", "--untracked-files=normal"],
     )
-    .map(|status| !status.trim().is_empty())
 }
 
 fn capture_output(command: &mut Command) -> Result<String, String> {

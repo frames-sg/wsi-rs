@@ -46,16 +46,15 @@ pub(super) fn item_contents_index(path: &str) -> Option<i32> {
         .flatten()
 }
 
+/// Also returns the length of the whole stream.
 pub(super) fn read_stream_prefix_with_budget(
     compound: &mut CompoundFile<File>,
     path: &str,
     structural_limit: usize,
     label: &'static str,
     budget: &OpenBudget,
-) -> Result<Vec<u8>, WsiError> {
-    let mut stream = compound.open_stream(path)?;
-    let stream_len = stream.seek(std::io::SeekFrom::End(0))?;
-    stream.seek(std::io::SeekFrom::Start(0))?;
+) -> Result<(Vec<u8>, u64), WsiError> {
+    let (mut stream, stream_len) = open_measured_stream(compound, path)?;
     let requested = stream_len.min(u64::try_from(structural_limit).unwrap_or(u64::MAX));
     budget.check_metadata_value(requested)?;
     let requested_usize = usize::try_from(requested).map_err(|_| WsiError::ResourceLimit {
@@ -71,10 +70,9 @@ pub(super) fn read_stream_prefix_with_budget(
     )?;
     data.resize(requested_usize, 0);
     stream.read_exact(&mut data)?;
-    Ok(data)
+    Ok((data, stream_len))
 }
 
-/// Reads a whole metadata stream and charges it to the open budget.
 pub(super) fn read_stream_bounded_with_budget(
     compound: &mut CompoundFile<File>,
     path: &str,
@@ -104,17 +102,24 @@ pub(super) fn read_stream_declared_bounded(
     )?)
 }
 
-/// Opens the stream at `path` at its start and returns it with its declared
-/// length, refusing a stream longer than `limit`.
 fn open_stream_within(
     compound: &mut CompoundFile<File>,
     path: &str,
     limit: u64,
     resource: &'static str,
 ) -> Result<(cfb::Stream<File>, u64), WsiError> {
-    let mut stream = compound.open_stream(path)?;
-    let declared_len = stream.seek(std::io::SeekFrom::End(0))?;
-    stream.seek(std::io::SeekFrom::Start(0))?;
+    let (stream, declared_len) = open_measured_stream(compound, path)?;
     ensure_within(resource, declared_len, limit)?;
+    Ok((stream, declared_len))
+}
+
+/// Returns the stream, rewound to its start, and its declared length.
+fn open_measured_stream(
+    compound: &mut CompoundFile<File>,
+    path: &str,
+) -> Result<(cfb::Stream<File>, u64), WsiError> {
+    let mut stream = compound.open_stream(path)?;
+    let declared_len = stream.seek(SeekFrom::End(0))?;
+    stream.seek(SeekFrom::Start(0))?;
     Ok((stream, declared_len))
 }

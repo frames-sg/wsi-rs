@@ -1,7 +1,6 @@
 # Testing
 
-How to validate a change, run the explicit conformance and performance lanes, and pass the release
-checks. For how the code is organized, see [Architecture](architecture.md).
+See [Architecture](architecture.md) for the code layout.
 
 ## Validation
 
@@ -18,11 +17,11 @@ cargo xtask deps          # cargo-deny, cargo-machete and cargo-vet
 
 `cargo xtask help` lists every task.
 
-`validate` runs the library and integration tests once, then the OpenSlide oracle tests with the
-`parity-openslide` feature. On macOS it also runs the library suite and the Metal surface check with
-`parity-metal`. Real-slide comparisons and timing runs are ignored tests that only run through the
-lanes below. Each lane lists the ignored tests its selection matches and fails if there are none,
-and an xtask test fails when an ignored test belongs to no lane.
+`validate` runs the library and integration tests, then the OpenSlide oracle
+tests with `parity-openslide`. macOS also runs the library suite and Metal
+surface check with `parity-metal`. Real-slide and timing tests run only in the
+lanes below. A lane fails if it selects no ignored tests. An xtask unit test run by
+`cargo xtask coverage` checks that every ignored test has a lane.
 
 ## Test Layout
 
@@ -88,7 +87,7 @@ same corpus, cache and thread conditions.
 | -------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | `metal_window_performance`, `metal_cooperative_performance`    | macOS Metal, `WSI_RS_PREPARE_PATH` (a JPEG 2000 slide), `WSI_RS_PREPARE_OUTPUT`         |
 | `pooled_cpu_scheduling_performance`                            | `WSI_RS_PREPARE_PATH`, `WSI_RS_PREPARE_OUTPUT`                                          |
-| `ycbcr_selected_u32_stays_within_five_percent_of_reference`    | macOS Metal; five-run address-width check                                               |
+| `ycbcr_selected_u32_stays_within_five_percent_of_reference`    | macOS Metal; five-run YCbCr conversion check                                            |
 | `composition_performance`                                      | `WSI_RS_COMPOSITION_OUTPUT`                                                             |
 | `native_decode_matrix`                                         | `WSI_RS_DECODE_PATH`, `WSI_RS_DECODE_OUTPUT`; optional modes are documented in the test |
 | `native_decode_revisits`, `native_decode_fresh_readers`        | `WSI_RS_DECODE_STEADY_INPUT`, `WSI_RS_DECODE_OUTPUT`                                    |
@@ -102,11 +101,54 @@ and 16 tiles, 4, 8 and 16 MiB windows, and several worker budgets. It checks pix
 outside the timed interval. A report with `cooperative_was_exercised: false` measured the GPU
 fallback, not cooperative decoding.
 
+`ycbcr_selected_u32_stays_within_five_percent_of_reference` times full YCbCr-to-RGB conversion of a
+2048×2048 RGB8 buffer, with 512 dispatches per sample. The production `u32` kernel's median over
+five samples must stay within 1.05× that of the frozen kernel in `src/output/metal/ycbcr_perf.metal`,
+which has its own `u32` addressing and color arithmetic. Change the frozen kernel only when the
+expected pixels change. The `u64` ratio is reported but not gated. Before timing, each kernel writes
+a fresh buffer that must match the CPU output exactly.
+
+Samples are wall-clock times that include command encoding and submission. All kernels share the
+lookup tables, buffers and dispatch code, so the ratio cannot reveal a slowdown there. It also does
+not separate addressing cost from color cost. The generated pixels cover few color combinations;
+`metal-color` checks every combination, but only for the production kernels.
+
+### GPU Decoding Measurements
+
+On 2026-11-14, an M4 Pro (8 performance and 4 efficiency cores) decoded the densest 256×256
+JPEG 2000 tiles in `svs-jp2k-001`. Times are CPU / Metal in milliseconds, including Metal readback.
+Entropy decoding accounted for about 85% of CPU time.
+
+| CPU decode threads | 1 tile, CPU / Metal | 16 tiles | 256 tiles |
+| -----------------: | ------------------- | -------- | --------- |
+|                  1 | 0.7 / 4.7           | 20 / 12  | 340 / 67  |
+|                  2 | 0.7 / 4.7           | 13 / 12  | 175 / 67  |
+|                  4 | 0.7 / 4.7           | 7.3 / 12 | 91 / 67   |
+|                 12 | 0.7 / 4.7           | 3.8 / 12 | 43 / 67   |
+
+The table uses one Metal batch. With wsi-rs submitting [device windows](architecture.md#gpu-decoding)
+sequentially, 256 tiles took about 200 ms.
+
+### Other Benchmark Observations
+
+These earlier measurements lack a complete record of hardware and run settings.
+
+- **Regions.** Wider streamed batches raised RSS by 15–22%. Small concurrent reads still exceeded
+  the RSS ceiling without limiting staging to half the output allowance.
+- **Cached reads.** At 12 concurrent handles, a pool round trip for a declined or cached fast path
+  increased median single-tile latency by a factor of 3–4 on MIRAX and VMS.
+- **JPEG 2000.** Applying the two-job Rayon path to concurrent singletons with a constrained cache
+  regressed performance by 5–6%. Larger device windows raised process RSS above the 10% gate.
+- **Raw JPEG 2000.** On an 18000×12000 codestream, decoding a whole 2250×1500 level beat decoding
+  its tiles. At 4500×3000 it was no faster. Whole levels from 9000×6000 exceeded J2K's allocation cap.
+  A viewport's 1024-pixel tiles decoded in one parallel round.
+- **Display.** Inlining `window_samples` slowed the `f32` grayscale loop by 12%.
+- **Metal YCbCr.** Millisecond samples varied by 40% even between equivalent `u32` kernels.
+
 ## Fuzzing
 
-`fuzz/fuzz_targets` has one target per parser. `cargo xtask fuzz-check` checks that each compiles.
-CI runs each target for 15 seconds; `cargo xtask release-fuzz` runs each for five minutes under
-AddressSanitizer.
+`cargo xtask release-fuzz` runs each target in `fuzz/fuzz_targets` under AddressSanitizer for five
+minutes. CI runs it with `--seconds 15 --timeout 5`.
 
 ## Coverage
 
@@ -129,26 +171,36 @@ commit.
 
 ## Performance Gate
 
-The gate compares three captures made on the same machine with the same corpus, workloads, cache
-size and thread limits: OpenSlide 4.0.1, the previous wsi-rs release and the current code. Build
-both wsi-rs versions with the same Rust toolchain and release profile. When you supply a prebuilt
-library through `WSI_RS_BENCH_WSI_RS_LIBRARY`, check its build settings yourself; the capture's
-toolchain metadata describes the running environment, not that library.
+The gate compares OpenSlide 4.0.1, the previous wsi-rs release and the current
+code on one machine with identical corpus, workloads, cache and thread limits.
+Build both wsi-rs versions with the same Rust toolchain and release profile.
+For a prebuilt `WSI_RS_BENCH_WSI_RS_LIBRARY`, verify its settings separately;
+capture metadata describes the runtime, not that library.
 
-1. Set `WSI_RS_OPENSLIDE_LIBRARY` to libopenslide 4.0.1 and `WSI_RS_PERF_PINNED_HOST_ID` to a fixed
-   name for the machine. To build the current shim with a GPU feature, set `WSI_RS_PERF_GPU_FEATURE`
-   to `metal` or `cuda`. `WSI_RS_PERF_MANIFEST` and `WSI_RS_PERF_RESULTS_DIR` override the workload
-   manifest and the output folder.
-2. Set `WSI_RS_BENCH_PREVIOUS_LIBRARY` to the previous release's shim and run
-   `cargo xtask perf-capture-pair <label>`. It interleaves the three libraries for each sample,
-   worker count and repeat, reversing their order on alternate repeats, and writes
-   `<label>-wsi_rs.json`, `<label>-openslide.json` and `<label>-previous.json`. Each capture records
-   the order the libraries ran in; the previous-release capture records that shim's path, SHA-256
-   and version. Without `WSI_RS_BENCH_PREVIOUS_LIBRARY`, it captures only the current code and
-   OpenSlide.
-3. Point `WSI_RS_RC_OPENSLIDE_CAPTURE`, `WSI_RS_RC_PREVIOUS_CAPTURE` and `WSI_RS_RC_CURRENT_CAPTURE`
-   at the three files. For the workflow, publish them as `openslide.json.gz`, `previous.json.gz` and
-   `current.json.gz` on the `performance_release_tag` release.
+1. **Configure the host.** Set `WSI_RS_OPENSLIDE_LIBRARY` to libopenslide
+   4.0.1 and give the machine a stable `WSI_RS_PERF_PINNED_HOST_ID`. For the
+   current shim, `WSI_RS_PERF_GPU_FEATURE` may be `metal` or `cuda`.
+   `WSI_RS_PERF_MANIFEST` and `WSI_RS_PERF_RESULTS_DIR` override the workload
+   manifest and output directory.
+2. **Capture all implementations.** Point `WSI_RS_BENCH_PREVIOUS_LIBRARY` at
+   the previous release's shim, then run
+   `cargo xtask perf-capture-pair <label>`. It interleaves the three libraries
+   for every sample, worker count and repeat, reversing alternate repeats. It
+   writes:
+   - `<label>-openslide.json`
+   - `<label>-previous.json`
+   - `<label>-wsi_rs.json`
+
+   Each capture records execution order. The previous-release capture also
+   records its library path, SHA-256 and version. Without
+   `WSI_RS_BENCH_PREVIOUS_LIBRARY`, the command captures only OpenSlide and
+   the current code. Captures require exactly five repeats, so
+   `WSI_RS_PERF_REPEATS` must be unset or `5`.
+3. **Run the gate.** Set `WSI_RS_RC_OPENSLIDE_CAPTURE`,
+   `WSI_RS_RC_PREVIOUS_CAPTURE` and `WSI_RS_RC_CURRENT_CAPTURE` to those
+   files. In the workflow, publish them as `openslide.json.gz`,
+   `previous.json.gz` and `current.json.gz` on the
+   `performance_release_tag` release.
 
 The gate fails when:
 

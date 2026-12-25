@@ -4,7 +4,7 @@ fn aperio_rgb_tile(fill: u8, icc_profile: &[u8]) -> tempfile::NamedTempFile {
     use crate::formats::tiff_family::container::tags;
     use crate::formats::tiff_family::test_support::{build_tiff_tree, SyntheticIfd, SyntheticTag};
 
-    build_tiff_tree(&[SyntheticIfd {
+    let level = SyntheticIfd {
         tags: vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 1),
             SyntheticTag::long(tags::IMAGE_LENGTH, 1),
@@ -24,7 +24,21 @@ fn aperio_rgb_tile(fill: u8, icc_profile: &[u8]) -> tempfile::NamedTempFile {
             SyntheticTag::bytes(tags::ICC_PROFILE, icc_profile.to_vec()),
         ],
         sub_ifds: Vec::new(),
-    }])
+    };
+    let thumbnail = SyntheticIfd {
+        tags: vec![
+            SyntheticTag::long(tags::IMAGE_WIDTH, 1),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 1),
+            SyntheticTag::short(tags::BITS_PER_SAMPLE, 8),
+            SyntheticTag::short(tags::COMPRESSION, 1),
+            SyntheticTag::short(tags::PHOTOMETRIC, 2),
+            SyntheticTag::blob_offsets(tags::STRIP_OFFSETS, vec![vec![5; 3]]),
+            SyntheticTag::short(tags::SAMPLES_PER_PIXEL, 3),
+            SyntheticTag::long_array(tags::STRIP_BYTE_COUNTS, &[3]),
+        ],
+        sub_ifds: Vec::new(),
+    };
+    build_tiff_tree(&[level, thumbnail])
 }
 
 fn first_region_sample(slide: &Slide) -> u8 {
@@ -89,7 +103,6 @@ fn schema_five_without_color_metadata_is_stale_for_profiled_source() {
     let mut payload = tempfile::tempfile().unwrap();
     file.seek(SeekFrom::Start(payload_start)).unwrap();
     std::io::copy(&mut file, &mut payload).unwrap();
-    metadata.metadata_sha256 = None;
     metadata.schema_version = PLANE_SCHEMA_VERSION;
     metadata.icc_profile_blobs.clear();
     metadata.icc_profiles.clear();
@@ -128,26 +141,24 @@ fn schema_five_without_color_metadata_is_stale_for_profiled_source() {
         crate::SlideOpenOptions::default().with_svcache_policy(SvcachePolicy::RequireFresh),
     );
     assert!(matches!(required, Err(WsiError::UnsupportedFormat(_))));
+
+    let selection = SvcacheTileSelection::new(0usize, 0usize, 0u32, 0, 0);
+    assert_eq!(
+        build_svcache_tiles(source.path(), &cache, &[selection]).unwrap(),
+        0
+    );
+    let (_, _, merged) = read_svcache(&cache).unwrap();
+    assert_eq!(merged.schema_version, SCHEMA_VERSION);
+    assert_eq!(merged.icc_profile_blobs, [icc_profile]);
 }
 
 #[test]
-fn whole_level_cache_grid_uses_display_tiles() {
-    let level = Level {
-        dimensions: (3_596, 2_912),
-        downsample: 32.0,
-        tile_layout: TileLayout::WholeLevel {
-            width: 3_596,
-            height: 2_912,
-            virtual_tile_width: 3_596,
-            virtual_tile_height: 2_912,
-        },
+fn metadata_shell_uses_the_cache_grid_of_each_tile_layout() {
+    let level = |dimensions, tile_layout| Level {
+        dimensions,
+        downsample: 1.0,
+        tile_layout,
     };
-
-    assert_eq!(cache_grid_for_level(&level), (256, 256, 15, 12));
-}
-
-#[test]
-fn partial_svcache_metadata_shell_starts_sparse() {
     let dataset = Dataset {
         id: DatasetId::new(42),
         scenes: vec![Scene {
@@ -156,16 +167,34 @@ fn partial_svcache_metadata_shell_starts_sparse() {
             series: vec![Series {
                 id: "series-0".into(),
                 axes: AxesShape::default(),
-                levels: vec![Level {
-                    dimensions: (65_536, 65_536),
-                    downsample: 1.0,
-                    tile_layout: TileLayout::Regular {
-                        tile_width: 256,
-                        tile_height: 256,
-                        tiles_across: 256,
-                        tiles_down: 256,
-                    },
-                }],
+                levels: vec![
+                    level(
+                        (1_024, 768),
+                        TileLayout::Regular {
+                            tile_width: 128,
+                            tile_height: 256,
+                            tiles_across: 8,
+                            tiles_down: 3,
+                        },
+                    ),
+                    level(
+                        (3_596, 2_912),
+                        TileLayout::WholeLevel {
+                            width: 3_596,
+                            height: 2_912,
+                            virtual_tile_width: 3_596,
+                            virtual_tile_height: 2_912,
+                        },
+                    ),
+                    level(
+                        (513, 257),
+                        TileLayout::Irregular {
+                            tile_advance: (128.0, 128.0),
+                            extra_tiles: (0, 0, 0, 0),
+                            tiles: std::collections::HashMap::new(),
+                        },
+                    ),
+                ],
                 sample_type: SampleType::Uint8,
                 channels: Vec::new(),
             }],
@@ -177,12 +206,27 @@ fn partial_svcache_metadata_shell_starts_sparse() {
     };
 
     let scenes = metadata_shell(&dataset);
-    let level = &scenes[0].series[0].levels[0];
+    let grids = scenes[0].series[0]
+        .levels
+        .iter()
+        .map(|level| {
+            (
+                level.tile_width,
+                level.tile_height,
+                level.tiles_across,
+                level.tiles_down,
+            )
+        })
+        .collect::<Vec<_>>();
 
-    assert!(level.tiles.is_empty());
-    assert!(level.sparse_tiles.is_empty());
-    assert_eq!(level.tiles_across, 256);
-    assert_eq!(level.tiles_down, 256);
+    assert_eq!(
+        grids,
+        [(128, 256, 8, 3), (256, 256, 15, 12), (256, 256, 3, 2)]
+    );
+    for level in &scenes[0].series[0].levels {
+        assert!(level.tiles.is_empty());
+        assert!(level.sparse_tiles.is_empty());
+    }
 }
 
 #[test]
@@ -252,7 +296,7 @@ fn metadata_round_trip_preserves_color_and_channel_metadata_without_duplicate_bl
     });
 
     assert_eq!(metadata.icc_profile_blobs, std::slice::from_ref(&profile));
-    let restored = dataset_from_metadata(source.path(), &metadata);
+    let restored = stored_dataset(source.path(), &metadata);
     let channel = &restored.scenes[0].series[0].channels[0];
     assert_eq!(channel.excitation_nm, Some(405.0));
     assert_eq!(channel.emission_nm, Some(450.0));
@@ -285,8 +329,8 @@ fn dataset_identity_changes_when_cached_pixels_change() {
         .insert_tile_for_index(0, write_tile_payload(&mut payload, &second_tile).unwrap());
 
     assert_ne!(
-        dataset_from_metadata(source.path(), &first).id,
-        dataset_from_metadata(source.path(), &second).id
+        stored_dataset(source.path(), &first).id,
+        stored_dataset(source.path(), &second).id
     );
 }
 
@@ -315,12 +359,12 @@ fn dataset_identity_binds_identical_tile_bytes_to_their_slots() {
         single_level_svcache_metadata(source.path(), false, 2, 1, vec![Some(right), Some(left)]);
 
     assert_eq!(
-        dataset_from_metadata(source.path(), &first).id,
-        dataset_from_metadata(source.path(), &first.clone()).id
+        stored_dataset(source.path(), &first).id,
+        stored_dataset(source.path(), &first.clone()).id
     );
     assert_ne!(
-        dataset_from_metadata(source.path(), &first).id,
-        dataset_from_metadata(source.path(), &second).id
+        stored_dataset(source.path(), &first).id,
+        stored_dataset(source.path(), &second).id
     );
 }
 
@@ -339,15 +383,16 @@ fn sparse_svcache_merge_preserves_existing_tiles() {
 
     let mut merged_payload = tempfile::tempfile().unwrap();
     let mut scenes = metadata.scenes.clone();
-    scenes[0].series[0].levels[0].tiles = vec![None, None];
+    scenes[0].series[0].levels[0].tiles.clear();
 
-    let copied =
-        copy_existing_svcache_tiles(&out_path, source.path(), &mut scenes, &mut merged_payload)
-            .unwrap();
+    copy_existing_svcache_tiles(&out_path, source.path(), &mut scenes, &mut merged_payload)
+        .unwrap();
 
-    assert_eq!(copied, 1);
-    assert!(scenes[0].series[0].levels[0].tiles[0].is_some());
-    assert!(scenes[0].series[0].levels[0].tiles[1].is_none());
+    let copied = scenes[0].series[0].levels[0]
+        .populated_tiles()
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    assert_eq!(copied, [0]);
 }
 
 #[test]
@@ -360,7 +405,6 @@ fn merge_copies_nothing_from_a_level_whose_tile_grid_changed() {
     let source = raw_jp2k_source();
     let out_dir = tempfile::tempdir().unwrap();
     let out_path = out_dir.path().join("regrid.svcache");
-    // One row of two tiles in the existing cache.
     let metadata =
         single_level_svcache_metadata(source.path(), false, 2, 1, vec![Some(first), Some(second)]);
     write_svcache_file(&out_path, &metadata, existing_payload).unwrap();
@@ -369,7 +413,7 @@ fn merge_copies_nothing_from_a_level_whose_tile_grid_changed() {
         let mut scenes =
             single_level_svcache_metadata(source.path(), false, tiles_across, tiles_down, vec![])
                 .scenes;
-        let copied = copy_existing_svcache_tiles(
+        copy_existing_svcache_tiles(
             &out_path,
             source.path(),
             &mut scenes,
@@ -377,14 +421,14 @@ fn merge_copies_nothing_from_a_level_whose_tile_grid_changed() {
         )
         .unwrap();
 
-        let level = &scenes[0].series[0].levels[0];
-        assert_eq!(copied, 0, "{tiles_across}x{tiles_down}");
-        assert_eq!(level.populated_tiles().count(), 0);
+        assert_eq!(
+            scenes[0].series[0].levels[0].populated_tiles().count(),
+            0,
+            "{tiles_across}x{tiles_down}"
+        );
     }
 }
 
-/// A partial cache of a `planes`-deep z-stack on a 2x1 grid, holding one
-/// tile at each of `indexes`, written with `schema_version`.
 fn z_stack_cache(
     source: &Path,
     out_path: &Path,
@@ -406,7 +450,6 @@ fn z_stack_cache(
     metadata
 }
 
-/// The scenes of `metadata` with no tiles and a `planes`-deep z axis.
 fn empty_z_stack_scenes(metadata: &SvcacheMetadata, planes: u32) -> Vec<SceneMeta> {
     let mut scenes = metadata.scenes.clone();
     scenes[0].series[0].axes.z = planes;
@@ -423,7 +466,7 @@ fn merge_preserves_tiles_stored_for_every_plane() {
     let existing = z_stack_cache(source.path(), &out_path, 2, SCHEMA_VERSION, &[0, 2]);
     let mut scenes = empty_z_stack_scenes(&existing, 2);
 
-    let copied = copy_existing_svcache_tiles(
+    copy_existing_svcache_tiles(
         &out_path,
         source.path(),
         &mut scenes,
@@ -431,13 +474,13 @@ fn merge_preserves_tiles_stored_for_every_plane() {
     )
     .unwrap();
 
-    assert_eq!(copied, 2);
     let stored = |scenes: &[SceneMeta]| {
         scenes[0].series[0].levels[0]
             .populated_tiles()
             .map(|(index, tile)| (index, tile.sha256.clone()))
             .collect::<Vec<_>>()
     };
+    assert_eq!(stored(&scenes).len(), 2);
     assert_eq!(stored(&scenes), stored(&existing.scenes));
 }
 
@@ -459,7 +502,7 @@ fn merge_copies_nothing_when_the_plane_axes_changed() {
         );
         let mut scenes = empty_z_stack_scenes(&existing, new_planes);
 
-        let copied = copy_existing_svcache_tiles(
+        copy_existing_svcache_tiles(
             &out_path,
             source.path(),
             &mut scenes,
@@ -467,8 +510,11 @@ fn merge_copies_nothing_when_the_plane_axes_changed() {
         )
         .unwrap();
 
-        assert_eq!(copied, 0, "{existing_planes} -> {new_planes} planes");
-        assert_eq!(scenes[0].series[0].levels[0].populated_tiles().count(), 0);
+        assert_eq!(
+            scenes[0].series[0].levels[0].populated_tiles().count(),
+            0,
+            "{existing_planes} -> {new_planes} planes"
+        );
     }
 }
 
@@ -480,28 +526,27 @@ fn merge_copies_nothing_from_a_legacy_cache_whose_tiles_name_no_plane() {
     let stacked_path = out_dir.path().join("legacy-stack.svcache");
     let stacked = z_stack_cache(source.path(), &stacked_path, 2, LEGACY_SCHEMA_VERSION, &[0]);
     let mut scenes = empty_z_stack_scenes(&stacked, 2);
-    let copied = copy_existing_svcache_tiles(
+    copy_existing_svcache_tiles(
         &stacked_path,
         source.path(),
         &mut scenes,
         &mut tempfile::tempfile().unwrap(),
     )
     .unwrap();
-    assert_eq!(copied, 0);
     assert_eq!(scenes[0].series[0].levels[0].populated_tiles().count(), 0);
 
     // A single-plane legacy cache has only one plane its tiles can name.
     let flat_path = out_dir.path().join("legacy-flat.svcache");
     let flat = z_stack_cache(source.path(), &flat_path, 1, LEGACY_SCHEMA_VERSION, &[0]);
     let mut scenes = empty_z_stack_scenes(&flat, 1);
-    let copied = copy_existing_svcache_tiles(
+    copy_existing_svcache_tiles(
         &flat_path,
         source.path(),
         &mut scenes,
         &mut tempfile::tempfile().unwrap(),
     )
     .unwrap();
-    assert_eq!(copied, 1);
+    assert_eq!(scenes[0].series[0].levels[0].populated_tiles().count(), 1);
 }
 
 #[test]
@@ -554,38 +599,6 @@ fn metadata_over_the_reader_limit_fails_the_build_and_keeps_the_old_cache() {
 }
 
 #[test]
-fn sparse_svcache_replace_does_not_copy_existing_tiles() {
-    let mut existing_payload = tempfile::tempfile().unwrap();
-    let tile =
-        CpuTile::from_u8_interleaved(1, 1, 3, ColorSpace::Rgb, vec![1_u8, 2_u8, 3_u8]).unwrap();
-    let existing_tile = write_tile_payload(&mut existing_payload, &tile).unwrap();
-    let source = raw_jp2k_source();
-    let out_dir = tempfile::tempdir().unwrap();
-    let out_path = out_dir.path().join("replace.svcache");
-    let metadata =
-        single_level_svcache_metadata(source.path(), false, 2, 1, vec![Some(existing_tile), None]);
-    write_svcache_file(&out_path, &metadata, existing_payload).unwrap();
-
-    let mut replacement_payload = tempfile::tempfile().unwrap();
-    let mut scenes = metadata.scenes.clone();
-    scenes[0].series[0].levels[0].tiles = vec![None, None];
-
-    let copied = copy_existing_svcache_tiles_with_policy(
-        &out_path,
-        &metadata.source,
-        &metadata.source_dependencies,
-        &mut scenes,
-        &mut replacement_payload,
-        ExistingTilePolicy::Replace,
-    )
-    .unwrap();
-
-    assert_eq!(copied, 0);
-    assert!(scenes[0].series[0].levels[0].tiles[0].is_none());
-    assert!(scenes[0].series[0].levels[0].tiles[1].is_none());
-}
-
-#[test]
 fn build_svcache_tiles_replace_rewrites_selected_tiles_when_cache_exists() {
     let source = raw_jp2k_source();
     let out_dir = tempfile::tempdir().unwrap();
@@ -598,12 +611,16 @@ fn build_svcache_tiles_replace_rewrites_selected_tiles_when_cache_exists() {
         0,
     )];
 
-    let first_written = build_svcache_tiles(source.path(), &out_path, &selections).unwrap();
+    let mut other_level = selections[0];
+    other_level.level = LevelIdx::new(1);
+
+    let first_written =
+        build_svcache_tiles(source.path(), &out_path, &[selections[0], other_level]).unwrap();
     let merged_written = build_svcache_tiles(source.path(), &out_path, &selections).unwrap();
     let replaced_written =
         build_svcache_tiles_replace(source.path(), &out_path, &selections).unwrap();
 
-    assert_eq!(first_written, 1);
+    assert_eq!(first_written, 2);
     assert_eq!(merged_written, 0);
     assert_eq!(
         replaced_written, 1,
@@ -618,6 +635,12 @@ fn build_svcache_tiles_replace_rewrites_selected_tiles_when_cache_exists() {
     );
     assert_eq!(level.sparse_tiles.len(), 1);
     assert_eq!(level.sparse_tiles[0].index, 0);
+    let other_level = &metadata.scenes[0].series[0].levels[1];
+    assert_eq!(
+        other_level.populated_tiles().count(),
+        0,
+        "replace mode must not copy existing tiles"
+    );
 
     let backend = SvcacheBackend;
     let reader = backend.open(&out_path).unwrap();
@@ -631,6 +654,68 @@ fn build_svcache_tiles_replace_rewrites_selected_tiles_when_cache_exists() {
             row: 0,
         })
         .unwrap();
+}
+
+#[test]
+fn merging_a_window_into_a_complete_cache_keeps_the_file_and_associated_images() {
+    let source = aperio_rgb_tile(17, &[1, 2, 3, 4, 5]);
+    let cache = default_svcache_path(source.path());
+    build_svcache(source.path(), &cache).unwrap();
+    let before = std::fs::read(&cache).unwrap();
+    let tile = |col| {
+        SvcacheTileSelection::new(SceneId::new(0), SeriesId::new(0), LevelIdx::new(0), col, 0)
+    };
+
+    assert!(matches!(
+        build_svcache_tiles(source.path(), &cache, &[tile(0), tile(1)]),
+        Err(WsiError::TileRead { col: 1, .. })
+    ));
+    assert_eq!(
+        build_svcache_tiles(source.path(), &cache, &[tile(0)]).unwrap(),
+        0
+    );
+
+    assert!(
+        std::fs::read(&cache).unwrap() == before,
+        "a merge that adds no tiles must not rewrite a complete cache"
+    );
+    let cached = Slide::open_with_options(
+        source.path(),
+        crate::SlideOpenOptions::default().with_svcache_policy(SvcachePolicy::RequireFresh),
+    )
+    .unwrap();
+    let thumbnail = cached.read_associated("thumbnail").unwrap();
+    assert_eq!(thumbnail.data.as_u8().unwrap(), &[5, 5, 5]);
+}
+
+#[test]
+fn merging_a_window_into_an_older_cache_that_is_still_fresh_keeps_the_file() {
+    let source = raw_jp2k_source();
+    let dir = tempfile::tempdir().unwrap();
+    let current = dir.path().join("current.svcache");
+    build_svcache(source.path(), &current).unwrap();
+    let (mut file, payload_start, mut metadata) = read_svcache(&current).unwrap();
+    let selection = SvcacheTileSelection::new(0usize, 0usize, 0u32, 0, 0);
+
+    for schema_version in [PLANE_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION] {
+        let older = dir.path().join(format!("schema-{schema_version}.svcache"));
+        let mut payload = tempfile::tempfile().unwrap();
+        file.seek(SeekFrom::Start(payload_start)).unwrap();
+        std::io::copy(&mut file, &mut payload).unwrap();
+        metadata.schema_version = schema_version;
+        write_svcache_file(&older, &metadata, payload).unwrap();
+        assert!(svcache_matches_source(&older, source.path()).unwrap());
+        let before = std::fs::read(&older).unwrap();
+
+        assert_eq!(
+            build_svcache_tiles(source.path(), &older, &[selection]).unwrap(),
+            0
+        );
+        assert!(
+            std::fs::read(&older).unwrap() == before,
+            "schema {schema_version}"
+        );
+    }
 }
 
 #[test]

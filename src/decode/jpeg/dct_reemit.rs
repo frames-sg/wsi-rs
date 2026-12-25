@@ -1,8 +1,5 @@
-//! Coefficient-domain baseline JPEG re-emission, delegated to j2k-jpeg.
-//!
-//! j2k-jpeg owns the entropy coder, Annex K Huffman tables, quantization
-//! table slots and frame layout. This module only chooses the signalling a
-//! WSI re-emission carries and maps codec errors onto [`WsiError`].
+//! WSI color and component signalling for baseline JPEG re-emission.
+//! j2k-jpeg handles entropy coding, Annex K Huffman tables and frame layout.
 
 use j2k_jpeg::transcode::{
     encode_baseline_dct_image_with_options, BaselineDctEncodeOptions, JpegDctImage,
@@ -14,10 +11,8 @@ use crate::error::WsiError;
 /// Component identifiers j2k-jpeg writes for a frame it lays out itself.
 const NUMERIC_COMPONENT_IDS: [u8; 3] = [1, 2, 3];
 
-/// Re-emit quantized DCT blocks as a baseline JPEG with numeric component IDs
-/// and an Adobe APP14 marker that states the resolved color transform, so
-/// 4:4:4 YCbCr, whose sampling alone is ambiguous, keeps its meaning. Each
-/// component keeps its own quant table.
+/// Re-emit with numeric component IDs. RGB and YCbCr output carries an Adobe
+/// APP14 transform because the sampling of 4:4:4 YCbCr alone is ambiguous.
 pub(crate) fn encode_baseline_dct_image(image: &JpegDctImage) -> Result<Vec<u8>, WsiError> {
     let component_count = image.components.len();
     let adobe_transform = match (component_count, image.color_space) {
@@ -49,21 +44,18 @@ pub(crate) fn encode_baseline_dct_image(image: &JpegDctImage) -> Result<Vec<u8>,
     )
 }
 
-/// Source signalling that a coefficient-domain re-emission carries over.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DctFrameMarkers {
     /// Complete APPn marker segments (marker, length, payload), such as JFIF
     /// APP0 and Adobe APP14, written right after SOI.
     pub(crate) app_segments: Vec<u8>,
-    /// SOF component identifiers in declaration order.
+    /// SOF and SOS component identifiers in declaration order.
     pub(crate) component_ids: Vec<u8>,
 }
 
-/// Re-emit quantized DCT blocks as a baseline JPEG that keeps the source's
-/// signalling: `markers.app_segments` follow SOI, SOF and SOS use
-/// `markers.component_ids`, and every component keeps its own quant table, so
-/// distinct Cb and Cr tables survive. Huffman tables are the JPEG Annex K
-/// defaults and no restart interval is written.
+/// Re-emit as a baseline JPEG with the source's signalling. Every component
+/// keeps its own quant table, so distinct Cb and Cr tables survive. Huffman
+/// tables are the JPEG Annex K defaults and no restart interval is written.
 pub(crate) fn encode_baseline_dct_image_with_markers(
     image: &JpegDctImage,
     markers: &DctFrameMarkers,

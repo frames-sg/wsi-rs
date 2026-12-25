@@ -10,26 +10,186 @@ fn test_metadata_object() -> DefaultDicomObject {
         .obj
 }
 
+fn edit_test_dicom(path: &Path, edit: impl FnOnce(&mut DefaultDicomObject)) {
+    let mut object = dicom_object::open_file(path).expect("open generated DICOM");
+    edit(&mut object);
+    object.write_to_file(path).expect("rewrite generated DICOM");
+}
+
+fn optical_path_with_objective_power(power: &'static str) -> DataElement<InMemDicomObject> {
+    let mut optical_path = InMemDicomObject::new_empty();
+    optical_path.put(DataElement::new(tags::OBJECTIVE_LENS_POWER, VR::DS, power));
+    DataElement::<InMemDicomObject>::new(
+        tags::OPTICAL_PATH_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![optical_path]),
+    )
+}
+
+fn single_frame_position(column: u32, row: u32) -> DataElement<InMemDicomObject> {
+    let mut position = InMemDicomObject::new_empty();
+    position.put(DataElement::new(
+        tags::COLUMN_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
+        VR::UL,
+        PrimitiveValue::from(column),
+    ));
+    position.put(DataElement::new(
+        tags::ROW_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
+        VR::UL,
+        PrimitiveValue::from(row),
+    ));
+    let mut frame = InMemDicomObject::new_empty();
+    frame.put(DataElement::<InMemDicomObject>::new(
+        tags::PLANE_POSITION_SLIDE_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![position]),
+    ));
+    DataElement::<InMemDicomObject>::new(
+        tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![frame]),
+    )
+}
+
+/// Lets one value fill the whole aggregate, which `retained_metadata_bytes` relies on.
+fn limits_with_aggregate_metadata(bytes: u64) -> SlideLimits {
+    SlideLimits::default()
+        .with_aggregate_metadata_bytes(bytes)
+        .unwrap()
+        .with_metadata_value_bytes(bytes)
+        .unwrap()
+}
+
+/// Overfills `budget` so the error reveals how much it already held.
+fn retained_metadata_bytes(budget: &OpenBudget) -> u64 {
+    let limit = budget.limits().aggregate_metadata_bytes();
+    match budget.retain_metadata(limit) {
+        Err(WsiError::ResourceLimit {
+            resource: "aggregate metadata",
+            requested,
+            ..
+        }) => requested - limit,
+        other => panic!("expected the aggregate metadata limit, got {other:?}"),
+    }
+}
+
+fn single_pass_metadata_bytes(path: &Path) -> u64 {
+    let budget = OpenBudget::new(limits_with_aggregate_metadata(
+        SlideLimits::default().aggregate_metadata_bytes(),
+    ));
+    let mut file = File::open(path).unwrap();
+    preflight_dicom_metadata_with_budget(&mut file, path, &budget).expect("metadata preflight");
+    retained_metadata_bytes(&budget)
+}
+
+fn parse_with_limits(path: &Path, limits: SlideLimits) -> Result<DicomSlide, WsiError> {
+    DicomSlide::parse_with_config(
+        path,
+        BackendOpenConfig::new(CacheConfig::deterministic(), limits),
+    )
+}
+
 #[test]
-fn level0_properties_from_metadata_match_full_parse() {
+fn sparse_open_charges_metadata_for_one_pass() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("level0-properties.dcm");
+    let path = dir.path().join("sparse-budget.dcm");
     let mut options = TestDicomOptions::native(test_rgb_pixel_data());
-    options.pixel_spacing = Some("0.0005\\0.00025");
+    options.total_pixel_matrix_columns = 4;
+    options.pixel_spacing = None;
+    options.shared_pixel_spacing = Some("0.0005\\0.00025");
     write_test_dicom(&path, options);
-    let meta = parse_metadata_object_full(&path).expect("full metadata parse");
-    let properties_from_metadata = (
-        optional_pixel_spacing_mpp(&meta.obj).unwrap_or(None),
-        optional_f64_at(
-            &meta.obj,
-            (tags::OPTICAL_PATH_SEQUENCE, 0, tags::OBJECTIVE_LENS_POWER),
-        )
-        .unwrap_or(None),
-    );
+    edit_test_dicom(&path, |object| {
+        object.put(DataElement::new(
+            tags::DIMENSION_ORGANIZATION_TYPE,
+            VR::CS,
+            "TILED_SPARSE",
+        ));
+        object.put(single_frame_position(3, 1));
+    });
+    let single_pass = single_pass_metadata_bytes(&path);
+
+    let budget = OpenBudget::new(limits_with_aggregate_metadata(single_pass * 2));
+    let meta = parse_metadata_object_with_budget(&path, &budget).expect("sparse metadata");
+    assert!(meta
+        .obj
+        .get(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+        .is_some());
+    assert_eq!(retained_metadata_bytes(&budget), single_pass);
+
+    let slide = parse_with_limits(&path, limits_with_aggregate_metadata(single_pass))
+        .expect("sparse metadata fits the aggregate limit once");
+    let image = &slide.levels[0].parts[0];
+    assert_eq!(image.frame_index(0, 0), None);
+    assert_eq!(image.frame_index(1, 0), Some(0));
     assert_eq!(
-        properties_from_metadata,
-        parse_level0_properties(&path).expect("level0 property parse")
+        slide.dataset.properties.get("openslide.mpp-x"),
+        Some("0.25")
     );
+
+    assert!(matches!(
+        parse_with_limits(&path, limits_with_aggregate_metadata(single_pass - 1)),
+        Err(WsiError::ResourceLimit {
+            resource: "aggregate metadata",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn level0_properties_honor_raised_limits_without_a_second_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raised-limits.dcm");
+    let mut options = TestDicomOptions::native(test_rgb_pixel_data());
+    options.pixel_spacing = None;
+    options.shared_pixel_spacing = Some("0.0005\\0.00025");
+    write_test_dicom(&path, options);
+    let default_value_limit = SlideLimits::default().metadata_value_bytes();
+    let oversized_len = usize::try_from(default_value_limit).unwrap() + 2;
+    edit_test_dicom(&path, |object| {
+        object.put(optical_path_with_objective_power("40"));
+        object.put(DataElement::new(
+            dicom_core::Tag(0x7777, 0x0010),
+            VR::OB,
+            PrimitiveValue::from(vec![0u8; oversized_len]),
+        ));
+    });
+
+    assert!(matches!(
+        parse_with_limits(&path, SlideLimits::default()),
+        Err(WsiError::ResourceLimit {
+            resource: "individual metadata value",
+            ..
+        })
+    ));
+
+    let single_pass = single_pass_metadata_bytes(&path);
+    let slide = parse_with_limits(&path, limits_with_aggregate_metadata(single_pass))
+        .expect("raised limits admit the metadata once");
+    let properties = &slide.dataset.properties;
+    assert_eq!(properties.get("openslide.mpp-x"), Some("0.25"));
+    assert_eq!(properties.get("openslide.mpp-y"), Some("0.5"));
+    assert_eq!(properties.get("openslide.objective-power"), Some("40"));
+}
+
+#[test]
+fn metadata_reread_rejects_a_changed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changed-source.dcm");
+    write_test_dicom(&path, TestDicomOptions::native(test_rgb_pixel_data()));
+    let mut meta = parse_metadata_object_full(&path).expect("parse generated metadata");
+    edit_test_dicom(&path, |object| {
+        object.put(DataElement::new(tags::BARCODE_VALUE, VR::LT, "CHANGED"));
+    });
+
+    for error in [
+        reread_pixel_spacing(&path, &meta.source_identity).unwrap_err(),
+        meta.read_functional_groups().unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("DICOM source changed"),
+            "unexpected error: {error}"
+        );
+    }
 }
 
 #[test]
@@ -84,9 +244,8 @@ fn metadata_preflight_rejects_short_file_meta_encoding_for_long_vr() {
         .expect("test DICOM should contain Media Storage SOP Class UID");
 
     for vr in [b"SV", b"UV"] {
-        // A short-form UI header relabelled SV or UV must be rejected: reading
-        // its nonzero reserved bytes as a short length lets the object parser
-        // take the UID's first four bytes as a multi-gigabyte length.
+        // Accepting nonzero reserved bytes as a short length would let the object
+        // parser read the UID's first four bytes as a multi-gigabyte length.
         let mut bytes = original.clone();
         bytes[header_offset + 4..header_offset + 6].copy_from_slice(vr);
         std::fs::write(&path, bytes).unwrap();
@@ -222,7 +381,7 @@ fn shared_functional_group_pixel_spacing_is_mpp_for_start_instance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shared-spacing.dcm");
     let mut options = TestDicomOptions::native(vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
-    options.pixel_spacing = None;
+    options.pixel_spacing = Some("0.001\\0.001");
     options.shared_pixel_spacing = Some("0.0005\\0.00025");
     write_test_dicom(&path, options);
 
@@ -268,18 +427,31 @@ fn required_metadata_helpers_preserve_field_context() {
     assert!(invalid_string.to_string().contains("invalid InvalidString"));
 
     let mut item = InMemDicomObject::new_empty();
-    let missing_nested =
-        required_u32_at_item(&item, missing_tag, "MissingNestedInteger").unwrap_err();
-    assert!(missing_nested
-        .to_string()
-        .contains("missing MissingNestedInteger"));
     item.put(DataElement::new(
         invalid_integer_tag,
         VR::LO,
         "not-an-integer",
     ));
-    let invalid_nested =
-        required_u32_at_item(&item, invalid_integer_tag, "InvalidNestedInteger").unwrap_err();
+    obj.put(DataElement::<InMemDicomObject>::new(
+        tags::OPTICAL_PATH_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![item]),
+    ));
+    let missing_nested = required_u32(
+        &obj,
+        (tags::OPTICAL_PATH_SEQUENCE, 0, missing_tag),
+        "MissingNestedInteger",
+    )
+    .unwrap_err();
+    assert!(missing_nested
+        .to_string()
+        .contains("missing MissingNestedInteger"));
+    let invalid_nested = required_u32(
+        &obj,
+        (tags::OPTICAL_PATH_SEQUENCE, 0, invalid_integer_tag),
+        "InvalidNestedInteger",
+    )
+    .unwrap_err();
     assert!(invalid_nested
         .to_string()
         .contains("invalid InvalidNestedInteger"));
@@ -376,28 +548,7 @@ fn sparse_tile_map_validates_sequence_shape_and_one_based_positions() {
     let wrong_kind = parse_sparse_tile_map(&obj, 2, 2).unwrap_err();
     assert!(wrong_kind.to_string().contains("is not a sequence"));
 
-    let mut position = InMemDicomObject::new_empty();
-    position.put(DataElement::new(
-        tags::COLUMN_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
-        VR::UL,
-        PrimitiveValue::from(3u32),
-    ));
-    position.put(DataElement::new(
-        tags::ROW_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
-        VR::UL,
-        PrimitiveValue::from(1u32),
-    ));
-    let mut frame = InMemDicomObject::new_empty();
-    frame.put(DataElement::<InMemDicomObject>::new(
-        tags::PLANE_POSITION_SLIDE_SEQUENCE,
-        VR::SQ,
-        DataSetSequence::from(vec![position]),
-    ));
-    obj.put(DataElement::<InMemDicomObject>::new(
-        tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
-        VR::SQ,
-        DataSetSequence::from(vec![frame]),
-    ));
+    obj.put(single_frame_position(3, 1));
 
     let map = parse_sparse_tile_map(&obj, 2, 2).expect("valid sparse frame position");
     assert_eq!(map.get(&(1, 0)), Some(&0));

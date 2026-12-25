@@ -187,7 +187,6 @@ fn uncompressed_sentinel_top_left_tile_is_not_blank() {
 #[ignore = "requires WSI_RS_ZEISS_CZI_PATH pointing at Zeiss-5-Uncompressed.czi"]
 fn uncompressed_sentinel_levels_use_direct_composition() {
     let _guard = ZEISS_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let level_composes_before = test_count(Event::ZeissDirectLevelComposes);
     let direct_blits_before = test_count(Event::ZeissDirectUncompressedBlits);
     let path = zeiss_uncompressed_fixture();
     let slide = ZeissSlide::parse(&path).expect("parse Zeiss sentinel");
@@ -200,9 +199,5 @@ fn uncompressed_sentinel_levels_use_direct_composition() {
 
     assert_eq!(image.width, expected.0 as u32);
     assert_eq!(image.height, expected.1 as u32);
-    assert_eq!(
-        test_count(Event::ZeissDirectLevelComposes) - level_composes_before,
-        1
-    );
     assert!(test_count(Event::ZeissDirectUncompressedBlits) > direct_blits_before);
 }

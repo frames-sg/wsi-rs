@@ -199,33 +199,41 @@ fn encoded_codec_records_decode_parameters() {
 
 #[test]
 fn raw_compressed_tile_region_defaults_to_the_encoded_image() {
-    let build = |region: Option<PixelRect>| {
-        let builder = RawCompressedTile::builder(Compression::Jpeg)
+    let builder = || {
+        RawCompressedTile::builder(Compression::Jpeg)
             .dimensions(32, 16)
             .bits_allocated(8)
             .samples_per_pixel(3)
             .photometric_interpretation(EncodedTilePhotometricInterpretation::YbrFull422)
-            .data(vec![1]);
-        match region {
-            Some(region) => builder.tile_region(region).build(),
-            None => builder.build(),
-        }
+            .data(vec![1])
     };
+    let whole = PixelRect::new(0, 0, 32, 16);
+    let part = PixelRect::new(4, 0, 28, 16);
+    let outside = PixelRect::new(4, 0, 29, 16);
 
+    let unlocated = builder().build().unwrap();
+    assert_eq!(unlocated.tile_region(), whole);
     assert_eq!(
-        build(None).unwrap().tile_region(),
-        PixelRect::new(0, 0, 32, 16)
+        builder().tile_region_unless_whole(whole).build(),
+        Ok(unlocated)
     );
+
+    let located = builder().tile_region(part).build().unwrap();
+    assert_eq!(located.tile_region(), part);
     assert_eq!(
-        build(Some(PixelRect::new(4, 0, 28, 16)))
-            .unwrap()
-            .tile_region(),
-        PixelRect::new(4, 0, 28, 16)
+        builder().tile_region_unless_whole(part).build(),
+        Ok(located)
     );
-    assert_eq!(
-        build(Some(PixelRect::new(4, 0, 29, 16))),
-        Err(RawCompressedTileBuildError::InvalidTileRegion)
-    );
+
+    for invalid in [
+        builder().tile_region(outside),
+        builder().tile_region_unless_whole(outside),
+    ] {
+        assert_eq!(
+            invalid.build(),
+            Err(RawCompressedTileBuildError::InvalidTileRegion)
+        );
+    }
 }
 
 #[test]

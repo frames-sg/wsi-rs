@@ -1,12 +1,9 @@
-//! Absolute file ranges of compound-file streams.
+//! Maps compound-file streams to absolute file ranges, which the `cfb` crate
+//! does not expose. Reads only metadata, with bounded checked reads.
 //!
-//! The `cfb` crate reads streams but does not say where their bytes are.
-//! This module reads the compound file's header, DIFAT, FAT, MiniFAT and
-//! directory with bounded, checked reads and maps a range of a stream to the
-//! file ranges that hold it, following MS-CFB the way `cfb` reads it: regular
-//! streams through the FAT chain of whole sectors, streams under 4096 bytes
-//! through the MiniFAT chain of 64-byte sectors inside the root entry's mini
-//! stream. It reads metadata only, never stream contents.
+//! Follows MS-CFB as `cfb` reads it. Streams under 4096 bytes use the MiniFAT
+//! chain of 64-byte sectors inside the root entry's mini stream. Others use
+//! the FAT chain of whole sectors.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -28,39 +25,30 @@ const OBJ_TYPE_STORAGE: u8 = 1;
 const OBJ_TYPE_STREAM: u8 = 2;
 const OBJ_TYPE_ROOT: u8 = 5;
 
-/// A stream's directory record.
 #[derive(Clone, Copy, Debug)]
 struct StreamRecord {
     start_sector: u32,
     len: u64,
 }
 
-/// The compound file's allocation tables and stream directory.
 pub(super) struct CfbSectorMap<'a> {
     file: &'a File,
     file_len: u64,
     sector_len: u64,
     num_sectors: u32,
-    /// Sector numbers of the FAT sectors, in FAT order.
     fat_sectors: Vec<u32>,
-    /// Sector numbers of the MiniFAT sectors, in MiniFAT order.
     minifat_sectors: Vec<u32>,
-    /// Sector numbers of the mini stream, in stream order.
     mini_stream_sectors: Vec<u32>,
     mini_stream_len: u64,
-    /// The directory tree: each reachable entry by its parent entry and
-    /// name, `None` when a storage holds two entries of that name.
+    /// Reachable entries by parent ID and name. `None` marks a duplicate name.
     children: HashMap<(u32, String), Option<u32>>,
-    /// Object type and stream record of each directory entry.
+    /// Object type and record, indexed by entry ID.
     nodes: Vec<(u8, StreamRecord)>,
-    /// One cached table sector: which table and sector, and its entries.
+    /// Last table sector read, as its sector number and entries.
     table_cache: Option<(u32, Vec<u32>)>,
 }
 
 impl<'a> CfbSectorMap<'a> {
-    /// Reads the tables of the compound file open as `file`. The directory may
-    /// list at most `max_directory_entries` entries, and its index may hold
-    /// at most `max_index_bytes`.
     pub(super) fn read(
         file: &'a File,
         file_len: u64,
@@ -115,9 +103,7 @@ impl<'a> CfbSectorMap<'a> {
         Ok(map)
     }
 
-    /// The merged file ranges holding bytes `offset..offset + len` of the
-    /// stream at `path`, after checking that the directory gives the stream
-    /// `expected_len` bytes.
+    /// Adjacent ranges are merged. The directory must list `expected_len` bytes.
     pub(super) fn stream_ranges(
         &mut self,
         path: &str,
@@ -209,10 +195,8 @@ impl<'a> CfbSectorMap<'a> {
         Ok(())
     }
 
-    /// Reads the directory and indexes each entry reachable from the root by
-    /// its parent and name. Returns the root entry, whose chain is the mini
-    /// stream. The index keeps each name once, so deep storage chains cost
-    /// as much as wide ones; entries and names count against `max_bytes`.
+    /// Returns the root entry, whose chain is the mini stream. Keys hold a parent
+    /// ID and name rather than a full path, so nesting depth adds no cost.
     fn read_directory(
         &mut self,
         sectors: &[u32],
@@ -270,7 +254,6 @@ impl<'a> CfbSectorMap<'a> {
             })
             .collect();
         let index_entry = std::mem::size_of::<((u32, String), Option<u32>)>();
-        // Each pending entry is an entry ID and the storage it belongs to.
         let mut pending = Vec::new();
         if root.child != NO_STREAM {
             pending.push((root.child, 0u32));
@@ -300,8 +283,6 @@ impl<'a> CfbSectorMap<'a> {
         Ok(root_record)
     }
 
-    /// The directory record of the stream at `path`, a `/`-joined path from
-    /// the root such as `/Image/Item(0)/Contents`.
     fn stream_record(&self, path: &str) -> Result<StreamRecord, String> {
         let mut id = 0u32;
         let mut components = path.strip_prefix('/').unwrap_or(path).split('/').peekable();
@@ -329,8 +310,7 @@ impl<'a> CfbSectorMap<'a> {
         }
     }
 
-    /// The sectors of the regular chain from `start`: all of them, or the
-    /// first `count`. A whole chain that starts at a free sector is empty.
+    /// `None` reads the whole chain, which is empty if it starts at a free sector.
     fn regular_chain(&mut self, start: u32, count: Option<u64>) -> Result<Vec<u32>, String> {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
@@ -352,7 +332,6 @@ impl<'a> CfbSectorMap<'a> {
         Ok(chain)
     }
 
-    /// The FAT entry of `sector`.
     fn fat_next(&mut self, sector: u32) -> Result<u32, String> {
         let per_sector = self.entries_per_sector();
         let table_sector = *self
@@ -362,7 +341,6 @@ impl<'a> CfbSectorMap<'a> {
         self.table_entry(table_sector, sector as usize % per_sector)
     }
 
-    /// The MiniFAT entry of mini sector `sector`.
     fn minifat_next(&mut self, sector: u32) -> Result<u32, String> {
         let per_sector = self.entries_per_sector();
         let table_sector = *self
@@ -424,7 +402,6 @@ impl<'a> CfbSectorMap<'a> {
     }
 }
 
-/// The fields of a directory entry the stream map uses.
 struct DirEntry {
     name: String,
     obj_type: u8,

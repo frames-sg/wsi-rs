@@ -4,21 +4,14 @@ use super::addressing::TiledIfdTileSpan;
 use super::codecs::inflate_tiff_payload;
 
 impl TiffPixelReader {
-    /// Raw passthrough of a TIFF tile stored with a codec other than JPEG or
-    /// J2K: JPEG XR, LZW, Deflate, Zstandard, uncompressed and other bare
-    /// payloads.
+    /// Raw passthrough for tiles other than JPEG and J2K. JPEG XR and payloads
+    /// [`RawCompressedTile`] fully describes (chunky, native-endian, no predictor
+    /// or YCbCr subsampling) are returned as stored, including edge padding with
+    /// the tile marked by [`RawCompressedTile::tile_region`].
     ///
-    /// JPEG XR tiles, and bare payloads that [`RawCompressedTile`] fully
-    /// describes (no predictor, chunky samples in this machine's byte order,
-    /// YCbCr only without subsampling), are returned exactly as stored, which
-    /// is what assembling the tile's location yields. Both keep the stored
-    /// tile size, padding included; at a clipped edge
-    /// [`RawCompressedTile::tile_region`] marks the tile inside it. Other
-    /// lossless payloads (a predictor, big-endian samples, separate 8-bit RGB
-    /// sample planes) are decoded and returned as `Compression::None` samples
-    /// of the tile: interleaved, 8-bit or native-endian 16-bit. That loses
-    /// nothing because the stored codec is lossless. Subsampled YCbCr
-    /// payloads stay unsupported rather than being color-converted.
+    /// Other lossless payloads become interleaved `Compression::None` samples,
+    /// 8-bit or native-endian 16-bit. Subsampled YCbCr is unsupported rather than
+    /// color-converted.
     pub(in super::super) fn read_tiled_ifd_raw_payload_tile(
         &self,
         req: &TileRequest,
@@ -58,24 +51,9 @@ impl TiffPixelReader {
             }));
         }
 
-        let (tile_idx, width, height) = self.tiled_ifd_tile_index_and_dimensions(req, ifd_id)?;
-        let (offsets, byte_counts) = self.tiled_ifd_offsets_and_byte_counts(ifd_id)?;
         let tile = self
-            .decode_tiled_ifd_tile_index(
-                ifd_id,
-                tile_idx,
-                None,
-                compression,
-                width,
-                height,
-                offsets,
-                byte_counts,
-                BackendRequest::Cpu,
-            )
-            .map_err(|err| match err {
-                WsiError::TileRead { .. } => err,
-                other => WsiError::tile_read(req, other.to_string()),
-            })?;
+            .decode_tiled_ifd_tile_span(ifd_id, span, None, compression)
+            .map_err(|err| err.or_tile_read(req))?;
         uncompressed_raw_tile(&tile)
     }
 
@@ -93,25 +71,17 @@ impl TiffPixelReader {
             .photometric_interpretation(codec.photometric_interpretation())
             .data(data);
         let builder = match unit.tiled {
-            // Report the stored tile: a bare payload has no size of its own,
-            // and a JPEG XR tile is encoded at the full tile size, as
-            // `decode_jpegxr_tile` decodes it.
-            Some(tiled) => {
-                let builder = builder.dimensions(tiled.tile_width, tiled.tile_height);
-                if (span.width, span.height) == (tiled.tile_width, tiled.tile_height) {
-                    builder
-                } else {
-                    builder.tile_region(PixelRect::new(0, 0, span.width, span.height))
-                }
-            }
+            // Bare payloads carry no size, and JPEG XR encodes the full stored tile.
+            Some(tiled) => builder
+                .dimensions(tiled.tile_width, tiled.tile_height)
+                .tile_region_unless_whole(PixelRect::new(0, 0, span.width, span.height)),
             _ => builder.dimensions(span.width, span.height),
         };
         Ok(builder.build()?)
     }
 
-    /// A tile stored as separate 8-bit RGB sample planes: each plane is
-    /// inflated, its horizontal predictor undone, on its own, and the planes
-    /// are interleaved into the tile's exact samples.
+    /// Undoes compression and horizontal prediction per plane before interleaving
+    /// 8-bit RGB samples.
     fn read_planar_raw_tile(
         &self,
         req: &TileRequest,
@@ -195,11 +165,9 @@ impl TiffPixelReader {
             .build()?)
     }
 
-    /// The bytes [`Self::read_tiled_ifd_raw_payload_tile`] holds at once for
-    /// `req`: the stored payload when it is returned as stored, otherwise
-    /// the compressed planes plus the physical decode buffers (a decoded
-    /// stored tile and its sample copy) and the cropped tile and its raw
-    /// copy.
+    /// Peak bytes held by [`Self::read_tiled_ifd_raw_payload_tile`]. Passthrough
+    /// counts the stored payload. Decoded chunky tiles add two physical and two
+    /// cropped buffers, each a tile and its copy.
     pub(in super::super) fn tiled_ifd_raw_payload_bound(
         &self,
         req: &TileRequest,
@@ -256,7 +224,6 @@ impl TiffPixelReader {
     }
 }
 
-/// Codecs whose TIFF payloads the reader decodes without loss.
 pub(in super::super) fn is_lossless_tiff_codec(compression: Compression) -> bool {
     matches!(
         compression,
@@ -268,8 +235,7 @@ pub(in super::super) fn is_lossless_tiff_codec(compression: Compression) -> bool
     )
 }
 
-/// Decoded samples as an uncompressed raw tile: interleaved, 8-bit or
-/// native-endian 16-bit, grayscale, RGB or unsubsampled YCbCr.
+/// Returns interleaved samples in native byte order. YCbCr is unsubsampled.
 pub(in super::super) fn uncompressed_raw_tile(
     tile: &CpuTile,
 ) -> Result<RawCompressedTile, WsiError> {

@@ -1,16 +1,13 @@
+use super::ndpi_core::ndpi_display_rect;
 use super::*;
 
-/// Strips wider than this decode in batches of at most
-/// [`NDPI_DISPLAY_WIDE_STRIP_BATCH`], narrower ones of at most
-/// [`NDPI_DISPLAY_NARROW_STRIP_BATCH`].
 const NDPI_DISPLAY_WIDE_STRIP_WIDTH: u32 = 1024;
 const NDPI_DISPLAY_WIDE_STRIP_BATCH: usize = 4;
 const NDPI_DISPLAY_NARROW_STRIP_BATCH: usize = 8;
 
-/// Wraps the reader so NDPI region batches use the default in-order
-/// [`SlideReader::read_tiles_cpu`] on the composing thread instead of
-/// `TiffPixelReader`'s batched decode, keeping concurrent reads off the shared
-/// pool.
+/// Leaves [`SlideReader::read_tiles_cpu`] at its in-order default so NDPI region
+/// batches decode on the composing thread instead of through `TiffPixelReader`'s
+/// batched decode. This keeps concurrent reads off the shared pool.
 pub(super) struct NdpiRegionReader<'a>(pub(super) &'a TiffPixelReader);
 
 impl SlideReader for NdpiRegionReader<'_> {
@@ -54,8 +51,6 @@ impl TiffPixelReader {
         )
     }
 
-    /// The `tile_w` x `tile_h` pixels at (`src_x`, `src_y`) of a fully
-    /// decoded NDPI level.
     fn crop_ndpi_full_image_tile(
         full_image: &CpuTile,
         req: &TileRequest,
@@ -64,86 +59,39 @@ impl TiffPixelReader {
         tile_w: u32,
         tile_h: u32,
     ) -> Result<CpuTile, WsiError> {
-        let full_w = full_image.width as usize;
-        let channels = full_image.channels as usize;
-        let src_data = full_image
-            .data
-            .as_u8()
-            .ok_or_else(|| WsiError::tile_read(req, "expected U8 data in full decode cache"))?;
-
-        let tile_len = crate::core::limits::checked_product_to_usize(
-            &[u64::from(tile_w), u64::from(tile_h), channels as u64],
-            crate::core::limits::MAX_DECODED_IMAGE_BYTES,
+        checked_product_to_usize(
+            &[u64::from(tile_w), u64::from(tile_h), 3],
+            MAX_DECODED_IMAGE_BYTES,
             "NDPI decoded tile",
         )
         .map_err(|reason| WsiError::tile_read(req, reason))?;
-        let mut tile_data = Vec::with_capacity(tile_len);
-        for y in 0..tile_h {
-            let row_start = ((src_y + y) as usize * full_w + src_x as usize) * channels;
-            let row_end = row_start + tile_w as usize * channels;
-            if row_end > src_data.len() {
-                return Err(WsiError::tile_read(
-                    req,
-                    "decoded image smaller than expected",
-                ));
-            }
-            tile_data.extend_from_slice(&src_data[row_start..row_end]);
-        }
-        if tile_data.len() != tile_len {
-            return Err(WsiError::tile_read(
-                req,
-                "decoded NDPI tile length mismatch",
-            ));
-        }
-
-        Ok(CpuTile {
-            width: tile_w,
-            height: tile_h,
-            channels: full_image.channels,
-            color_space: ColorSpace::Rgb,
-            layout: CpuTileLayout::Interleaved,
-            data: CpuTileData::u8(tile_data),
-        })
+        crop_rgb_interleaved_u8_buffer(full_image, src_x, src_y, tile_w, tile_h)
+            .map_err(|err| err.or_tile_read(req))
     }
 
-    /// Read a tile from an NdpiFullDecode source (full JPEG decode fallback).
-    ///
-    /// Decodes the entire JPEG strip and extracts the requested tile region.
-    /// Caches the decoded image in FullDecodeCache for subsequent tile requests
-    /// from the same level. Oversize images (larger than cache max) are decoded
-    /// per-request without caching.
+    /// The decoded level is cached for later tiles. A level over the cache limit is
+    /// decoded again for every request.
     pub(super) fn read_ndpi_full_decode_tile(
         &self,
         req: &TileRequest,
         ifd_id: IfdId,
-        _jpeg_header: &[u8],
         strip_offset: u64,
         strip_byte_count: u64,
     ) -> Result<CpuTile, WsiError> {
+        let RegularTile {
+            x,
+            y,
+            width,
+            height,
+        } = self.ndpi_virtual_tile(req, "NdpiFullDecode expects WholeLevel tile layout")?;
+        let src_x =
+            u32::try_from(x).map_err(|_| WsiError::tile_read(req, "NDPI tile x exceeds u32"))?;
+        let src_y =
+            u32::try_from(y).map_err(|_| WsiError::tile_read(req, "NDPI tile y exceeds u32"))?;
+
         let full_image =
             self.get_or_decode_ndpi_full_image(req, ifd_id, strip_offset, strip_byte_count)?;
-
-        // Extract the requested tile from the full image
-        let (level_w, level_h, vtw, vth) = self.ndpi_whole_level_geometry(
-            req.scene,
-            req.series,
-            req.level,
-            req.col,
-            req.row,
-            "NdpiFullDecode expects WholeLevel tile layout",
-        )?;
-
-        let (col_u32, row_u32) = validate_tile_coords(req.col, req.row, req.level.get())?;
-        let src_x = col_u32 * vtw;
-        let src_y = row_u32 * vth;
-        let tile_w = vtw.min((level_w as u32).saturating_sub(src_x));
-        let tile_h = vth.min((level_h as u32).saturating_sub(src_y));
-
-        if tile_w == 0 || tile_h == 0 {
-            return Err(WsiError::tile_read(req, "tile has zero dimensions"));
-        }
-
-        Self::crop_ndpi_full_image_tile(full_image.as_ref(), req, src_x, src_y, tile_w, tile_h)
+        Self::crop_ndpi_full_image_tile(full_image.as_ref(), req, src_x, src_y, width, height)
     }
 
     pub(super) fn read_ndpi_full_display_tile(
@@ -154,35 +102,20 @@ impl TiffPixelReader {
         strip_byte_count: u64,
     ) -> Result<CpuTile, WsiError> {
         let tile_req = req.source_tile();
-        let full_image =
-            self.get_or_decode_ndpi_full_image(&tile_req, ifd_id, strip_offset, strip_byte_count)?;
         let (_, _, level) = self
             .layout
             .dataset
             .level(req.scene, req.series, req.level)?;
-        let (level_w, level_h) = (level.dimensions.0 as i64, level.dimensions.1 as i64);
-        let tile_origin_x = req.col.saturating_mul(i64::from(req.tile_width));
-        let tile_origin_y = req.row.saturating_mul(i64::from(req.tile_height));
-        if tile_origin_x < 0
-            || tile_origin_y < 0
-            || tile_origin_x >= level_w
-            || tile_origin_y >= level_h
-        {
-            return Err(WsiError::tile_read(
-                &tile_req,
-                "display tile origin out of bounds",
-            ));
-        }
-
-        let tile_w = req.tile_width.min((level_w - tile_origin_x) as u32);
-        let tile_h = req.tile_height.min((level_h - tile_origin_y) as u32);
+        let rect = ndpi_display_rect(req, level.dimensions)?;
+        let full_image =
+            self.get_or_decode_ndpi_full_image(&tile_req, ifd_id, strip_offset, strip_byte_count)?;
         Self::crop_ndpi_full_image_tile(
             full_image.as_ref(),
             &tile_req,
-            tile_origin_x as u32,
-            tile_origin_y as u32,
-            tile_w,
-            tile_h,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
         )
     }
 }

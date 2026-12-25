@@ -1,7 +1,3 @@
-//! Building blocks shared by the vendor layout interpreters: reading IFD
-//! geometry, ordering and describing pyramid levels, and assembling the
-//! single-scene datasets most vendors produce.
-
 use std::collections::HashMap;
 
 use crate::core::types::{
@@ -31,22 +27,20 @@ pub(super) fn compression_from_tag(val: u32) -> Compression {
     }
 }
 
-/// Pixel area of an image for ordering levels by size. Widened to u128 because
-/// IMAGE_WIDTH and IMAGE_LENGTH can be unbounded BigTIFF LONG8 values.
+/// Uses u128 because BigTIFF LONG8 dimensions can overflow a u64 area.
 pub(super) fn level_area(width: u64, height: u64) -> u128 {
     u128::from(width) * u128::from(height)
 }
 
-/// Downsample of a `level`-sized pyramid level against a `base`-sized level 0:
-/// the mean of its width and height ratios.
 pub(super) fn averaged_downsample(base: (u64, u64), level: (u64, u64)) -> f64 {
     (base.0 as f64 / level.0 as f64 + base.1 as f64 / level.1 as f64) / 2.0
 }
 
-fn single_scene_uint8_pyramid_dataset(
+fn single_scene_pyramid_dataset(
     dataset_id: DatasetId,
     axes: AxesShape,
     levels: Vec<Level>,
+    sample_type: SampleType,
     associated_images: HashMap<String, AssociatedImage>,
     properties: Properties,
 ) -> Dataset {
@@ -54,13 +48,7 @@ fn single_scene_uint8_pyramid_dataset(
         dataset_id,
         vec![Scene::new(
             "s0",
-            vec![Series::new(
-                "ser0",
-                axes,
-                levels,
-                SampleType::Uint8,
-                Vec::new(),
-            )],
+            vec![Series::new("ser0", axes, levels, sample_type, Vec::new())],
         )],
     )
     .with_associated_images(associated_images)
@@ -95,13 +83,10 @@ pub(super) fn regular_tiff_level(
     })
 }
 
-/// Most tiles one irregular-layout level may declare; each becomes a
-/// `TileEntry` in the level's tile map.
+/// Caps the `TileEntry` map built for each irregular level.
 pub(super) const MAX_IRREGULAR_TILES_PER_LEVEL: u64 = 1_000_000;
 
-/// `(tiles_across, tiles_down, tile_count)` of a `width`x`height` image cut
-/// into `tile_width`x`tile_height` tiles. Zero sizes, an overflowing count
-/// and grids above [`MAX_IRREGULAR_TILES_PER_LEVEL`] are errors.
+/// Returns `(tiles_across, tiles_down, tile_count)`.
 pub(super) fn checked_tile_grid(
     vendor: &str,
     width: u64,
@@ -141,28 +126,6 @@ pub(super) struct TiledIfdDescriptor {
     pub(super) jpeg_tables: Option<Vec<u8>>,
 }
 
-pub(super) fn tiled_ifd_descriptor(
-    container: &TiffContainer,
-    ifd_id: IfdId,
-    compression: Compression,
-) -> Result<TiledIfdDescriptor, TiffParseError> {
-    Ok(TiledIfdDescriptor {
-        ifd_id,
-        width: container.get_u64(ifd_id, tags::IMAGE_WIDTH)?,
-        height: container.get_u64(ifd_id, tags::IMAGE_LENGTH)?,
-        tile_width: container.get_u32(ifd_id, tags::TILE_WIDTH)?,
-        tile_height: container.get_u32(ifd_id, tags::TILE_LENGTH)?,
-        compression,
-        jpeg_tables: container
-            .get_bytes(ifd_id, tags::JPEG_TABLES)
-            .ok()
-            .map(<[u8]>::to_vec),
-    })
-}
-
-/// Channel count of an associated image from its SamplesPerPixel tag, 3 when
-/// the tag is absent. Values outside 1..=65535 clamp to that range rather
-/// than wrapping into `u16`.
 pub(super) fn associated_channels(container: &TiffContainer, ifd_id: IfdId) -> u16 {
     let samples = container
         .get_u32(ifd_id, tags::SAMPLES_PER_PIXEL)
@@ -171,8 +134,9 @@ pub(super) fn associated_channels(container: &TiffContainer, ifd_id: IfdId) -> u
     u16::try_from(samples).unwrap_or(u16::MAX)
 }
 
-/// Rejects compressions the TIFF pixel reader cannot decode, for vendors
-/// that validate them up front.
+/// Rejects compressions the stripped associated-image reader cannot decode. Argos
+/// and Huron tiles are held to the same list, although the tiled reader also decodes
+/// JPEG XR.
 pub(super) fn ensure_supported_compression(
     vendor: &str,
     compression: Compression,
@@ -192,7 +156,6 @@ pub(super) fn ensure_supported_compression(
     }
 }
 
-/// `base`, or the first of `base-1`, `base-2`, ... not yet in `existing`.
 pub(super) fn unique_associated_name(
     existing: &HashMap<String, AssociatedImage>,
     base: &str,
@@ -206,39 +169,16 @@ pub(super) fn unique_associated_name(
         .unwrap_or_else(|| unreachable!("unbounded suffix search must eventually return"))
 }
 
-pub(super) fn stripped_tile_source(
-    container: &TiffContainer,
-    ifd_id: IfdId,
-    compression: Compression,
-) -> Result<TileSource, TiffParseError> {
-    Ok(TileSource::Stripped {
-        ifd_id,
-        jpeg_tables: container
-            .get_bytes(ifd_id, tags::JPEG_TABLES)
-            .ok()
-            .map(<[u8]>::to_vec),
-        compression,
-        strip_offsets: container
-            .get_u64_array(ifd_id, tags::STRIP_OFFSETS)?
-            .to_vec(),
-        strip_byte_counts: container
-            .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)?
-            .to_vec(),
-    })
-}
-
 /// How a vendor turns XResolution/YResolution into `openslide.mpp-*`.
 #[derive(Clone, Copy)]
 pub(super) struct ResolutionStyle {
-    /// ResolutionUnit assumed when the tag is absent: 3 is centimeters, any
-    /// other value inches.
+    /// ResolutionUnit when the tag is absent, 3 for centimeters, otherwise inches.
     pub(super) default_unit: u32,
     /// Fixed decimal places, or `None` for the shortest exact form.
     pub(super) decimals: Option<usize>,
 }
 
 impl ResolutionStyle {
-    /// Inch default and full precision.
     pub(super) const INCH_FULL_PRECISION: Self = Self {
         default_unit: 2,
         decimals: None,
@@ -274,13 +214,10 @@ pub(super) fn add_tiff_resolution_properties(
     }
 }
 
-/// A single-scene, single-series 8-bit pyramid, ready to become a
-/// `DatasetLayout` once its identity is hashed and its ICC profile attached.
 pub(super) struct SingleSceneTiffLayout<'a, I> {
     pub(super) lowest_resolution_ifd: IfdId,
     pub(super) property_ifd: IfdId,
-    /// Vendor strings hashed into the dataset identity after the TIFF
-    /// string properties.
+    /// Vendor strings hashed after the TIFF string properties.
     pub(super) identity_extra_strings: &'a [&'a str],
     pub(super) axes: AxesShape,
     pub(super) levels: Vec<Level>,
@@ -296,9 +233,17 @@ impl<I> SingleSceneTiffLayout<'_, I>
 where
     I: IntoIterator<Item = IfdId>,
 {
-    /// Hashes the dataset identity, records `openslide.quickhash-1` when the
-    /// lowest level is small enough to hash, and attaches the ICC profile.
+    /// [`Self::finish_with_sample_type`] for vendors whose tiles decode to 8 bits.
     pub(super) fn finish(self, container: &TiffContainer) -> Result<DatasetLayout, TiffParseError> {
+        self.finish_with_sample_type(container, SampleType::Uint8)
+    }
+
+    /// Omits `openslide.quickhash-1` when the lowest level is too large to hash.
+    pub(super) fn finish_with_sample_type(
+        self,
+        container: &TiffContainer,
+        sample_type: SampleType,
+    ) -> Result<DatasetLayout, TiffParseError> {
         let identity = compute_tiff_dataset_identity_with_extra_strings(
             container,
             self.lowest_resolution_ifd,
@@ -309,10 +254,11 @@ where
         if let Some(quickhash1) = identity.quickhash1.as_deref() {
             properties.insert("openslide.quickhash-1", quickhash1);
         }
-        let mut dataset = single_scene_uint8_pyramid_dataset(
+        let mut dataset = single_scene_pyramid_dataset(
             identity.dataset_id,
             self.axes,
             self.levels,
+            sample_type,
             self.associated_images,
             properties,
         );

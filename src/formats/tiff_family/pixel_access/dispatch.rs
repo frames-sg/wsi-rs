@@ -1,9 +1,9 @@
+use super::ndpi_core::NdpiJpegSource;
 use super::ndpi_tiles::NdpiRestartTile;
 use super::stripped_level::StrippedLevelSource;
 use super::*;
 
 impl TiffPixelReader {
-    /// Look up the TileSource for a given tile request.
     pub(super) fn tile_source_for(&self, req: &TileRequest) -> Result<&TileSource, WsiError> {
         self.layout
             .tile_sources
@@ -24,60 +24,14 @@ impl TiffPixelReader {
             })
     }
 
-    pub(super) fn read_tiles_cpu_with_backend(
-        &self,
-        reqs: &[TileRequest],
-        backend: BackendRequest,
-    ) -> Result<Vec<CpuTile>, WsiError> {
-        if reqs.len() < 2 {
-            return self.read_unique_tiles_cpu_with_backend(reqs, backend);
-        }
-
-        let mut first_slots = HashMap::with_capacity(reqs.len());
-        let mut unique_indices = Vec::with_capacity(reqs.len());
-        let mut output_slots = Vec::with_capacity(reqs.len());
-        for (index, req) in reqs.iter().enumerate() {
-            let key = (
-                req.scene, req.series, req.level, req.plane, req.col, req.row,
-            );
-            let slot = *first_slots.entry(key).or_insert_with(|| {
-                let slot = unique_indices.len();
-                unique_indices.push(index);
-                slot
-            });
-            output_slots.push(slot);
-        }
-        if unique_indices.len() == reqs.len() {
-            return self.read_unique_tiles_cpu_with_backend(reqs, backend);
-        }
-
-        let unique_requests: Vec<_> = unique_indices
-            .into_iter()
-            .map(|index| reqs[index].clone())
-            .collect();
-        let tiles = crate::core::batch::expect_exact_count(
-            self.read_unique_tiles_cpu_with_backend(&unique_requests, backend)?,
-            unique_requests.len(),
-            "TIFF unique CPU tile batch",
-        )?;
-        Ok(output_slots
-            .into_iter()
-            .map(|slot| tiles[slot].clone())
-            .collect())
-    }
-
-    fn read_unique_tiles_cpu_with_backend(
-        &self,
-        reqs: &[TileRequest],
-        backend: BackendRequest,
-    ) -> Result<Vec<CpuTile>, WsiError> {
+    fn read_unique_tiles_cpu(&self, reqs: &[TileRequest]) -> Result<Vec<CpuTile>, WsiError> {
         if reqs.is_empty() {
             return Ok(Vec::new());
         }
 
         let first_source = self.tile_source_for(&reqs[0])?;
         if matches!(first_source, TileSource::TiledIfdSubtiles { .. }) {
-            return self.read_tiled_ifd_subtiles_grouped(reqs, backend);
+            return self.read_tiled_ifd_subtiles_grouped(reqs);
         }
         if matches!(
             first_source,
@@ -87,37 +41,14 @@ impl TiffPixelReader {
             }
         ) {
             if self.tiled_ifd_batch_compression(reqs)? == Some(Compression::Jpeg) {
-                return self.decode_tiled_ifd_jpeg_batch(reqs, backend);
+                return self.decode_tiled_ifd_jpeg_batch(reqs);
             }
-            if let Some(tiles) = self.decode_tiled_ifd_mixed_batch(reqs, backend)? {
+            if let Some(tiles) = self.decode_tiled_ifd_mixed_batch(reqs)? {
                 return Ok(tiles);
             }
         }
 
-        reqs.iter()
-            .map(|req| self.read_tile_cpu_with_backend_request(req, backend))
-            .collect()
-    }
-
-    pub(super) fn read_tile_cpu_with_backend_request(
-        &self,
-        req: &TileRequest,
-        backend: BackendRequest,
-    ) -> Result<CpuTile, WsiError> {
-        match self.tile_source_for(req)? {
-            TileSource::TiledIfd {
-                ifd_id,
-                jpeg_tables,
-                compression,
-            } => self.read_tiled_ifd_tile(
-                req,
-                *ifd_id,
-                jpeg_tables.as_deref(),
-                *compression,
-                backend,
-            ),
-            _ => self.read_tile_cpu(req),
-        }
+        reqs.iter().map(|req| self.read_tile_cpu(req)).collect()
     }
 }
 
@@ -216,17 +147,10 @@ impl SlideReader for TiffPixelReader {
         }
     }
 
-    /// Stored TIFF tiles (JPEG, J2K, JPEG XR and self-describing bare
-    /// payloads) and NDPI restart intervals come back as stored, framed the
-    /// way their [`TileLocation`] assembles. Tiles cut from a larger stored
-    /// JPEG (Ventana subtiles, JPEG strips, NDPI whole-level JPEGs) are
-    /// lossless coefficient-domain crops; one whose crop does not fit
-    /// [`crate::SlideLimits::lossless_crop_bytes`] is that whole stored JPEG,
-    /// with [`RawCompressedTile::tile_region`] locating the tile, unless it
-    /// spans several strips. Tiles of other lossless payloads
-    /// (strips, predictors, big-endian samples) are their exact samples as
-    /// `Compression::None`, which loses nothing because the stored codec is
-    /// lossless. Synthetic levels store no tiles and stay unsupported.
+    /// Tiles that pass through as stored and NDPI restart intervals return the
+    /// bytes their [`TileLocation`] assembles. Tiles inside larger JPEGs follow
+    /// [`Self::lossless_jpeg_raw_tile`]. Other lossless payloads become
+    /// `Compression::None` samples.
     fn read_raw_compressed_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
         match self.tile_source_for(req)? {
             TileSource::TiledIfd {
@@ -247,24 +171,23 @@ impl SlideReader for TiffPixelReader {
             TileSource::NdpiJpeg {
                 ifd_id,
                 jpeg_header,
-                mcu_starts_tag,
                 tiles_across,
                 tiles_down,
                 restart_interval,
                 strip_offset,
                 strip_byte_count,
-                ..
             } => self
                 .read_ndpi_raw_jpeg_tile(
                     req,
-                    *ifd_id,
-                    jpeg_header,
-                    *mcu_starts_tag,
-                    *tiles_across,
-                    *tiles_down,
-                    *restart_interval,
-                    *strip_offset,
-                    *strip_byte_count,
+                    NdpiJpegSource {
+                        ifd_id: *ifd_id,
+                        jpeg_header,
+                        tiles_across: *tiles_across,
+                        tiles_down: *tiles_down,
+                        restart_interval: *restart_interval,
+                        strip_offset: *strip_offset,
+                        strip_byte_count: *strip_byte_count,
+                    },
                 )
                 .or_else(|restart_err| {
                     // Tiles no restart interval serves are cropped from the
@@ -351,7 +274,6 @@ impl SlideReader for TiffPixelReader {
             TileSource::NdpiJpeg {
                 ifd_id,
                 jpeg_header,
-                mcu_starts_tag,
                 tiles_across,
                 tiles_down,
                 restart_interval,
@@ -359,14 +281,15 @@ impl SlideReader for TiffPixelReader {
                 strip_byte_count,
             } => self.read_ndpi_raw_compressed_display_tile(
                 req,
-                *ifd_id,
-                jpeg_header,
-                *mcu_starts_tag,
-                *tiles_across,
-                *tiles_down,
-                *restart_interval,
-                *strip_offset,
-                *strip_byte_count,
+                NdpiJpegSource {
+                    ifd_id: *ifd_id,
+                    jpeg_header,
+                    tiles_across: *tiles_across,
+                    tiles_down: *tiles_down,
+                    restart_interval: *restart_interval,
+                    strip_offset: *strip_offset,
+                    strip_byte_count: *strip_byte_count,
+                },
             ),
             TileSource::NdpiFullDecode { .. } => Err(WsiError::Unsupported {
                 reason: "NDPI JPEG retile is not available for whole-level full-decode JPEG sources"
@@ -387,17 +310,12 @@ impl SlideReader for TiffPixelReader {
     }
 
     fn use_display_tile_cache(&self, req: &TileViewRequest) -> bool {
-        let tile_req = req.source_tile();
-        match self.tile_source_for(&tile_req) {
-            Ok(
-                TileSource::NdpiJpeg { .. }
+        !matches!(
+            self.tile_source_for(&req.source_tile()),
+            Ok(TileSource::NdpiJpeg { .. }
                 | TileSource::NdpiFullDecode { .. }
-                | TileSource::SyntheticDownsample { .. },
-            ) => false,
-            Ok(TileSource::TiledIfd { .. }) => true,
-            Ok(_) => true,
-            Err(_) => true,
-        }
+                | TileSource::SyntheticDownsample { .. })
+        )
     }
 
     fn read_region_fastpath(
@@ -410,23 +328,20 @@ impl SlideReader for TiffPixelReader {
             .layout
             .dataset
             .find_level(req.scene, req.series, req.level)?;
-        if !matches!(level.tile_layout, TileLayout::WholeLevel { .. }) {
+        let TileLayout::WholeLevel {
+            virtual_tile_width,
+            virtual_tile_height,
+            ..
+        } = level.tile_layout
+        else {
             return None;
-        }
+        };
         let source = self
             .layout
             .tile_sources
             .get(&TileSourceKey::from(&req.tile_at(0, 0)))?;
         match source {
             TileSource::NdpiJpeg { .. } => {
-                let TileLayout::WholeLevel {
-                    virtual_tile_width,
-                    virtual_tile_height,
-                    ..
-                } = level.tile_layout
-                else {
-                    return None;
-                };
                 // Resolve cached strips on the caller; an incomplete region
                 // composes and decodes on one pool worker.
                 self.read_ndpi_region(ctx, req, (virtual_tile_width, virtual_tile_height))
@@ -451,7 +366,6 @@ impl SlideReader for TiffPixelReader {
             TileSource::NdpiJpeg {
                 ifd_id,
                 jpeg_header,
-                mcu_starts_tag,
                 tiles_across,
                 tiles_down,
                 restart_interval,
@@ -459,49 +373,37 @@ impl SlideReader for TiffPixelReader {
                 strip_byte_count,
             } => match self.read_ndpi_restart_tile(
                 req,
-                *ifd_id,
-                jpeg_header,
-                *mcu_starts_tag,
-                *tiles_across,
-                *tiles_down,
-                *restart_interval,
-                *strip_offset,
-                *strip_byte_count,
+                NdpiJpegSource {
+                    ifd_id: *ifd_id,
+                    jpeg_header,
+                    tiles_across: *tiles_across,
+                    tiles_down: *tiles_down,
+                    restart_interval: *restart_interval,
+                    strip_offset: *strip_offset,
+                    strip_byte_count: *strip_byte_count,
+                },
             )? {
                 NdpiRestartTile::Decoded(tile) => Ok(tile),
-                NdpiRestartTile::NeedsFullDecode => self.read_ndpi_full_decode_tile(
-                    req,
-                    *ifd_id,
-                    jpeg_header,
-                    *strip_offset,
-                    *strip_byte_count,
-                ),
+                NdpiRestartTile::NeedsFullDecode => {
+                    self.read_ndpi_full_decode_tile(req, *ifd_id, *strip_offset, *strip_byte_count)
+                }
             },
             TileSource::NdpiFullDecode {
                 ifd_id,
-                jpeg_header,
                 strip_offset,
                 strip_byte_count,
-            } => self.read_ndpi_full_decode_tile(
-                req,
-                *ifd_id,
-                jpeg_header,
-                *strip_offset,
-                *strip_byte_count,
-            ),
+                ..
+            } => self.read_ndpi_full_decode_tile(req, *ifd_id, *strip_offset, *strip_byte_count),
             TileSource::TiledIfd {
                 ifd_id,
                 jpeg_tables,
                 compression,
-            } => self.read_tiled_ifd_tile(
-                req,
-                *ifd_id,
-                jpeg_tables.as_deref(),
-                *compression,
-                BackendRequest::Auto,
-            ),
+            } => self.read_tiled_ifd_tile(req, *ifd_id, jpeg_tables.as_deref(), *compression),
             TileSource::SyntheticDownsample { base_level, factor } => {
-                validate_tile_coords(req.col, req.row, req.level.get())?;
+                // Display reads zero-fill negative origins, but native tiles have none.
+                if req.col < 0 || req.row < 0 {
+                    return Err(WsiError::tile_read(req, "negative tile coordinates"));
+                }
                 let (_, _, level) = self
                     .layout
                     .dataset
@@ -571,7 +473,41 @@ impl SlideReader for TiffPixelReader {
     }
 
     fn read_tiles_cpu(&self, reqs: &[TileRequest]) -> Result<Vec<CpuTile>, WsiError> {
-        self.read_tiles_cpu_with_backend(reqs, BackendRequest::Cpu)
+        if reqs.len() < 2 {
+            return self.read_unique_tiles_cpu(reqs);
+        }
+
+        let mut first_slots = HashMap::with_capacity(reqs.len());
+        let mut unique_indices = Vec::with_capacity(reqs.len());
+        let mut output_slots = Vec::with_capacity(reqs.len());
+        for (index, req) in reqs.iter().enumerate() {
+            let key = (
+                req.scene, req.series, req.level, req.plane, req.col, req.row,
+            );
+            let slot = *first_slots.entry(key).or_insert_with(|| {
+                let slot = unique_indices.len();
+                unique_indices.push(index);
+                slot
+            });
+            output_slots.push(slot);
+        }
+        if unique_indices.len() == reqs.len() {
+            return self.read_unique_tiles_cpu(reqs);
+        }
+
+        let unique_requests: Vec<_> = unique_indices
+            .into_iter()
+            .map(|index| reqs[index].clone())
+            .collect();
+        let tiles = crate::core::batch::expect_exact_count(
+            self.read_unique_tiles_cpu(&unique_requests)?,
+            unique_requests.len(),
+            "TIFF unique CPU tile batch",
+        )?;
+        Ok(output_slots
+            .into_iter()
+            .map(|slot| tiles[slot].clone())
+            .collect())
     }
 
     #[cfg(feature = "metal")]
@@ -604,21 +540,22 @@ impl SlideReader for TiffPixelReader {
             TileSource::NdpiJpeg {
                 ifd_id,
                 jpeg_header,
-                mcu_starts_tag,
                 tiles_across,
                 tiles_down,
+                restart_interval,
                 strip_offset,
                 strip_byte_count,
-                ..
             } => self.read_ndpi_display_tile(
                 req,
-                *ifd_id,
-                jpeg_header,
-                *mcu_starts_tag,
-                *tiles_across,
-                *tiles_down,
-                *strip_offset,
-                *strip_byte_count,
+                NdpiJpegSource {
+                    ifd_id: *ifd_id,
+                    jpeg_header,
+                    tiles_across: *tiles_across,
+                    tiles_down: *tiles_down,
+                    restart_interval: *restart_interval,
+                    strip_offset: *strip_offset,
+                    strip_byte_count: *strip_byte_count,
+                },
             ),
             TileSource::NdpiFullDecode {
                 ifd_id,
@@ -639,6 +576,15 @@ impl SlideReader for TiffPixelReader {
             .associated_sources
             .get(name)
             .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
+        // External JPEGs decode without a dataset entry.
+        let image_dimensions = || {
+            self.layout
+                .dataset
+                .associated_images
+                .get(name)
+                .map(|image| image.dimensions)
+                .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))
+        };
 
         match source {
             TileSource::Stripped {
@@ -648,31 +594,21 @@ impl SlideReader for TiffPixelReader {
                 strip_offsets,
                 strip_byte_counts,
             } => {
-                let info = self
-                    .layout
-                    .dataset
-                    .associated_images
-                    .get(name)
-                    .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
+                let (width, height) = image_dimensions()?;
 
                 match compression {
                     Compression::Jpeg => self.read_stripped_jpeg_image(
                         name,
                         *ifd_id,
                         jpeg_tables.as_deref(),
-                        info.dimensions,
+                        (width, height),
                         strip_offsets,
                         strip_byte_counts,
                     ),
                     Compression::None => {
                         let data =
                             self.read_stripped_data(name, strip_offsets, strip_byte_counts)?;
-                        self.decode_uncompressed_tile(
-                            *ifd_id,
-                            &data,
-                            info.dimensions.0,
-                            info.dimensions.1,
-                        )
+                        self.decode_uncompressed_tile(*ifd_id, &data, width, height)
                     }
                     Compression::Lzw
                     | Compression::Deflate
@@ -682,37 +618,21 @@ impl SlideReader for TiffPixelReader {
                             name,
                             *ifd_id,
                             *compression,
-                            info.dimensions,
+                            (width, height),
                             strip_offsets,
                             strip_byte_counts,
                         )?;
-                        self.decode_uncompressed_tile(
-                            *ifd_id,
-                            &decoded,
-                            info.dimensions.0,
-                            info.dimensions.1,
-                        )
+                        self.decode_uncompressed_tile(*ifd_id, &decoded, width, height)
                     }
-                    Compression::Jp2kRgb => {
+                    Compression::Jp2kRgb | Compression::Jp2kYcbcr => {
                         let data =
                             self.read_stripped_data(name, strip_offsets, strip_byte_counts)?;
                         decode_one_jp2k(Jp2kDecodeJob {
                             data: Cow::Borrowed(&data),
-                            expected_width: info.dimensions.0,
-                            expected_height: info.dimensions.1,
-                            rgb_color_space: true,
-                            backend: BackendRequest::Auto,
-                        })
-                    }
-                    Compression::Jp2kYcbcr => {
-                        let data =
-                            self.read_stripped_data(name, strip_offsets, strip_byte_counts)?;
-                        decode_one_jp2k(Jp2kDecodeJob {
-                            data: Cow::Borrowed(&data),
-                            expected_width: info.dimensions.0,
-                            expected_height: info.dimensions.1,
-                            rgb_color_space: false,
-                            backend: BackendRequest::Auto,
+                            expected_width: width,
+                            expected_height: height,
+                            rgb_color_space: *compression == Compression::Jp2kRgb,
+                            backend: BackendRequest::Cpu,
                         })
                     }
                     other => Err(WsiError::UnsupportedFormat(format!(
@@ -726,40 +646,24 @@ impl SlideReader for TiffPixelReader {
                 strip_offset,
                 strip_byte_count,
                 ..
-            } => {
-                let info = self
-                    .layout
-                    .dataset
-                    .associated_images
-                    .get(name)
-                    .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
-                self.decode_ndpi_full_jpeg(
-                    *ifd_id,
-                    *strip_offset,
-                    *strip_byte_count,
-                    J2kDownscale::None,
-                    Some(info.dimensions),
-                )
-            }
+            } => self.decode_ndpi_full_jpeg(
+                *ifd_id,
+                *strip_offset,
+                *strip_byte_count,
+                J2kDownscale::None,
+                Some(image_dimensions()?),
+            ),
             TileSource::TiledIfd {
                 ifd_id,
                 jpeg_tables,
                 compression,
-            } => {
-                let info = self
-                    .layout
-                    .dataset
-                    .associated_images
-                    .get(name)
-                    .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
-                self.read_tiled_associated_image(
-                    name,
-                    *ifd_id,
-                    jpeg_tables.as_deref(),
-                    *compression,
-                    info.dimensions,
-                )
-            }
+            } => self.read_tiled_associated_image(
+                name,
+                *ifd_id,
+                jpeg_tables.as_deref(),
+                *compression,
+                image_dimensions()?,
+            ),
             TileSource::ExternalJpeg { path } => {
                 let data = read_file_bounded(
                     path,
@@ -782,7 +686,6 @@ impl SlideReader for TiffPixelReader {
                     expected_height: 0,
                     color_transform: J2kColorTransform::Auto,
                     force_dimensions: false,
-                    requested_size: None,
                 })
             }
             _ => Err(WsiError::UnsupportedFormat(format!(

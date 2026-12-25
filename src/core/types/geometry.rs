@@ -1,7 +1,5 @@
 use super::*;
 
-// ── Tile layout ────────────────────────────────────────────────────
-
 /// How tiles are organized at a given level.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -33,29 +31,43 @@ pub enum TileLayout {
     },
 }
 
-fn floor_div_i128(numerator: i128, denominator: i128) -> i128 {
-    debug_assert!(denominator > 0);
-    if numerator >= 0 {
-        numerator / denominator
-    } else {
-        -((-numerator + denominator - 1) / denominator)
-    }
-}
-
-fn ceil_div_i128(numerator: i128, denominator: i128) -> i128 {
-    debug_assert!(denominator > 0);
-    if numerator >= 0 {
-        (numerator + denominator - 1) / denominator
-    } else {
-        numerator / denominator
-    }
-}
-
 fn i64_exclusive_tile_bound(count: u64) -> i128 {
     i128::from(count).min(i128::from(i64::MAX) + 1)
 }
 
-/// Tile size and tile counts of a layout whose tiles are grid cells.
+/// The level region a display tile covers, clipped to the right and bottom edges.
+///
+/// A tile starting left of or above the level keeps its negative origin. `None`
+/// means the origin lies at or past an edge, or is too large for an `i64`.
+pub(crate) fn clipped_display_region(
+    req: &TileViewRequest,
+    level_dimensions: (u64, u64),
+) -> Option<RegionRequest> {
+    let (x, width) = clip_display_axis(req.col, req.tile_width, level_dimensions.0)?;
+    let (y, height) = clip_display_axis(req.row, req.tile_height, level_dimensions.1)?;
+    Some(RegionRequest {
+        scene: req.scene,
+        series: req.series,
+        level: req.level,
+        plane: req.plane,
+        origin_px: (x, y),
+        size_px: (width, height),
+    })
+}
+
+fn clip_display_axis(index: i64, tile_extent: u32, level_extent: u64) -> Option<(i64, u32)> {
+    let origin = i128::from(index) * i128::from(tile_extent);
+    let to_edge = i128::from(level_extent) - origin;
+    if to_edge <= 0 {
+        return None;
+    }
+    // No tile starting below `i64::MIN` reaches the level, so saturating there
+    // changes no pixels.
+    let origin = i64::try_from(origin.max(i128::from(i64::MIN))).ok()?;
+    let extent = u32::try_from(to_edge).map_or(tile_extent, |edge| edge.min(tile_extent));
+    Some((origin, extent))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TileGrid {
     pub(crate) tile_width: u32,
@@ -76,10 +88,10 @@ fn grid_tiles_for_region(grid: TileGrid, x: i64, y: i64, width: u32, height: u32
     let region_y = i128::from(y);
     let region_x2 = region_x + i128::from(width);
     let region_y2 = region_y + i128::from(height);
-    let start_col = floor_div_i128(region_x, tile_width).clamp(0, max_col);
-    let start_row = floor_div_i128(region_y, tile_height).clamp(0, max_row);
-    let end_col = ceil_div_i128(region_x2, tile_width).clamp(0, max_col);
-    let end_row = ceil_div_i128(region_y2, tile_height).clamp(0, max_row);
+    let start_col = region_x.div_euclid(tile_width).clamp(0, max_col);
+    let start_row = region_y.div_euclid(tile_height).clamp(0, max_row);
+    let end_col = ((region_x2 - 1).div_euclid(tile_width) + 1).clamp(0, max_col);
+    let end_row = ((region_y2 - 1).div_euclid(tile_height) + 1).clamp(0, max_row);
 
     let mut hits = Vec::new();
     for row in start_row..end_row {
@@ -140,10 +152,9 @@ fn fractional_grid_tiles_for_region(
     let mut hits = Vec::new();
     for row in (start_row.min(tiles_down)..end_row.min(tiles_down)).rev() {
         for col in (start_col.min(tiles_across)..end_col.min(tiles_across)).rev() {
-            // Preserve OpenSlide's operation order: its grid first computes
-            // the offset within the starting tile, then advances relative to
-            // that tile. The mathematically equivalent `col * width - x`
-            // can cross a 16.16 rounding boundary after floating cancellation.
+            // Keep OpenSlide's operation order, which advances from the offset within
+            // the starting tile. The equivalent `col * width - x` can cross a 16.16
+            // rounding boundary after floating cancellation.
             let dest_x_f64 = (col - start_col) as f64 * tile_width - offset_x;
             let dest_y_f64 = (row - start_row) as f64 * tile_height - offset_y;
             let (Ok(col), Ok(row)) = (i64::try_from(col), i64::try_from(row)) else {
@@ -193,12 +204,10 @@ fn irregular_tiles_for_fractional_region(
         return Vec::new();
     }
 
-    // Mirror OpenSlide's tilemap grid exactly: it truncates the starting tile,
-    // keeps the offset within it, widens the range by the extra tiles after
-    // shifting the Cairo origin by the left/top extras, and paints from the
-    // bottom-right tile back to the top-left. Under SATURATE the first painter
-    // owns an overlap, so both the order and the translation arithmetic decide
-    // which overlapping tile supplies each pixel.
+    // Mirror OpenSlide's tilemap order and translation arithmetic exactly. Under
+    // SATURATE the first painter owns an overlap, so both decide which tile
+    // supplies each pixel. The start tile truncates toward zero and painting runs
+    // from bottom-right to top-left.
     let (extra_top, extra_bottom, extra_left, extra_right) = extra_tiles;
     let region_x2 = x + f64::from(width);
     let region_y2 = y + f64::from(height);
@@ -260,16 +269,15 @@ pub struct TileHit {
     /// Floating-point placement used by irregular tilemaps.
     pub dest_x_f64: f64,
     pub dest_y_f64: f64,
-    /// Cairo's fixed-point raster position for regular fractional grids.
+    /// Cairo's fixed-point raster position. `None` for whole-pixel grid requests.
     pub(crate) cairo_fixed_dest: Option<(f64, f64)>,
     /// The reference paints an RGB24 source, permitting opaque-clip reduction.
     pub(crate) cairo_rgb24: bool,
 }
 
 impl TileLayout {
-    /// The grid of a regular layout, or the virtual grid a whole-level layout
-    /// is read through. `None` for an irregular layout, whose tiles are map
-    /// entries, and for a whole-level layout with a zero virtual tile size.
+    /// Regular or virtual tile grid. `None` for irregular layouts and for
+    /// whole-level layouts with a zero virtual tile size.
     pub(crate) fn grid(&self) -> Option<TileGrid> {
         match *self {
             TileLayout::Regular {

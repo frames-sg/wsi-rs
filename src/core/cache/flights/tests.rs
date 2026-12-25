@@ -98,12 +98,14 @@ fn a_settled_claim_is_ready_waits_for_its_producer_or_comes_back_for_decoding() 
         panic!("a cold tile has to be decoded");
     };
     assert!(matches!(claim, TileClaim::Producer(_)));
+    assert!(claim.needs_decode());
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
         let cache = &cache;
         let waiter = scope.spawn(move || {
             let claim = cache.claim_miss(&key(0));
             assert!(matches!(claim, TileClaim::Waiter(_)));
+            assert!(!claim.needs_decode());
             tx.send(()).unwrap();
             claim.settle().ok()
         });
@@ -113,17 +115,19 @@ fn a_settled_claim_is_ready_waits_for_its_producer_or_comes_back_for_decoding() 
         assert!(Arc::ptr_eq(&tile, &waited));
     });
 
-    // A claim that nobody waits on comes back too, and completing it does nothing.
     let owner = producer(&cache, &key(1));
     let Err(claim) = cache.claim_miss(&key(1)).settle() else {
         panic!("the owner's second claim has to be decoded");
     };
     assert!(matches!(claim, TileClaim::Uncoalesced));
+    assert!(claim.needs_decode());
     claim.complete(&tile);
     drop(owner);
 
     cache.put(key(2), tile.clone());
-    let Ok(ready) = cache.claim_miss(&key(2)).settle() else {
+    let claim = cache.claim_miss(&key(2));
+    assert!(!claim.needs_decode());
+    let Ok(ready) = claim.settle() else {
         panic!("a cached tile needs no decode");
     };
     assert!(Arc::ptr_eq(&tile, &ready));

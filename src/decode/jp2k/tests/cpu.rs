@@ -64,7 +64,7 @@ fn fixtures_preserve_exact_pixels_and_independent_reference_compatibility() {
             baseline.unwrap_or(reference.as_raw()),
             "{name}: decoded bytes changed"
         );
-        // Retain the independent decoder check for YCbCr rounding differences.
+        // Independent decoders can round YCbCr differently, so this check has a tolerance.
         assert_sample_buffer_matches_rgb_fixture(&decoded, &reference);
     }
 }
@@ -115,8 +115,6 @@ fn codec_supported_multitile_codestream_is_read_without_a_second_codec_policy() 
     assert_eq!(decoded.data.as_u8(), Some(pixels.as_slice()));
 }
 
-/// Raw codestream reads size the codec's batch from the pool that invoked
-/// them, not from the machine's core count.
 #[test]
 fn raw_codestream_batches_take_their_worker_count_from_the_invoking_pool() {
     let pool = rayon::ThreadPoolBuilder::new()

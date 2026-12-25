@@ -1,4 +1,5 @@
 use super::*;
+use j2k_jpeg::Downscale as J2kDownscale;
 
 #[test]
 fn region_decode_matches_full_decode_for_unaligned_color_and_grayscale_windows() {
@@ -59,7 +60,7 @@ fn region_decode_matches_full_decode_for_unaligned_color_and_grayscale_windows()
 }
 
 #[test]
-fn repeated_color_overrides_match_explicit_codec_decodes() {
+fn repeated_color_overrides_match_explicit_codec_decodes_at_full_and_reduced_sizes() {
     let mut rgb = image::RgbImage::new(16, 16);
     for (idx, pixel) in rgb.pixels_mut().enumerate() {
         *pixel = image::Rgb([idx as u8, 90, 210]);
@@ -73,19 +74,41 @@ fn repeated_color_overrides_match_explicit_codec_decodes() {
         J2kColorTransform::ForceRgb,
         J2kColorTransform::ForceYCbCr,
     ] {
-        let view = j2k_jpeg::JpegView::parse_with_options(
+        let codec_decode = |request| {
+            let view = j2k_jpeg::JpegView::parse_with_options(
+                &data,
+                j2k_jpeg::DecodeOptions::default().with_color_transform(transform),
+            )
+            .unwrap();
+            j2k_jpeg::Decoder::from_view(view)
+                .unwrap()
+                .decode_request(request)
+                .unwrap()
+                .0
+        };
+        let actual = decode_jpeg_rgb_with_color_transform(&data, None, 16, 16, transform).unwrap();
+        assert_eq!(
+            actual.pixels,
+            codec_decode(j2k_jpeg::DecodeRequest::full(j2k_jpeg::PixelFormat::Rgb8))
+        );
+        forced.push(actual.pixels);
+
+        let scaled = decode_jpeg_rgb_downscaled_with_size_override(
             &data,
-            j2k_jpeg::DecodeOptions::default().with_color_transform(transform),
+            16,
+            16,
+            J2kDownscale::Quarter,
+            transform,
         )
         .unwrap();
-        let expected = j2k_jpeg::Decoder::from_view(view)
-            .unwrap()
-            .decode_request(j2k_jpeg::DecodeRequest::full(j2k_jpeg::PixelFormat::Rgb8))
-            .unwrap()
-            .0;
-        let actual = decode_jpeg_rgb_with_color_transform(&data, None, 16, 16, transform).unwrap();
-        assert_eq!(actual.pixels, expected);
-        forced.push(actual.pixels);
+        assert_eq!((scaled.width, scaled.height), (4, 4));
+        assert_eq!(
+            scaled.pixels,
+            codec_decode(j2k_jpeg::DecodeRequest::scaled(
+                j2k_jpeg::PixelFormat::Rgb8,
+                J2kDownscale::Quarter,
+            ))
+        );
     }
     assert_ne!(
         forced[0], forced[1],
@@ -167,17 +190,13 @@ fn baseline_jpeg_and_split_tables_preserve_reference_pixels_exactly() {
     )
     .unwrap()
     .to_rgb8();
-    let scaled = try_decode_jpeg_rgb_scaled(ScaledJpegDecode {
-        data: jpeg_data,
-        tables: None,
-        expected_width: 16,
-        expected_height: 16,
-        requested_width: 4,
-        requested_height: 4,
-        force_dimensions: false,
-        color_transform: J2kColorTransform::Auto,
-    })
-    .unwrap()
+    let scaled = decode_jpeg_rgb_downscaled_with_size_override(
+        jpeg_data,
+        16,
+        16,
+        J2kDownscale::Quarter,
+        J2kColorTransform::Auto,
+    )
     .expect("baseline JPEG supports reduced IDCT");
     assert_eq!((scaled.width, scaled.height), scaled_reference.dimensions());
     assert_eq!(scaled.pixels, *scaled_reference.as_raw());
@@ -192,35 +211,27 @@ fn progressive_jpeg_preserves_reference_pixels_at_full_and_reduced_sizes() {
     )
     .unwrap()
     .to_rgb8();
-    for (width, height) in [(8, 8), (4, 4), (3, 5)] {
-        let decoded = decode_jpeg_rgb_with_size_override(
-            jpeg_data,
-            None,
-            8,
-            8,
-            Some(width),
-            Some(height),
-            J2kColorTransform::Auto,
-        )
-        .unwrap();
-        let expected = if (width, height) == (4, 4) {
-            image::load_from_memory_with_format(
-                include_bytes!("../../../../tests/fixtures/jpeg/progressive_8x8.r1.ppm"),
-                image::ImageFormat::Pnm,
-            )
-            .unwrap()
-            .to_rgb8()
-        } else {
-            image::RgbImage::from_fn(width, height, |x, y| {
-                *reference.get_pixel(
-                    x * reference.width() / width,
-                    y * reference.height() / height,
-                )
-            })
-        };
-        assert_eq!((decoded.width, decoded.height), expected.dimensions());
-        assert_eq!(decoded.pixels, *expected.as_raw());
-    }
+    let forced =
+        decode_jpeg_rgb_with_size_override(jpeg_data, None, 8, 8, J2kColorTransform::Auto).unwrap();
+    assert_eq!((forced.width, forced.height), reference.dimensions());
+    assert_eq!(forced.pixels, *reference.as_raw());
+
+    let scaled_reference = image::load_from_memory_with_format(
+        include_bytes!("../../../../tests/fixtures/jpeg/progressive_8x8.r1.ppm"),
+        image::ImageFormat::Pnm,
+    )
+    .unwrap()
+    .to_rgb8();
+    let scaled = decode_jpeg_rgb_downscaled_with_size_override(
+        jpeg_data,
+        8,
+        8,
+        J2kDownscale::Half,
+        J2kColorTransform::Auto,
+    )
+    .expect("progressive JPEG supports reduced IDCT");
+    assert_eq!((scaled.width, scaled.height), scaled_reference.dimensions());
+    assert_eq!(scaled.pixels, *scaled_reference.as_raw());
 
     let full = decode_jpeg_rgb(jpeg_data, None, 8, 8).unwrap();
     let region = j2k_jpeg::Rect {
@@ -239,54 +250,8 @@ fn progressive_jpeg_preserves_reference_pixels_at_full_and_reduced_sizes() {
 }
 
 #[test]
-fn non_power_of_two_requested_sizes_use_full_decode_resize_in_both_entry_points() {
-    let mut rgb = image::RgbImage::new(8, 8);
-    for (index, pixel) in rgb.pixels_mut().enumerate() {
-        *pixel = image::Rgb([index as u8, (index * 3) as u8, (index * 7) as u8]);
-    }
-    let jpeg_data = encode_test_jpeg(&rgb);
-    let full = decode_jpeg_rgb(&jpeg_data, None, 8, 8).unwrap();
-    let mut expected = Vec::with_capacity(3 * 5 * 3);
-    for y in 0..5 {
-        let src_y = y * full.height as usize / 5;
-        for x in 0..3 {
-            let src_x = x * full.width as usize / 3;
-            let offset = (src_y * full.width as usize + src_x) * 3;
-            expected.extend_from_slice(&full.pixels[offset..offset + 3]);
-        }
-    }
-
-    let override_decode = decode_jpeg_rgb_with_size_override(
-        &jpeg_data,
-        None,
-        8,
-        8,
-        Some(3),
-        Some(5),
-        J2kColorTransform::Auto,
-    )
-    .unwrap();
-    assert_eq!((override_decode.width, override_decode.height), (3, 5));
-    assert_eq!(override_decode.pixels, expected);
-
-    let job_decode = decode_one_jpeg_job(&JpegDecodeJob {
-        data: Cow::Borrowed(&jpeg_data),
-        tables: None,
-        expected_width: 8,
-        expected_height: 8,
-        color_transform: J2kColorTransform::Auto,
-        force_dimensions: false,
-        requested_size: Some((3, 5)),
-    })
-    .unwrap();
-    assert_eq!((job_decode.width, job_decode.height), (3, 5));
-    assert_eq!(job_decode.data.as_u8().unwrap(), expected);
-}
-
-#[test]
 fn downscaled_size_override_keeps_partial_mcus_like_libjpeg() {
-    // NDPI edge strips force a SOF size that ends mid-MCU. libjpeg's scaled
-    // output keeps ceil(dim / denominator) samples, and for 4:4:4 each block
+    // NDPI edge strips force a SOF size that ends mid-MCU. In 4:4:4 each block
     // scales independently, so the result is a crop of the aligned decode.
     let rgb = image::RgbImage::from_fn(24, 16, |x, y| {
         image::Rgb([(x * 10) as u8, (y * 15) as u8, ((x ^ y) * 9) as u8])

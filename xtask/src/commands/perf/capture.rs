@@ -6,18 +6,17 @@ use wsi_rs_perf::Engine;
 use super::checksum::{
     validate_capture_checksums, validate_declared_capture_plan, validate_worker_run,
 };
-use super::env_setting;
 use super::manifest::{load_manifest, resolve_manifest_slides, SlideSpec};
-use super::metadata::{capture_summary, CapturePlan, CaptureSubject};
+use super::metadata::{capture_summary, CapturePlan};
 use super::process_metrics::annotate_run_resource_usage;
 use super::schema::{CaptureDocument, CaptureRun};
 use super::worker::{
     cache_bytes, prepare_bench, prepare_pair, previous_invocation, result_dir, run_bench,
     run_pixel_comparison, BenchInvocation, WORKER_BINARY,
 };
+use super::{env_setting, GATED_REPEAT_COUNT};
 use crate::commands::process;
 
-const DEFAULT_REPEAT_COUNT: u32 = 5;
 const SLIDES_ENV: &str = "WSI_RS_PERF_SLIDES";
 const REPEATS_ENV: &str = "WSI_RS_PERF_REPEATS";
 const WORKERS_ENV: &str = "WSI_RS_PERF_WORKERS";
@@ -44,14 +43,14 @@ struct RunSpec<'a> {
     engine_position: usize,
 }
 
-/// Engine name recorded for runs of the previous release's shim.
+/// Names the previous release's shim in `engine_order`. Its runs still report engine `wsi_rs`.
 pub(super) const PREVIOUS_RELEASE_ENGINE: &str = "wsi_rs_previous";
 
-/// One engine in an interleaved `perf-capture-pair` run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CaptureEngine {
     WsiRs,
     OpenSlide,
+    /// A previous release's wsi-rs shim, run by the workspace's worker.
     PreviousRelease,
 }
 
@@ -64,7 +63,7 @@ impl CaptureEngine {
         }
     }
 
-    fn library(self) -> Engine {
+    pub(super) fn library(self) -> Engine {
         match self {
             Self::WsiRs | Self::PreviousRelease => Engine::WsiRs,
             Self::OpenSlide => Engine::OpenSlide,
@@ -73,18 +72,18 @@ impl CaptureEngine {
 }
 
 pub(in crate::commands) fn capture(args: Vec<String>) -> Result<(), String> {
-    capture_single(args, Engine::WsiRs)
+    capture_single(args, CaptureEngine::WsiRs)
 }
 
 pub(in crate::commands) fn capture_openslide(args: Vec<String>) -> Result<(), String> {
-    capture_single(args, Engine::OpenSlide)
+    capture_single(args, CaptureEngine::OpenSlide)
 }
 
 pub(in crate::commands) fn capture_pair(args: Vec<String>) -> Result<(), String> {
     let (label, selectors) = capture_arguments(&args, "perf-capture-pair")?;
+    let repeats = repeat_count()?;
     let manifest = load_manifest()?;
     let slides = resolve_manifest_slides(&manifest, &selectors, true, false)?;
-    let repeats = repeat_count()?;
     let worker_matrix = requested_worker_matrix()?;
     let settings = capture_settings()?;
     let (wsi_rs, openslide) = prepare_pair()?;
@@ -157,20 +156,20 @@ pub(in crate::commands) fn capture_pair(args: Vec<String>) -> Result<(), String>
     };
     write_capture(
         &format!("{label}-wsi_rs"),
-        CaptureSubject::Current(Engine::WsiRs),
+        CaptureEngine::WsiRs,
         &plan,
         wsi_rs_runs,
     )?;
     write_capture(
         &format!("{label}-openslide"),
-        CaptureSubject::Current(Engine::OpenSlide),
+        CaptureEngine::OpenSlide,
         &plan,
         openslide_runs,
     )?;
     if previous.is_some() {
         write_capture(
             &format!("{label}-previous"),
-            CaptureSubject::PreviousRelease,
+            CaptureEngine::PreviousRelease,
             &plan,
             previous_runs,
         )?;
@@ -178,8 +177,7 @@ pub(in crate::commands) fn capture_pair(args: Vec<String>) -> Result<(), String>
     Ok(())
 }
 
-/// Even repeats run the engines in the given order and odd repeats in reverse,
-/// so no engine always runs first or last.
+/// Reverses odd repeats so no engine always runs first or last.
 pub(super) fn alternate_order<T: Clone>(engines: &[T], repeat: u64) -> Vec<T> {
     let mut order = engines.to_vec();
     if !repeat.is_multiple_of(2) {
@@ -188,10 +186,11 @@ pub(super) fn alternate_order<T: Clone>(engines: &[T], repeat: u64) -> Vec<T> {
     order
 }
 
-fn capture_single(args: Vec<String>, library: Engine) -> Result<(), String> {
+fn capture_single(args: Vec<String>, engine: CaptureEngine) -> Result<(), String> {
+    let library = engine.library();
     let (label, selectors) = capture_arguments(&args, capture_task_name(library))?;
-    let slides = resolve_single_engine_slides(&selectors, library)?;
     let repeats = repeat_count()?;
+    let slides = resolve_single_engine_slides(&selectors, library)?;
     let worker_matrix = requested_worker_matrix()?;
     let settings = capture_settings()?;
     let invocation = prepare_bench(library)?;
@@ -219,7 +218,7 @@ fn capture_single(args: Vec<String>, library: Engine) -> Result<(), String> {
 
     write_capture(
         label,
-        CaptureSubject::Current(library),
+        engine,
         &CapturePlan {
             repeats,
             slides: &slides,
@@ -309,7 +308,7 @@ fn annotate_run_context(
 
 fn write_capture(
     label: &str,
-    subject: CaptureSubject,
+    engine: CaptureEngine,
     plan: &CapturePlan<'_>,
     runs: Vec<CaptureRun>,
 ) -> Result<(), String> {
@@ -322,7 +321,7 @@ fn write_capture(
         .into_iter()
         .map(|run| serde_json::to_value(run).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let summary = capture_summary(label, subject, plan, runs)?;
+    let summary = capture_summary(label, engine, plan, runs)?;
     let capture = CaptureDocument::parse(&summary)?;
     validate_declared_capture_plan(&capture)?;
     validate_capture_checksums(&capture)?;
@@ -476,15 +475,19 @@ fn parse_linux_physical_cores(raw: &str) -> Option<usize> {
 }
 
 fn repeat_count() -> Result<u32, String> {
-    let Some(value) = env_setting(REPEATS_ENV)? else {
-        return Ok(DEFAULT_REPEAT_COUNT);
-    };
-    let repeats = value
+    match env_setting(REPEATS_ENV)? {
+        Some(value) => parse_repeat_count(&value),
+        None => Ok(GATED_REPEAT_COUNT),
+    }
+}
+
+fn parse_repeat_count(raw: &str) -> Result<u32, String> {
+    let repeats = raw
         .parse::<u32>()
-        .map_err(|err| format!("invalid {REPEATS_ENV}={value:?}: {err}"))?;
-    if repeats < DEFAULT_REPEAT_COUNT {
+        .map_err(|err| format!("invalid {REPEATS_ENV}={raw:?}: {err}"))?;
+    if repeats != GATED_REPEAT_COUNT {
         return Err(format!(
-            "{REPEATS_ENV} must be at least {DEFAULT_REPEAT_COUNT}"
+            "{REPEATS_ENV} must be exactly {GATED_REPEAT_COUNT} for perf-compare, found {repeats}"
         ));
     }
     Ok(repeats)

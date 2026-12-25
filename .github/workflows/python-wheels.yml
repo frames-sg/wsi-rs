@@ -1,9 +1,7 @@
 name: python-wheels
 
-# Builds abi3 wheels (Python 3.10+) and an sdist for the wsi-rs Python
-# bindings. A published GitHub release attaches them to the release and
-# publishes them to PyPI through trusted publishing; pull requests that touch
-# the bindings and manual runs only build and test them.
+# On release, attach wheels and sdist to GitHub and publish to PyPI via trusted publishing.
+# Other runs only build and test.
 on:
   release:
     types: [published]
@@ -62,7 +60,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Wheels build from the committed Cargo.lock, like the packaged crate.
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: ${{ env.MATURIN_VERSION }}

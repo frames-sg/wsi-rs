@@ -1,7 +1,4 @@
-//! 12-bit JPEG DICOM WSI decode through the native API.
-//!
-//! Fixtures and references come from libjpeg-turbo 3.x cjpeg/djpeg; see
-//! tests/fixtures/dicom_12bit/README.md.
+//! See tests/fixtures/dicom_12bit/README.md for fixture provenance and references.
 
 use std::path::{Path, PathBuf};
 
@@ -27,8 +24,6 @@ fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dicom_12bit")
 }
 
-/// Reads a djpeg `-rgb` reference: binary PPM with maxval 4095 and
-/// big-endian 16-bit samples.
 fn read_reference(name: &str) -> Vec<u16> {
     let bytes = std::fs::read(fixture_root().join(format!("{name}.ppm"))).expect("reference PPM");
     let header = format!("P6\n{} {}\n4095\n", MATRIX.0, MATRIX.1);
@@ -142,7 +137,7 @@ fn twelve_bit_dicom_regions_match_libjpeg_turbo_reference() {
         assert_eq!(display.dimensions(), MATRIX, "{name}: windowed display");
         assert!(display.pixels().all(|pixel| pixel[3] == 255), "{name}");
 
-        // An interior region that straddles all four tile seams.
+        // Crosses every interior tile seam.
         let region = slide
             .read_region(&RegionRequest::new(
                 SceneId::new(0),
@@ -167,8 +162,7 @@ fn twelve_bit_dicom_single_and_batched_tiles_match_reference() {
         let requests = (0..TILES.1)
             .flat_map(|row| (0..TILES.0).map(move |col| tile_request(col, row)))
             .collect::<Vec<_>>();
-        // Separate handles keep the decoded-frame caches independent, so the
-        // batch path and the single-tile path both decode every frame.
+        // Separate handles prevent single-tile reads from hitting frames cached by the batch.
         let batched = Slide::open(fixture_root().join(format!("{name}.dcm")))
             .expect(name)
             .read_tiles(&requests)
@@ -253,8 +247,7 @@ fn twelve_bit_dicom_frame_locations_name_the_raw_frame_bytes() {
                     &file[start..start + range.length as usize]
                 })
                 .collect::<Vec<_>>();
-            // Several of these frames have odd lengths and a DICOM padding
-            // byte; locations leave it out exactly as raw reads trim it.
+            // Locations, like raw reads, exclude the DICOM padding byte after odd-length frames.
             let assembled = unit.assemble(segments).expect(name);
             let raw = slide
                 .read_raw_compressed_tile(&tile_request(tile.col, tile.row))

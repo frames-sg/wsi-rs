@@ -9,29 +9,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::core::environment;
 use crate::core::types::{CpuTile, DatasetId, RegionRequest, TileRequest};
 
-// ── TileCache (axis-aware) ────────────────────────────────────────
-
-/// Default shared decoded tile cache.
-///
-/// Standard Aperio SVS JPEG tiles are commonly 240x240 RGB, or about 170 KiB
-/// per decoded tile. A 64 MiB budget keeps a few hundred such source tiles
-/// resident, which is enough for normal viewport overlap during quick zooms
-/// without forcing users to tune cache options before the viewer is usable.
+/// Holds a few hundred decoded 240x240 RGB SVS tiles of about 170 KiB each, enough for viewport
+/// overlap during quick zooms.
 pub(crate) const DEFAULT_TILE_CACHE_SIZE: u64 = 64 * 1024 * 1024;
 const TILE_CACHE_BYTES_ENV: &str = "WSI_RS_TILE_CACHE_BYTES";
-/// Default display-tile cache.
-///
-/// Display-tile reads on regular tiled slides cache the decoded source tiles
-/// used for composition. Keep enough room for at least a dense viewport plus
-/// adjacent zoom/pan overlap; 1 MiB only held a handful of SVS tiles and caused
-/// immediate churn during zoom-out bursts.
+/// Display reads on regular tiled slides cache decoded source tiles here. Holds a dense viewport
+/// plus adjacent zoom and pan overlap.
 pub(crate) const DEFAULT_DISPLAY_TILE_CACHE_SIZE: u64 = 32 * 1024 * 1024;
 const DISPLAY_TILE_CACHE_BYTES_ENV: &str = "WSI_RS_DISPLAY_TILE_CACHE_BYTES";
 // Account for key/value owners and hash/LRU bookkeeping in addition to payload
 // bytes so tiny values cannot retain an unbounded number of entries.
-const PRIVATE_CACHE_ENTRY_ACCOUNTING_FLOOR_BYTES: u64 = 256;
-// Private/full-decode caches share a 32 MiB default budget. Explicit source
-// cache tuning scales this supplemental budget proportionally.
+pub(crate) const PRIVATE_CACHE_ENTRY_ACCOUNTING_FLOOR_BYTES: u64 = 256;
 const DEFAULT_PRIVATE_CACHE_SIZE: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,18 +76,14 @@ impl Default for CacheConfig {
     }
 }
 
-/// One slide's aggregate byte budget for format-private caches.
-///
-/// Each cache reserves one or more disjoint shares. Actual retained values are then
-/// weighed on insertion, so the sum of cache capacities cannot exceed this
-/// aggregate budget.
+/// One slide's byte budget for format-private caches, split into disjoint shares so total cache
+/// capacity cannot exceed it.
 pub(crate) struct PrivateCacheBudget {
     remaining_bytes: u64,
     remaining_caches: usize,
 }
 
 impl PrivateCacheBudget {
-    /// Reserve one share.
     pub(crate) fn allocate_share(&mut self) -> PrivateCacheCapacity {
         self.allocate_shares(1)
     }
@@ -131,18 +115,16 @@ pub(crate) struct PrivateCacheCapacity {
     accounted_bytes: u64,
 }
 
-/// A byte-bounded private LRU. Each insertion accounts for the caller-reported
-/// retained payload plus a conservative per-entry bookkeeping allowance.
 #[derive(Debug)]
 pub(crate) struct PrivateCache<K: Hash + Eq, V> {
     lru: WeightedLru<K, V>,
-    capacity: PrivateCacheCapacity,
 }
 
 impl<K: Hash + Eq, V> PrivateCache<K, V> {
     pub(crate) fn new(capacity: PrivateCacheCapacity) -> Self {
-        let lru = WeightedLru::new(capacity.accounted_bytes);
-        Self { lru, capacity }
+        Self {
+            lru: WeightedLru::new(capacity.accounted_bytes),
+        }
     }
 
     pub(crate) fn get<'a, Q>(&'a mut self, key: &Q) -> Option<&'a V>
@@ -160,7 +142,7 @@ impl<K: Hash + Eq, V> PrivateCache<K, V> {
     }
 
     pub(crate) fn capacity_bytes(&self) -> u64 {
-        self.capacity.accounted_bytes
+        self.lru.capacity_bytes()
     }
 }
 
@@ -175,11 +157,8 @@ struct WeightedEntry<V> {
     bytes: u64,
 }
 
-/// An LRU whose capacity is the retained byte weight, not its entry count.
-///
-/// Callers own synchronization and statistics. Replacing a key does not count
-/// as an eviction, and an oversized replacement leaves the existing value
-/// untouched.
+/// An LRU bounded by retained bytes, not entry count. Replacing a key does not count as an
+/// eviction, and an oversized replacement keeps the existing value.
 #[derive(Debug)]
 pub(crate) struct WeightedLru<K: Hash + Eq, V> {
     entries: LruCache<K, WeightedEntry<V>>,
@@ -258,7 +237,6 @@ pub(crate) struct CacheKey {
     pub(crate) kind: CacheKeyKind,
 }
 
-/// What a cached entry holds at its level and grid position.
 #[derive(Hash, Eq, PartialEq, Clone, Copy, Debug)]
 pub(crate) enum CacheKeyKind {
     /// A tile of the level's own tile grid.
@@ -436,13 +414,6 @@ impl TileCache {
         Self::new(config.display_tile_budget())
     }
 
-    pub(crate) fn shared_default_with_hint(default_bytes: u64) -> Self {
-        Self::new(environment::positive_u64(
-            TILE_CACHE_BYTES_ENV,
-            default_bytes,
-        ))
-    }
-
     pub(crate) fn shared_with_config(config: CacheConfig) -> Self {
         Self::new(config.shared_tile_budget())
     }
@@ -450,7 +421,10 @@ impl TileCache {
 
 impl Default for TileCache {
     fn default() -> Self {
-        Self::shared_default_with_hint(DEFAULT_TILE_CACHE_SIZE)
+        Self::new(environment::positive_u64(
+            TILE_CACHE_BYTES_ENV,
+            DEFAULT_TILE_CACHE_SIZE,
+        ))
     }
 }
 

@@ -52,8 +52,6 @@ impl SlideReader for ConservativeManagedReader {
         ctx: &mut SlideReadContext<'_>,
         req: &RegionRequest,
     ) -> Option<Result<CpuTile, WsiError>> {
-        // Preserve the worker context of custom readers; built-ins decide
-        // whether their fast path needs CPU work before entering the pool.
         if !self.region_fastpath_in_pool {
             return self.inner.read_region_fastpath(ctx, req);
         }
@@ -74,9 +72,6 @@ impl ManagedSlideReader for ConservativeManagedReader {
         Ok(self.encoded_unit_bytes)
     }
 
-    /// Raw reads reserve the larger of one encoded unit and the reader's
-    /// [`SlideReader::raw_compressed_tile_reservation_hint`], such as the
-    /// working set of a lossless JPEG crop.
     fn raw_tile_encoded_upper_bound(&self, req: &TileRequest) -> Result<u64, WsiError> {
         Ok(self
             .encoded_unit_bytes

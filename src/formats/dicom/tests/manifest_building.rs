@@ -49,6 +49,16 @@ fn write_two_optical_path_icc_instances(
     );
 }
 
+fn optical_path_identifier(profile: &SourceIccProfile) -> Option<&str> {
+    match &profile.provenance {
+        IccProfileProvenance::DicomOpticalPath {
+            optical_path_identifier,
+            ..
+        } => optical_path_identifier.as_deref(),
+        other => panic!("unexpected ICC provenance: {other:?}"),
+    }
+}
+
 fn assert_two_optical_path_source_icc_profiles(dataset: &Dataset) {
     assert!(!dataset.icc_profiles.contains_key(&icc_key(0, 0)));
     assert_eq!(dataset.source_icc_profiles.len(), 2);
@@ -109,13 +119,7 @@ fn dicom_manifest_collapses_identical_optical_path_icc_profiles() {
     assert_eq!(profile.key.optical_path, None);
     assert_eq!(profile.bytes, icc_bytes);
     assert_eq!(dataset.icc_profiles.get(&icc_key(0, 0)), Some(&icc_bytes));
-    match &profile.provenance {
-        IccProfileProvenance::DicomOpticalPath {
-            optical_path_identifier,
-            ..
-        } => assert_eq!(optical_path_identifier.as_deref(), Some("brightfield")),
-        other => panic!("unexpected ICC provenance: {other:?}"),
-    }
+    assert_eq!(optical_path_identifier(profile), Some("brightfield"));
 }
 
 #[test]
@@ -137,29 +141,21 @@ fn dicom_manifest_preserves_different_optical_path_icc_profiles() {
     assert_eq!(dataset.source_icc_profiles[0].bytes, vec![1, 2, 3, 4]);
     assert_eq!(dataset.source_icc_profiles[1].key.optical_path, Some(1));
     assert_eq!(dataset.source_icc_profiles[1].bytes, vec![1, 2, 4, 5]);
-    match &dataset.source_icc_profiles[1].provenance {
-        IccProfileProvenance::DicomOpticalPath {
-            optical_path_identifier,
-            ..
-        } => assert_eq!(optical_path_identifier.as_deref(), Some("path-b")),
-        other => panic!("unexpected ICC provenance: {other:?}"),
-    }
+    assert_eq!(
+        optical_path_identifier(&dataset.source_icc_profiles[1]),
+        Some("path-b")
+    );
 }
 
 #[test]
 fn dicom_manifest_accepts_identical_icc_profiles_across_volume_instances() {
     let dir = tempfile::tempdir().unwrap();
     let icc_bytes = vec![2, 7, 1, 8, 2, 8];
-    let first_path = dir.path().join("first.dcm");
-    let mut first_options = TestDicomOptions::native(test_rgb_pixel_data());
-    first_options.sop_instance_uid = "1.2.826.0.1.3680043.10.777.1";
-    first_options.optical_path_icc_profiles = vec![test_optical_path_icc(icc_bytes.clone())];
-    write_test_dicom(&first_path, first_options);
-    let second_path = dir.path().join("second.dcm");
-    let mut second_options = TestDicomOptions::native(test_rgb_pixel_data());
-    second_options.sop_instance_uid = "1.2.826.0.1.3680043.10.777.2";
-    second_options.optical_path_icc_profiles = vec![test_optical_path_icc(icc_bytes.clone())];
-    write_test_dicom(&second_path, second_options);
+    write_two_optical_path_icc_instances(
+        dir.path(),
+        vec![test_optical_path_icc(icc_bytes.clone())],
+        vec![test_optical_path_icc(icc_bytes.clone())],
+    );
 
     let slide = Slide::open(dir.path()).expect("open DICOM directory");
     let dataset = slide.dataset();
@@ -171,16 +167,11 @@ fn dicom_manifest_accepts_identical_icc_profiles_across_volume_instances() {
 #[test]
 fn dicom_manifest_rejects_conflicting_icc_profiles_across_volume_instances() {
     let dir = tempfile::tempdir().unwrap();
-    let first_path = dir.path().join("first.dcm");
-    let mut first_options = TestDicomOptions::native(test_rgb_pixel_data());
-    first_options.sop_instance_uid = "1.2.826.0.1.3680043.10.777.1";
-    first_options.optical_path_icc_profiles = vec![test_optical_path_icc(vec![1, 1, 2, 3])];
-    write_test_dicom(&first_path, first_options);
-    let second_path = dir.path().join("second.dcm");
-    let mut second_options = TestDicomOptions::native(test_rgb_pixel_data());
-    second_options.sop_instance_uid = "1.2.826.0.1.3680043.10.777.2";
-    second_options.optical_path_icc_profiles = vec![test_optical_path_icc(vec![5, 8, 13, 21])];
-    write_test_dicom(&second_path, second_options);
+    write_two_optical_path_icc_instances(
+        dir.path(),
+        vec![test_optical_path_icc(vec![1, 1, 2, 3])],
+        vec![test_optical_path_icc(vec![5, 8, 13, 21])],
+    );
 
     let err = match DicomSlide::parse(dir.path()) {
         Ok(_) => panic!("conflicting instance ICC profiles should fail"),
@@ -234,20 +225,14 @@ fn dicom_manifest_matches_optical_path_icc_profiles_by_identifier_across_reorder
     let slide = Slide::open(dir.path()).expect("open DICOM directory");
     let dataset = slide.dataset();
     assert_two_optical_path_source_icc_profiles(dataset);
-    match &dataset.source_icc_profiles[0].provenance {
-        IccProfileProvenance::DicomOpticalPath {
-            optical_path_identifier,
-            ..
-        } => assert_eq!(optical_path_identifier.as_deref(), Some("path-a")),
-        other => panic!("unexpected ICC provenance: {other:?}"),
-    }
-    match &dataset.source_icc_profiles[1].provenance {
-        IccProfileProvenance::DicomOpticalPath {
-            optical_path_identifier,
-            ..
-        } => assert_eq!(optical_path_identifier.as_deref(), Some("path-b")),
-        other => panic!("unexpected ICC provenance: {other:?}"),
-    }
+    assert_eq!(
+        optical_path_identifier(&dataset.source_icc_profiles[0]),
+        Some("path-a")
+    );
+    assert_eq!(
+        optical_path_identifier(&dataset.source_icc_profiles[1]),
+        Some("path-b")
+    );
 }
 
 #[test]

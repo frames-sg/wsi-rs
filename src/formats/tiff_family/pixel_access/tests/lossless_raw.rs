@@ -1,4 +1,6 @@
-use super::locations::{assemble_unit, single_unit, stored_tile, tile_location};
+use super::locations::{
+    assemble_unit, single_unit, stored_tile, tile_location, with_leading_segment, ADOBE_RGB,
+};
 use super::*;
 use crate::core::registry::OpenBudget;
 use j2k_jpeg::transcode::{extract_dct_blocks, DctExtractOptions};
@@ -42,20 +44,11 @@ fn encode_jpeg_with(
 fn decode_raw_jpeg(raw: &RawCompressedTile, photometric: u32) -> Vec<u8> {
     let transform =
         tiff_jpeg_color_transform(photometric, 3, jpeg_bitstream_color_hint(raw.data(), None));
-    decode_jpeg_rgb_with_size_override(
-        raw.data(),
-        None,
-        raw.width(),
-        raw.height(),
-        None,
-        None,
-        transform,
-    )
-    .unwrap()
-    .pixels
+    decode_jpeg_rgb_with_size_override(raw.data(), None, raw.width(), raw.height(), transform)
+        .unwrap()
+        .pixels
 }
 
-/// The rows of `region` cut out of an interleaved RGB image `width` wide.
 fn crop_rgb(pixels: &[u8], width: u32, region: PixelRect) -> Vec<u8> {
     let stride = width as usize * 3;
     (region.y..region.y + region.height)
@@ -66,7 +59,6 @@ fn crop_rgb(pixels: &[u8], width: u32, region: PixelRect) -> Vec<u8> {
         .collect()
 }
 
-/// A 24 x 24 single-tile JPEG TIFF read as a Ventana level of 12 x 12 cells.
 fn subtile_reader(photometric: u16) -> TiffPixelReader {
     let jpeg = encode_jpeg(&gradient(24, 24), JpegSamplingFactor::R_4_4_4);
     subtile_reader_for(jpeg, photometric)
@@ -121,10 +113,9 @@ fn ventana_jpeg_subtiles_crop_losslessly_and_decode_like_read_tile() {
             let raw = reader.read_raw_compressed_tile(&req).unwrap();
             assert_eq!(raw.compression(), Compression::Jpeg);
             assert_eq!(raw.photometric_interpretation(), expected);
-            // The 12-pixel share starts inside the 8-pixel MCU grid.
+            // The crop snaps back to the 8-pixel MCU grid but keeps the far edge.
             let origin = 12 * col as u32;
             let snapped = origin - origin % 8;
-            // The crop runs from the MCU corner to the share's far edges.
             let side = origin + 12 - snapped;
             assert_eq!((raw.width(), raw.height()), (side, side));
             let region = raw.tile_region();
@@ -144,8 +135,7 @@ fn ventana_jpeg_subtiles_crop_losslessly_and_decode_like_read_tile() {
     }
 }
 
-/// `jpeg` as the stored 24 x 24 tile of a Ventana level whose only cell is
-/// (1, 1), under `limits`.
+/// The only Ventana cell is (1, 1) of the stored 24 x 24 tile.
 fn limited_subtile_reader(jpeg: &[u8], limits: crate::SlideLimits) -> TiffPixelReader {
     let file = build_tiled_encoded_tiff(24, 24, 24, 24, &[jpeg.to_vec()], 7, 3, 6);
     let container =
@@ -200,8 +190,6 @@ fn subtile_crops_over_the_lossless_crop_limit_return_the_whole_stored_jpeg() {
         reader.read_tile_cpu(&req).unwrap().data.as_u8(),
         Some(crop_rgb(&decoded, 24, raw.tile_region()).as_slice())
     );
-    // The raw read reserves room for the whole stream it returns; decoded
-    // reads keep one encoded unit.
     let reserved = reader.raw_tile_encoded_upper_bound(&req).unwrap();
     assert!(reserved >= raw.data().len() as u64, "{reserved}");
     assert_eq!(
@@ -209,8 +197,6 @@ fn subtile_crops_over_the_lossless_crop_limit_return_the_whole_stored_jpeg() {
         limits.encoded_unit_bytes()
     );
 
-    // Under the default limit the same cell is cropped, and its raw read
-    // reserves the crop working set.
     let reader = limited_subtile_reader(&jpeg, crate::SlideLimits::default());
     let crop = reader.read_raw_compressed_tile(&req).unwrap();
     assert_eq!((crop.width(), crop.height()), (16, 16));
@@ -249,7 +235,6 @@ fn stored_jpegs_over_the_encoded_unit_limit_are_refused_before_reading() {
     );
 }
 
-/// `image` stored as one JPEG strip per `rows_per_strip` rows.
 fn jpeg_strips(
     image: &image::RgbImage,
     rows_per_strip: u32,
@@ -336,9 +321,6 @@ fn subsampled_jpeg_strip_crops_keep_the_source_coefficients() {
     }
 }
 
-/// A reader of `file`, a strip TIFF, as one strip-based level of `tile`
-/// tiles, its strips decoded with `jpeg_tables` under a lossless-crop limit
-/// of `lossless_crop_bytes` (the default when `None`).
 fn stripped_jpeg_reader(
     file: &NamedTempFile,
     (width, height): (u32, u32),
@@ -361,20 +343,13 @@ fn stripped_jpeg_reader(
         vec![regular_level(width, height, tile.0, tile.1)],
         HashMap::from([(
             tile_source_key(0),
-            TileSource::StrippedLevel {
+            stripped_level_source(
+                &container,
                 ifd_id,
-                compression: Compression::Jpeg,
+                Compression::Jpeg,
                 jpeg_tables,
                 rows_per_strip,
-                strip_offsets: container
-                    .get_u64_array(ifd_id, tags::STRIP_OFFSETS)
-                    .unwrap()
-                    .to_vec(),
-                strip_byte_counts: container
-                    .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)
-                    .unwrap()
-                    .to_vec(),
-            },
+            ),
         )]),
     );
     TiffPixelReader::new(container, layout)
@@ -386,7 +361,6 @@ fn whole_jpeg_units_pass_through_unchanged() {
     let strips = jpeg_strips(&image, 16, JpegSamplingFactor::R_4_4_4);
     let file = build_multi_stripped_jpeg_tiff(64, 32, 16, &strips);
     let reader = stripped_jpeg_reader(&file, (64, 32), (64, 16), 16, None, None);
-    // Each 64 x 16 tile is exactly one strip.
     let req = TileRequest::new(0usize, 0usize, 0u32, 0, 1);
 
     let location = tile_location(&reader, &req);
@@ -431,8 +405,6 @@ fn whole_progressive_jpeg_units_pass_through_unchanged_with_and_without_tables()
             "tables {:?}",
             jpeg_tables.is_some()
         );
-        // A whole strip reserves what preparing it holds, not the crop
-        // working set.
         let reserved =
             crate::core::registry::ManagedSlideReader::raw_tile_encoded_upper_bound(&reader, &req)
                 .unwrap();
@@ -460,6 +432,31 @@ fn whole_progressive_jpeg_units_pass_through_unchanged_with_and_without_tables()
 }
 
 #[test]
+fn raw_jpeg_strips_follow_an_adobe_marker_only_in_the_shared_tables() {
+    let strips = jpeg_strips(&gradient(64, 32), 16, JpegSamplingFactor::R_4_4_4);
+    let (abbreviated, tables): (Vec<Vec<u8>>, Vec<Vec<u8>>) = strips
+        .iter()
+        .map(|strip| split_test_jpeg_tables(strip))
+        .unzip();
+    let tables = with_leading_segment(&tables[1], &ADOBE_RGB);
+    let file = build_multi_stripped_jpeg_tiff(64, 32, 16, &abbreviated);
+    let reader = stripped_jpeg_reader(&file, (64, 32), (64, 16), 16, Some(tables), None);
+    let req = TileRequest::new(0usize, 0usize, 0u32, 0, 1);
+
+    let location = tile_location(&reader, &req);
+    let unit = single_unit(&location);
+    let raw = reader.read_raw_compressed_tile(&req).unwrap();
+    assert_eq!(
+        reader.read_tile_cpu(&req).unwrap().data.as_u8(),
+        Some(decode_raw_jpeg(&raw, 2).as_slice()),
+        "the reader decodes the strip as RGB"
+    );
+    let expected = EncodedTilePhotometricInterpretation::Rgb;
+    assert_eq!(unit.codec().photometric_interpretation(), expected);
+    assert_eq!(raw.photometric_interpretation(), expected, "raw tile");
+}
+
+#[test]
 fn progressive_jpeg_subtiles_crop_to_baseline_tiles() {
     let jpeg = encode_jpeg_with(&gradient(24, 24), JpegSamplingFactor::R_4_4_4, true);
     assert!(
@@ -482,8 +479,7 @@ fn progressive_jpeg_subtiles_crop_to_baseline_tiles() {
 
 #[test]
 fn stored_jpegs_smaller_than_their_tiles_are_refused() {
-    // The IFD declares 24 x 24 tiles, but the stored JPEG is 16 x 16, so the
-    // share at (12, 12) would come back 4 x 4.
+    // The share at (12, 12) would be only 4 x 4 in this 16 x 16 JPEG.
     let jpeg = encode_jpeg(&gradient(16, 16), JpegSamplingFactor::R_4_4_4);
     let reader = subtile_reader_for(jpeg, 6);
 
@@ -501,8 +497,7 @@ fn stored_jpegs_smaller_than_their_tiles_are_refused() {
 fn jpeg_strip_crops_are_refused_from_metadata_before_reading_strips() {
     let strips = jpeg_strips(&gradient(264, 24), 8, JpegSamplingFactor::R_4_4_4);
     let file = build_multi_stripped_jpeg_tiff(264, 24, 8, &strips);
-    // Every strip fits the limit on its own; together with the worst-case
-    // crop output they do not, and no single stored JPEG holds the tile.
+    // Each strip fits alone, but the stack and worst-case output do not.
     assert!(strips.iter().all(|strip| strip.len() < 100_000));
     let reader = stripped_jpeg_reader(&file, (264, 24), (256, 256), 8, None, Some(100_000));
 
@@ -525,8 +520,7 @@ fn jpeg_strip_crops_are_refused_from_metadata_before_reading_strips() {
 fn jpeg_strip_stack_crops_over_their_coefficient_budget_are_refused() {
     let strips = jpeg_strips(&gradient(264, 24), 8, JpegSamplingFactor::R_4_4_4);
     let file = build_multi_stripped_jpeg_tiff(264, 24, 8, &strips);
-    // The strips and the worst-case output fit, with one byte left for the
-    // coefficients once the marker copies are set aside.
+    // Sources, marker copies and output leave one byte for coefficients.
     let stored: u64 = strips.iter().map(|strip| strip.len() as u64).sum();
     let output = crate::decode::jpeg::lossless::lossless_crop_output_bound(stored, 256, 24);
     let limit = 2 * stored + output + 1;
@@ -554,7 +548,6 @@ fn tiles_inside_one_jpeg_strip_over_the_lossless_crop_limit_return_the_whole_str
     let strips = jpeg_strips(&image, 16, JpegSamplingFactor::R_4_4_4);
     let file = build_multi_stripped_jpeg_tiff(128, 32, 16, &strips);
     let reader = stripped_jpeg_reader(&file, (128, 32), (64, 16), 16, None, Some(1));
-    // Tile (1, 1) is the right half of the second strip.
     let req = TileRequest::new(0usize, 0usize, 0u32, 1, 1);
 
     let location = tile_location(&reader, &req);
@@ -574,9 +567,8 @@ fn tiles_inside_one_jpeg_strip_over_the_lossless_crop_limit_return_the_whole_str
 
 #[test]
 fn jpeg_strip_crop_preflight_counts_the_tables_merged_into_every_strip() {
-    // Abbreviated strips share JPEGTables padded with a comment, so merging
-    // the tables into each strip, not the strips themselves, is what
-    // outgrows the limit.
+    // The limit holds the strips, output and one table copy, so merging padded
+    // tables into every strip must exceed it.
     let strips = jpeg_strips(&gradient(16, 64), 8, JpegSamplingFactor::R_4_4_4);
     let (abbreviated, tables): (Vec<Vec<u8>>, Vec<Vec<u8>>) = strips
         .iter()
@@ -588,7 +580,6 @@ fn jpeg_strip_crop_preflight_counts_the_tables_merged_into_every_strip() {
     let file = build_multi_stripped_jpeg_tiff(16, 64, 8, &abbreviated);
     let stored: u64 = abbreviated.iter().map(|strip| strip.len() as u64).sum();
     let output = crate::decode::jpeg::lossless::lossless_crop_output_bound(stored, 16, 64);
-    // The strips and the crop output fit, with room for the tables once.
     let limit = stored + output + padded_tables.len() as u64;
     let req = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
 
@@ -617,8 +608,6 @@ fn jpeg_strip_crop_preflight_counts_the_tables_merged_into_every_strip() {
         "requested {requested} must count the tables merged into all 8 strips"
     );
 
-    // With the tables' real size the same crop is admitted and decodes like
-    // the strips.
     let reader = stripped_jpeg_reader(
         &file,
         (16, 64),

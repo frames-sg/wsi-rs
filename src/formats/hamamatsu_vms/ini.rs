@@ -3,34 +3,34 @@ use super::*;
 use crate::formats::ini::{parse_ini_file_with_budget, ParsedIni};
 
 pub(super) const GROUP_VMS: &str = "Virtual Microscope Specimen";
-pub(super) const KEY_MAP_FILE: &str = "MapFile";
-pub(super) const KEY_IMAGE_FILE: &str = "ImageFile";
+pub(in crate::formats) const KEY_MAP_FILE: &str = "MapFile";
+pub(in crate::formats) const KEY_IMAGE_FILE: &str = "ImageFile";
 pub(super) const KEY_NUM_JPEG_COLS: &str = "NoJpegColumns";
 pub(super) const KEY_NUM_JPEG_ROWS: &str = "NoJpegRows";
 pub(super) const KEY_OPTIMISATION_FILE: &str = "OptimisationFile";
-pub(super) const KEY_MACRO_IMAGE: &str = "MacroImage";
+pub(in crate::formats) const KEY_MACRO_IMAGE: &str = "MacroImage";
 const KEY_PHYSICAL_WIDTH: &str = "PhysicalWidth";
 const KEY_PHYSICAL_HEIGHT: &str = "PhysicalHeight";
 const KEY_SOURCE_LENS: &str = "SourceLens";
 const KEY_FILE_MAX_SIZE: u64 = 64 << 10;
+pub(super) const KEY_FILE_TOO_LARGE: &str = "VMS key file too large";
 
-pub(super) fn parse_vms_ini_with_budget(
+pub(in crate::formats) fn parse_key_file(
     path: &Path,
+    too_large: &str,
     budget: &OpenBudget,
 ) -> Result<ParsedIni, WsiError> {
     parse_ini_file_with_budget(
         path,
         KEY_FILE_MAX_SIZE,
-        |path| WsiError::invalid_slide(path, "VMS key file too large"),
+        |path| WsiError::invalid_slide(path, too_large),
         false,
         budget,
     )
 }
 
-/// Properties that both Hamamatsu key-file formats, VMS and VMU, report:
-/// every key of the specimen group, the objective power from `SourceLens`,
-/// and microns per pixel from the physical size in nanometers over the base
-/// level's `base_dimensions` in pixels.
+/// Shared by VMS and VMU. `PhysicalWidth` and `PhysicalHeight` are in
+/// nanometers, and `base_dimensions` is in base-level pixels.
 pub(in crate::formats) fn key_file_properties(
     group: &HashMap<String, String>,
     quickhash: String,
@@ -75,54 +75,63 @@ pub(super) fn parse_u32(
         .map_err(|_| WsiError::invalid_slide(path, format!("invalid integer for {key}")))
 }
 
-pub(super) struct ImageDims {
-    pub(super) layer: u32,
-    pub(super) col: u32,
-    pub(super) row: u32,
+pub(in crate::formats) struct ImageCoordinates {
+    pub(in crate::formats) layer: u32,
+    pub(in crate::formats) col: u32,
+    pub(in crate::formats) row: u32,
 }
 
-pub(super) fn parse_image_key_suffix(path: &Path, key: &str) -> Result<ImageDims, WsiError> {
-    let suffix = &key[KEY_IMAGE_FILE.len()..];
+pub(in crate::formats) enum ImageKeyError {
+    Syntax,
+    Arity,
+    Integer(&'static str),
+}
+
+/// Shared by VMS and VMU: `ImageFile`, `ImageFile(col,row)` or
+/// `ImageFile(layer,col,row)`. Omitted coordinates are zero.
+pub(in crate::formats) fn parse_image_key(key: &str) -> Result<ImageCoordinates, ImageKeyError> {
+    let suffix = key
+        .strip_prefix(KEY_IMAGE_FILE)
+        .ok_or(ImageKeyError::Syntax)?;
     if suffix.is_empty() {
-        return Ok(ImageDims {
+        return Ok(ImageCoordinates {
             layer: 0,
             col: 0,
             row: 0,
         });
     }
-    let trimmed = suffix
+    let fields: Vec<&str> = suffix
         .strip_prefix('(')
         .and_then(|value| value.strip_suffix(')'))
-        .ok_or_else(|| {
-            WsiError::invalid_slide(path, format!("invalid VMS image key suffix: {suffix}"))
-        })?;
-    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-    match parts.as_slice() {
-        [col, row] => Ok(ImageDims {
-            layer: 0,
-            col: col
-                .parse()
-                .map_err(|_| WsiError::invalid_slide(path, format!("invalid VMS col in {key}")))?,
-            row: row
-                .parse()
-                .map_err(|_| WsiError::invalid_slide(path, format!("invalid VMS row in {key}")))?,
-        }),
-        [layer, col, row] => Ok(ImageDims {
-            layer: layer.parse().map_err(|_| {
-                WsiError::invalid_slide(path, format!("invalid VMS layer in {key}"))
-            })?,
-            col: col
-                .parse()
-                .map_err(|_| WsiError::invalid_slide(path, format!("invalid VMS col in {key}")))?,
-            row: row
-                .parse()
-                .map_err(|_| WsiError::invalid_slide(path, format!("invalid VMS row in {key}")))?,
-        }),
-        _ => Err(WsiError::invalid_slide(
-            path,
-            format!("unknown VMS image coordinate arity in {key}"),
-        )),
-    }
+        .ok_or(ImageKeyError::Syntax)?
+        .split(',')
+        .map(str::trim)
+        .collect();
+    let (layer, col, row) = match fields.as_slice() {
+        [col, row] => ("0", *col, *row),
+        [layer, col, row] => (*layer, *col, *row),
+        _ => return Err(ImageKeyError::Arity),
+    };
+    let parse = |axis, value: &str| value.parse().map_err(|_| ImageKeyError::Integer(axis));
+    Ok(ImageCoordinates {
+        layer: parse("layer", layer)?,
+        col: parse("col", col)?,
+        row: parse("row", row)?,
+    })
+}
+
+pub(super) fn parse_image_key_suffix(path: &Path, key: &str) -> Result<ImageCoordinates, WsiError> {
+    parse_image_key(key).map_err(|error| {
+        let message = match error {
+            ImageKeyError::Syntax => {
+                let suffix = key.strip_prefix(KEY_IMAGE_FILE).unwrap_or(key);
+                format!("invalid VMS image key suffix: {suffix}")
+            }
+            ImageKeyError::Arity => format!("unknown VMS image coordinate arity in {key}"),
+            ImageKeyError::Integer(axis) => format!("invalid VMS {axis} in {key}"),
+        };
+        WsiError::invalid_slide(path, message)
+    })
 }
 
 pub(super) fn parse_vms_opt_offsets(
@@ -148,9 +157,8 @@ pub(super) fn parse_vms_opt_offsets(
                     row_starts.push((offset > 0).then_some(offset));
                 }
                 Err(_) => {
-                    // A missing final record does not invalidate earlier rows.
-                    // Each retained offset is still checked against its JPEG
-                    // restart marker before the lazy index trusts it.
+                    // Keep earlier rows. The lazy index checks each offset against its
+                    // JPEG restart marker before trusting it.
                     per_image.push(row_starts);
                     per_image.resize_with(headers.len(), Vec::new);
                     return Ok(per_image);

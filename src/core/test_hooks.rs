@@ -1,17 +1,13 @@
-//! Observation and synchronization points that tests drive in production code.
-//!
-//! Production code calls these hooks unconditionally. Outside `cfg(test)` the
-//! types are zero-sized and every hook is an empty inline function, so test
-//! state lives here instead of in the modules being tested. Path counters
-//! belong in [`crate::core::execution_telemetry`].
+//! Test hooks that production code calls unconditionally. Outside `cfg(test)` the types are
+//! zero-sized and the hooks do nothing. Path counters belong in
+//! [`crate::core::execution_telemetry`].
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::{Arc, Barrier};
 
-/// Decode accounting for one slide's source images, plus a rendezvous that
-/// tests use to make concurrent cache misses overlap.
+/// Counts one slide's source decodes and lets tests make concurrent cache misses overlap.
 #[derive(Debug, Default)]
 pub(crate) struct SourceProbe {
     #[cfg(test)]
@@ -40,7 +36,6 @@ impl SourceProbe {
         let _ = bytes;
     }
 
-    /// Waits at the barrier a test installed before claiming a cache miss.
     #[inline]
     pub(crate) fn wait_before_miss(&self) {
         #[cfg(test)]
@@ -70,7 +65,6 @@ thread_local! {
     static IDLE_CORES_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// The idle-core count a test fixed on this thread with [`with_idle_cores`].
 #[inline]
 pub(crate) fn idle_cores_override() -> Option<usize> {
     #[cfg(test)]

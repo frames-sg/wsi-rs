@@ -72,17 +72,17 @@ impl TiffPixelReader {
         Ok(data)
     }
 
-    pub(super) fn read_stripped_compressed_data(
+    /// Returns the rows per strip and the number of strips covering `height`,
+    /// which both strip tables hold.
+    fn associated_strip_rows(
         &self,
         name: &str,
         ifd_id: IfdId,
-        compression: Compression,
-        dimensions: (u32, u32),
+        height: u32,
         strip_offsets: &[u64],
         strip_byte_counts: &[u64],
-    ) -> Result<Vec<u8>, WsiError> {
+    ) -> Result<(u32, usize), WsiError> {
         validate_strip_metadata(name, strip_offsets, strip_byte_counts)?;
-        let (width, height) = dimensions;
         let rows_per_strip = self
             .container
             .get_u32(ifd_id, tags::ROWS_PER_STRIP)
@@ -97,6 +97,21 @@ impl TiffPixelReader {
                 strip_offsets.len()
             )));
         }
+        Ok((rows_per_strip, strip_count))
+    }
+
+    pub(super) fn read_stripped_compressed_data(
+        &self,
+        name: &str,
+        ifd_id: IfdId,
+        compression: Compression,
+        dimensions: (u32, u32),
+        strip_offsets: &[u64],
+        strip_byte_counts: &[u64],
+    ) -> Result<Vec<u8>, WsiError> {
+        let (width, height) = dimensions;
+        let (rows_per_strip, strip_count) =
+            self.associated_strip_rows(name, ifd_id, height, strip_offsets, strip_byte_counts)?;
         strip_byte_counts[..strip_count]
             .iter()
             .try_fold(0u64, |total, count| total.checked_add(*count))
@@ -173,14 +188,9 @@ impl TiffPixelReader {
         strip_offsets: &[u64],
         strip_byte_counts: &[u64],
     ) -> Result<CpuTile, WsiError> {
-        validate_strip_metadata(name, strip_offsets, strip_byte_counts)?;
-
         let (width, height) = dimensions;
-        let rows_per_strip = self
-            .container
-            .get_u32(ifd_id, tags::ROWS_PER_STRIP)
-            .unwrap_or(height)
-            .max(1);
+        let (rows_per_strip, strip_count) =
+            self.associated_strip_rows(name, ifd_id, height, strip_offsets, strip_byte_counts)?;
         let total_bytes = checked_product_to_usize(
             &[u64::from(width), u64::from(height), 3],
             MAX_DECODED_IMAGE_BYTES,
@@ -188,17 +198,6 @@ impl TiffPixelReader {
         )
         .map_err(WsiError::DisplayConversion)?;
         let dst_stride = width as usize * 3;
-        let strip_count = height.div_ceil(rows_per_strip) as usize;
-        if strip_offsets.len() < strip_count || strip_byte_counts.len() < strip_count {
-            return Err(WsiError::UnsupportedFormat(format!(
-                "associated image '{}' expected at least {} strips for {} rows, found offsets={} byte_counts={}",
-                name,
-                strip_count,
-                height,
-                strip_offsets.len(),
-                strip_byte_counts.len()
-            )));
-        }
 
         let mut composed = vec![0u8; total_bytes];
         let strip_chunk_bytes =
@@ -374,7 +373,6 @@ impl TiffPixelReader {
                 job.tile_h,
                 offsets,
                 byte_counts,
-                BackendRequest::Auto,
             )?;
             Ok::<_, WsiError>((job, tile))
         };

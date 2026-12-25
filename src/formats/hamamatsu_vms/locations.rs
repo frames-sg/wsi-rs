@@ -1,22 +1,17 @@
-//! Where VMS tiles are stored.
-//!
-//! A VMS tile is one restart interval of a large baseline JPEG. Its location
-//! is that interval's entropy bytes, framed by a derived per-tile header
-//! (SOF set to the tile size, restart interval removed) and EOI. VMS files
-//! carry no per-tile index: the optional optimisation file records the first
-//! interval of each MCU row, and the reader finds the others by scanning the
-//! entropy-coded data for RSTn markers once, without decoding it.
+//! A VMS tile is one restart interval of a large baseline JPEG, framed by a
+//! derived per-tile header (SOF set to the tile size, restart interval zero)
+//! and EOI. VMS files carry no per-tile index. The optional optimisation file
+//! records the first interval of each MCU row, and the reader finds the others
+//! by scanning the entropy-coded data for RSTn markers once, without decoding it.
 
 use super::model::{VmsJpeg, VmsLevel};
 use super::slide::VmsReader;
 use super::*;
 
-/// EOI, the suffix of every tile stream.
 static EOI: std::sync::LazyLock<Arc<[u8]>> =
     std::sync::LazyLock::new(|| Arc::from(&[0xFF, 0xD9][..]));
 
 impl VmsJpeg {
-    /// The restart interval of tile `tile_index`, a `width` x `height` tile.
     fn tile_unit(
         &self,
         tile_index: usize,
@@ -24,8 +19,7 @@ impl VmsJpeg {
         height: u32,
     ) -> Result<EncodedUnit, WsiError> {
         let (start, stop) = self.checked_tile_entropy_bounds(tile_index)?;
-        // The interval ends with its two-byte RSTn marker, or EOI for the
-        // last tile; the suffix replaces it.
+        // Drop the trailing two-byte RSTn or EOI marker, which the suffix replaces.
         let end = stop
             .checked_sub(2)
             .filter(|end| *end > start)
@@ -35,16 +29,11 @@ impl VmsJpeg {
                     self.path.display()
                 ))
             })?;
-        EncodedUnit::builder(
-            Arc::clone(&self.location_path),
-            self.codec.clone(),
-            width,
-            height,
-        )
-        .segment(ByteRange::new(start, end - start))
-        .framing(StoredFraming::Prefixed)
-        .prefix_suffix(self.tile_prefix(width, height)?, Arc::clone(&EOI))
-        .build(self.file_len)
+        EncodedUnit::builder(Arc::clone(&self.path), self.codec.clone(), width, height)
+            .segment(ByteRange::new(start, end - start))
+            .framing(StoredFraming::Prefixed)
+            .prefix_suffix(self.tile_prefix(width, height)?, Arc::clone(&EOI))
+            .build(self.file_len)
     }
 }
 
@@ -65,7 +54,6 @@ impl VmsReader {
         TileLocation::stored_unit(tile.width, tile.height, unit)
     }
 
-    /// The full-resolution level that a DCT-scaled level decodes from.
     fn base_level_of(&self, level: &VmsLevel) -> Result<LevelIdx, WsiError> {
         self.slide
             .levels

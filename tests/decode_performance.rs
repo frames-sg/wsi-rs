@@ -1,5 +1,5 @@
-//! Native decode benchmark: CPU-only, Auto, resident Metal and Metal with readback.
-//! Validation and warmup are outside timed calls. Run this ignored test in release mode.
+//! Native decode benchmark. `WSI_RS_DECODE_MODE` is `cpu` (default), `auto`, `metal` or
+//! `metal-download`, which also times readback. Validation and warmup are untimed.
 use std::{path::Path, time::Instant};
 
 use serde_json::json;
@@ -225,17 +225,39 @@ impl PendingValidation {
     }
 }
 
-/// Longer controls for sub-millisecond native calls. Each capture identifies
-/// the original matrix cells; validation and caller startup stay outside timing.
-#[test]
-#[ignore = "requires WSI_RS_DECODE_STEADY_INPUT and WSI_RS_DECODE_OUTPUT"]
-fn native_decode_revisits() {
+/// Loads a CPU or Auto `native_decode_matrix` capture.
+fn load_capture() -> serde_json::Value {
     let input = std::env::var_os("WSI_RS_DECODE_STEADY_INPUT").expect("input capture");
     let capture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    assert!(matches!(capture["mode"].as_str().unwrap(), "cpu" | "auto"));
+    capture
+}
+
+fn capture_requests(row: &serde_json::Value) -> Vec<TileRequest> {
+    row["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pair| {
+            TileRequest::new(
+                0usize,
+                0usize,
+                row["level"].as_u64().unwrap() as u32,
+                pair[0].as_i64().unwrap(),
+                pair[1].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Repeats warm cells from a `native_decode_matrix` capture to measure sub-millisecond calls.
+#[test]
+#[ignore = "requires WSI_RS_DECODE_STEADY_INPUT and WSI_RS_DECODE_OUTPUT"]
+fn native_decode_revisits() {
+    let capture = load_capture();
     let path = Path::new(capture["source"].as_str().unwrap());
     let mode = capture["mode"].as_str().unwrap();
-    assert!(matches!(mode, "cpu" | "auto"));
     let reference = Slide::open_with_options(path, options(CacheConfig::default(), true)).unwrap();
     let mut results = Vec::new();
     for row in capture["results"].as_array().unwrap() {
@@ -243,20 +265,7 @@ fn native_decode_revisits() {
             continue;
         }
         let cache = bench::cache_profile(row["cache"].as_str().unwrap());
-        let requests = row["requests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|pair| {
-                TileRequest::new(
-                    0usize,
-                    0usize,
-                    row["level"].as_u64().unwrap() as u32,
-                    pair[0].as_i64().unwrap(),
-                    pair[1].as_i64().unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let requests = capture_requests(row);
         let expected = reference.read_tiles(&requests).unwrap();
         let slide = Slide::open_with_options(path, options(cache, mode == "cpu")).unwrap();
         for _ in 0..7 {
@@ -327,39 +336,21 @@ fn native_decode_revisits() {
     .unwrap();
 }
 
-/// Repeated fresh-reader controls for millisecond-scale matrix outliers. Opening
-/// and validation are excluded; concurrent wall timing retains caller startup.
+/// Repeats selected `fresh_reader` cells from a matrix capture to check millisecond-scale outliers.
 #[test]
 #[ignore = "requires a selected WSI_RS_DECODE_STEADY_INPUT capture and WSI_RS_DECODE_OUTPUT"]
 fn native_decode_fresh_readers() {
-    let input = std::env::var_os("WSI_RS_DECODE_STEADY_INPUT").expect("input capture");
-    let capture: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    let capture = load_capture();
     let path = Path::new(capture["source"].as_str().unwrap());
     let mode = capture["mode"].as_str().unwrap();
-    assert!(matches!(mode, "cpu" | "auto"));
     let reference = Slide::open_with_options(path, options(CacheConfig::default(), true)).unwrap();
     let mut results = Vec::new();
     for row in capture["results"].as_array().unwrap() {
         assert_eq!(row["phase"], "fresh_reader");
         let cache = bench::cache_profile(row["cache"].as_str().unwrap());
-        let requests = row["requests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|pair| {
-                TileRequest::new(
-                    0usize,
-                    0usize,
-                    row["level"].as_u64().unwrap() as u32,
-                    pair[0].as_i64().unwrap(),
-                    pair[1].as_i64().unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let requests = capture_requests(row);
         let expected = reference.read_tiles(&requests).unwrap();
-        // A warmup reader starts the process-wide codec pools, as earlier cells
-        // did for the matrix's later fresh readers.
+        // Start the process-wide codec pools, as earlier cells did for the matrix's fresh readers.
         let warmup = Slide::open_with_options(path, options(cache, mode == "cpu")).unwrap();
         for _ in 0..7 {
             validate(&warmup.read_tiles(&requests).unwrap(), &expected, true);

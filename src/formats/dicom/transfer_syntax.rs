@@ -1,5 +1,4 @@
-//! The transfer syntaxes this reader decodes, classified once per image so
-//! per-tile dispatch matches an enum rather than UID strings.
+//! Classifies transfer syntaxes once per image so per-tile dispatch avoids UID strings.
 
 use std::path::Path;
 
@@ -17,27 +16,22 @@ pub(super) const HTJ2K_TRANSFER_SYNTAX: &str = "1.2.840.10008.1.2.4.203";
 pub(super) const HTJ2K_LOSSLESS_TRANSFER_SYNTAX: &str = "1.2.840.10008.1.2.4.201";
 pub(super) const HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX: &str = "1.2.840.10008.1.2.4.202";
 
-/// A supported transfer syntax, by how its Pixel Data is stored and decoded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DicomTransferSyntax {
     /// Uncompressed Pixel Data in the dataset's byte order.
     Native { big_endian: bool },
     /// JPEG frames of one coding process.
     Jpeg(DicomJpegProcess),
-    /// JPEG 2000 or, when `ht`, HTJ2K codestreams. `lossless_only` marks the
-    /// syntaxes that admit only reversible coding.
+    /// `ht` selects HTJ2K. `lossless_only` syntaxes admit only reversible coding.
     Jp2k { ht: bool, lossless_only: bool },
     /// RLE Lossless frames.
     Rle,
-    /// JPEG-LS codestreams. `near_lossless` marks the syntax that admits a
-    /// nonzero `NEAR`, a bounded reconstruction error.
+    /// `near_lossless` admits a nonzero `NEAR`, a bounded reconstruction error.
     JpegLs { near_lossless: bool },
 }
 
-/// The JPEG coding process a JPEG transfer syntax declares.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DicomJpegProcess {
-    /// Baseline 8-bit DCT.
     Baseline,
     /// Extended or retired progressive DCT, which also carries 12-bit samples.
     Extended,
@@ -48,8 +42,6 @@ pub(super) enum DicomJpegProcess {
 }
 
 impl DicomTransferSyntax {
-    /// The classification of `uid`, or `None` when this reader cannot decode
-    /// that transfer syntax.
     pub(super) fn from_uid(uid: &str) -> Option<Self> {
         Some(match uid {
             uids::IMPLICIT_VR_LITTLE_ENDIAN | uids::EXPLICIT_VR_LITTLE_ENDIAN => {
@@ -89,22 +81,17 @@ impl DicomTransferSyntax {
         })
     }
 
-    /// The classification of `uid`, or an invalid-slide error naming `path`
-    /// when this reader cannot decode that transfer syntax.
     pub(super) fn supported(path: &Path, uid: &str) -> Result<Self, WsiError> {
         Self::from_uid(uid).ok_or_else(|| {
             WsiError::invalid_slide(path, format!("Unsupported transfer syntax {uid}"))
         })
     }
 
-    /// Whether Pixel Data is a sequence of encapsulated frames.
     pub(super) fn is_encapsulated(self) -> bool {
         !matches!(self, Self::Native { .. })
     }
 
-    /// Whether the transfer syntax itself is lossy; `None` for JPEG 2000,
-    /// HTJ2K and near-lossless JPEG-LS syntaxes whose codestreams may be
-    /// either.
+    /// Returns `None` when codestreams of this syntax may be lossy or lossless.
     pub(super) fn is_lossy(self) -> Option<bool> {
         match self {
             Self::Jpeg(process) => Some(!process.is_lossless()),
@@ -130,7 +117,6 @@ impl DicomTransferSyntax {
         }
     }
 
-    /// The compression of the stored Pixel Data.
     pub(super) fn source_compression(self, photometric_interpretation: &str) -> Compression {
         match self {
             Self::Native { .. } => Compression::None,
@@ -150,18 +136,14 @@ impl DicomJpegProcess {
         matches!(self, Self::Lossless | Self::LosslessSv1)
     }
 
-    /// Whether a frame with this SOF process and SOS predictor byte matches
-    /// the declared process.
-    pub(super) fn accepts(self, sof: j2k_jpeg::SofKind, lossless_predictor: Option<u8>) -> bool {
+    pub(super) fn accepts(self, sof: j2k_jpeg::SofKind, lossless_predictor: u8) -> bool {
         match self {
             // Scanners such as 3DHISTECH store progressive frames under the
             // baseline syntax. The decoder follows each frame's own DCT
             // process, and the precision check keeps the declared sample type.
             Self::Baseline | Self::Extended => sof != j2k_jpeg::SofKind::Lossless,
             Self::Lossless => sof == j2k_jpeg::SofKind::Lossless,
-            Self::LosslessSv1 => {
-                sof == j2k_jpeg::SofKind::Lossless && lossless_predictor == Some(1)
-            }
+            Self::LosslessSv1 => sof == j2k_jpeg::SofKind::Lossless && lossless_predictor == 1,
         }
     }
 }

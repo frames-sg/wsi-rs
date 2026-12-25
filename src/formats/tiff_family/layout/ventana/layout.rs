@@ -18,12 +18,10 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
         let mut properties = Properties::new();
         properties.insert("openslide.vendor", "ventana");
 
-        // Phase 1: Find and parse the iScan element from XMP for vendor properties.
         if let Some(xmp) = find_xmp_string(container) {
             parse_iscan_properties(&xmp, &mut properties);
         }
 
-        // Phase 2: Classify public associated images and the stitched pyramid.
         let mut pyramid_ifds = Vec::new();
         let mut associated_images: HashMap<String, AssociatedImage> = HashMap::new();
         let mut associated_sources: HashMap<String, TileSource> = HashMap::new();
@@ -38,19 +36,14 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
                 .to_ascii_lowercase();
 
             if let Some(name) = classify_associated_image(&desc) {
+                let tile_size = container
+                    .get_u32(ifd_id, tags::TILE_WIDTH)
+                    .ok()
+                    .zip(container.get_u32(ifd_id, tags::TILE_LENGTH).ok());
+                if matches!(tile_size, Some((0, _) | (_, 0))) {
+                    continue;
+                }
                 let compression = compression_or_none(container, ifd_id);
-                let source = if let (Ok(tile_width), Ok(tile_height)) = (
-                    container.get_u32(ifd_id, tags::TILE_WIDTH),
-                    container.get_u32(ifd_id, tags::TILE_LENGTH),
-                ) {
-                    if tile_width == 0 || tile_height == 0 {
-                        continue;
-                    }
-                    tiled_source(container, ifd_id, compression)
-                } else {
-                    let tables = jpeg_tables(container, ifd_id);
-                    lenient_stripped_source(container, ifd_id, compression, tables)
-                };
 
                 associated_images.insert(
                     name.clone(),
@@ -60,7 +53,10 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
                         3,
                     ),
                 );
-                associated_sources.insert(name, source);
+                associated_sources.insert(
+                    name,
+                    associated_source(container, ifd_id, compression, tile_size.is_some()),
+                );
                 continue;
             }
 
@@ -95,7 +91,6 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
 
         pyramid_ifds.sort_by_key(|ifd| Reverse(level_area(ifd.width, ifd.height)));
 
-        // Phase 3: Find level 0 XML (EncodeInfo) for public level-0 bounds.
         let level0_tile_width = pyramid_ifds[0].tile_width as i64;
         let level0_tile_height = pyramid_ifds[0].tile_height as i64;
         let encode_xml = find_encode_info_xml(container)?;
@@ -105,20 +100,6 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
             return Err(TiffParseError::Structure(
                 "Ventana BIF: no scanned areas found in XML".into(),
             ));
-        }
-
-        // Phase 4: Build every level from the XML-driven irregular tile grid.
-        let tile_advance_x = bif.tile_advance_x;
-        let tile_advance_y = bif.tile_advance_y;
-        if !tile_advance_x.is_finite()
-            || !tile_advance_y.is_finite()
-            || tile_advance_x <= 0.0
-            || tile_advance_y <= 0.0
-        {
-            return Err(TiffParseError::Structure(format!(
-                "Ventana: tile advance must be > 0 (got {}x{})",
-                tile_advance_x, tile_advance_y
-            )));
         }
 
         let level0_dims = ventana_level0_dimensions(&bif, level0_tile_width, level0_tile_height)?;
@@ -139,9 +120,8 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
             },
         );
 
-        // OpenSlide paints every reduced level from the level-0 tilemap, one
-        // stored-tile subtile per level-0 cell, so the overview directories'
-        // unstitched layout and blank filler are never shown.
+        // Following OpenSlide, reduced levels use the level-0 tilemap so the
+        // unstitched overview layout and blank filler are never shown.
         for (level_idx, info) in pyramid_ifds.iter().enumerate().skip(1) {
             let level_idx = u32::try_from(level_idx).map_err(|_| {
                 TiffParseError::Structure("Ventana BIF: level index overflows u32".into())
@@ -157,14 +137,16 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
                     pyramid_ifds[0].tile_height
                 )));
             }
-            let dims = ventana_public_level_dimensions(level0_dims, level_idx)?;
             let downsample = 1u32.checked_shl(level_idx).ok_or_else(|| {
                 TiffParseError::Structure(format!(
                     "Ventana BIF: level {level_idx} downsample overflows"
                 ))
             })?;
             levels.push(Level {
-                dimensions: dims,
+                dimensions: (
+                    level0_dims.0.div_ceil(u64::from(downsample)),
+                    level0_dims.1.div_ceil(u64::from(downsample)),
+                ),
                 downsample: f64::from(downsample),
                 tile_layout: ventana_tilemap_layout(&bif, downsample, &info.stored_level())?,
             });
@@ -179,24 +161,11 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
             );
         }
 
-        if let Some(comment) = pyramid_ifds
-            .first()
-            .map(|info| info.description.as_str())
-            .filter(|value| !value.is_empty())
-        {
-            properties.insert("openslide.comment", comment);
-        }
+        properties.insert("openslide.comment", pyramid_ifds[0].description.as_str());
 
-        // Phase 5: Compute dataset ID.
-        let property_ifd = pyramid_ifds
-            .first()
-            .map(|info| info.ifd_id)
-            .ok_or_else(|| {
-                TiffParseError::Structure("Ventana BIF: no pyramid IFDs found".into())
-            })?;
         SingleSceneTiffLayout {
             lowest_resolution_ifd: pyramid_ifds.last().unwrap().ifd_id,
-            property_ifd,
+            property_ifd: pyramid_ifds[0].ifd_id,
             identity_extra_strings: &[],
             axes: AxesShape::default(),
             levels,
@@ -209,8 +178,6 @@ impl TiffLayoutInterpreter for VentanaInterpreter {
         .finish(container)
     }
 }
-
-// ── Tiled IFD discovery ─────────────────────────────────────────────
 
 struct VentanaPyramidIfdInfo {
     ifd_id: IfdId,

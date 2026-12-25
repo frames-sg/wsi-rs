@@ -1,12 +1,8 @@
-//! Tile locations of strip-based TIFF levels: one unit per strip, and per
-//! sample plane, that the tile's rows fall in.
-
 use super::*;
 
 impl TiffPixelReader {
-    /// Each unit is a whole strip, `image_width` by its row count (the last
-    /// strip holds the remaining rows); its source region selects the tile's
-    /// columns and the rows inside that strip.
+    /// Returns one whole-strip unit per overlapped strip and sample plane. Each source
+    /// region selects the tile's pixels inside its strip.
     pub(super) fn stripped_level_location(
         &self,
         req: &TileRequest,

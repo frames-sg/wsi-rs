@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Read-only Python access to slide metadata, tile geometry, encoded payloads,
-//! and the byte locations of stored tiles.
-
 #![cfg(feature = "python")]
 #![deny(unsafe_code)]
 
@@ -115,8 +112,7 @@ impl PySlide {
         self.check_process()?;
         let count = coords.len()?;
         let limits = self.inner.limits();
-        // Extraction, native reads, and Python conversion can retain all three
-        // Rust vectors at once. Check their combined metadata before allocation.
+        // The three vectors below can all be live at once. Check their total before allocating.
         let item_bytes = std::mem::size_of::<(i64, i64)>()
             + std::mem::size_of::<wsi_rs::RawCompressedTile>()
             + std::mem::size_of::<CompressedTile>();
@@ -154,7 +150,7 @@ impl PySlide {
         let mut shared_payloads = SharedPayloadCache::default();
         for (tile, coords) in raw.into_iter().zip(coordinates) {
             let data = shared_payloads.bytes_for(py, &tile);
-            output.push(CompressedTile::new(&tile, coords, data)?);
+            output.push(CompressedTile::new(&tile, coords, data));
         }
         Ok(output)
     }
@@ -173,7 +169,7 @@ impl PySlide {
         plane: (u32, u32, u32),
     ) -> PyResult<PyTileLocation> {
         self.check_process()?;
-        let plane = self.plane(scene, series, level, plane)?;
+        let plane = PlaneSelection::new(plane.0, plane.1, plane.2);
         let request = TileRequest::new(scene, series, level, col, row).with_plane(plane);
         let location = py
             .detach(|| self.inner.tile_location(&request))
@@ -193,7 +189,7 @@ impl PySlide {
         plane: (u32, u32, u32),
     ) -> PyResult<PyLevelTileLocations> {
         self.check_process()?;
-        let plane = self.plane(scene, series, level, plane)?;
+        let plane = PlaneSelection::new(plane.0, plane.1, plane.2);
         let locations = py
             .detach(|| self.inner.level_tile_locations(scene, series, level, plane))
             .map_err(wsi_error)?;
@@ -227,7 +223,6 @@ impl PySlide {
         })
     }
 
-    /// Checks the level and `(z, c, t)` plane before any tile work.
     fn plane(
         &self,
         scene: usize,
@@ -264,8 +259,6 @@ fn wsi_error(error: WsiError) -> PyErr {
     wsi_error_with(&error, error.to_string())
 }
 
-/// `message` as the exception for `error`: `OSError` for I/O failures and
-/// `ValueError` for everything else.
 fn wsi_error_with(error: &WsiError, message: String) -> PyErr {
     if matches!(error, WsiError::Io(_) | WsiError::IoWithPath { .. }) {
         PyOSError::new_err(message)
@@ -274,7 +267,6 @@ fn wsi_error_with(error: &WsiError, message: String) -> PyErr {
     }
 }
 
-/// An empty vector with room for `count` items, or `MemoryError`.
 fn reserved<T>(count: usize) -> PyResult<Vec<T>> {
     let mut items = Vec::new();
     items
@@ -283,8 +275,7 @@ fn reserved<T>(count: usize) -> PyResult<Vec<T>> {
     Ok(items)
 }
 
-/// The first `count` items of `sequence`. An item that fails to convert
-/// raises its own exception type, with `label` and its index in the message.
+/// Conversion errors keep their exception type and gain `label` and the item index.
 fn extract_items<'py, T>(
     sequence: &Bound<'py, PySequence>,
     count: usize,

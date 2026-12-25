@@ -1,8 +1,8 @@
-//! Shared test-support helpers for the wsi_rs parity harness.
-
 #![allow(dead_code)]
 
-use wsi_rs::{LevelIdx, PlaneIdx, PlaneSelection, RegionRequest, SceneId, SeriesId};
+use std::io::{Read, Seek, SeekFrom};
+
+use wsi_rs::{EncodedUnit, LevelIdx, PlaneIdx, PlaneSelection, RegionRequest, SceneId, SeriesId};
 
 pub(crate) mod compare;
 pub(crate) mod corpus;
@@ -30,4 +30,20 @@ pub(crate) fn region_request(
         (w, h),
     )
     .with_plane(PlaneIdx::new(plane))
+}
+
+pub(crate) fn assemble_from_file(unit: &EncodedUnit) -> Vec<u8> {
+    let mut file = std::fs::File::open(unit.path()).expect("open located slide file");
+    let segments: Vec<Vec<u8>> = unit
+        .segments()
+        .iter()
+        .map(|segment| {
+            let mut bytes = vec![0; segment.length as usize];
+            file.seek(SeekFrom::Start(segment.offset)).unwrap();
+            file.read_exact(&mut bytes).unwrap();
+            bytes
+        })
+        .collect();
+    unit.assemble(segments.iter().map(Vec::as_slice))
+        .expect("assemble located segments")
 }

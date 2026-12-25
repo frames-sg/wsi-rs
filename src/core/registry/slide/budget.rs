@@ -1,8 +1,6 @@
-//! Output estimates, work sizes and limit checks for slide reads.
 use super::*;
 use crate::core::limits::ensure_within;
 
-/// Resource name of a tile's or associated image's estimated decoded size.
 pub(super) const ESTIMATED_OUTPUT: &str = "decoded tile/associated output";
 
 impl Slide {
@@ -40,8 +38,7 @@ impl Slide {
         self.checked_output_estimate(image.decoded_bytes())
     }
 
-    /// An estimated decoded size, when its arithmetic did not overflow and it
-    /// fits the decoded-output limit.
+    /// `None` means the size calculation overflowed.
     fn checked_output_estimate(&self, bytes: Option<u64>) -> Result<u64, WsiError> {
         let bytes = bytes.ok_or(WsiError::ResourceLimit {
             resource: ESTIMATED_OUTPUT,
@@ -160,8 +157,6 @@ pub(super) fn checked_rgba_bytes(
         })
 }
 
-/// `req`'s origin moved by `offset_px`, which must be finite and in `[0, 1)`
-/// on both axes.
 pub(super) fn subpixel_origin(
     req: &RegionRequest,
     offset_px: (f64, f64),

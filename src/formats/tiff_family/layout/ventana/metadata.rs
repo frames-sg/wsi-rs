@@ -2,11 +2,7 @@ use memchr::memmem;
 
 use super::*;
 
-// ── Detection helper ────────────────────────────────────────────────
-
-/// Check if an IFD has an XMP tag containing `<iScan`.
 pub(super) fn has_iscan_xmp(container: &TiffContainer, ifd_id: IfdId) -> bool {
-    // Try get_string first (type ASCII), fall back to get_bytes (type BYTE/Undefined).
     if let Ok(s) = container.get_string(ifd_id, tags::XMP) {
         return s.contains("iScan");
     }
@@ -15,18 +11,14 @@ pub(super) fn has_iscan_xmp(container: &TiffContainer, ifd_id: IfdId) -> bool {
         .is_ok_and(|bytes| memmem::find(bytes, b"iScan").is_some())
 }
 
-// ── XMP parsing ─────────────────────────────────────────────────────
-
-/// The iScan element of the first top-level IFD whose XMP tag holds one.
-/// The tag is searched as raw bytes whatever its type: an ASCII tag's text is
-/// a prefix of them, so it yields the same element start and attributes.
+/// Searches raw XMP bytes for any tag type. ASCII text is a prefix of those
+/// bytes, so both yield the same iScan attributes.
 pub(super) fn find_xmp_string(container: &TiffContainer) -> Option<String> {
     container.top_ifds().iter().find_map(|&ifd_id| {
         extract_iscan_fragment_bytes(container.get_bytes(ifd_id, tags::XMP).ok()?)
     })
 }
 
-/// Parse iScan attributes into vendor properties.
 pub(super) fn parse_iscan_properties(xmp: &str, properties: &mut Properties) {
     for (key, value) in parse_iscan_attributes(xmp) {
         if !value.is_empty() {
@@ -97,12 +89,8 @@ fn parse_iscan_attributes(xmp: &str) -> Vec<(String, String)> {
     attrs
 }
 
-// ── EncodeInfo XML discovery ────────────────────────────────────────
-
-/// Search IFD data for `<EncodeInfo>` XML containing the tile layout.
-/// Ventana stores this in one of the IFDs (typically as XMP or ImageDescription,
-/// or sometimes embedded in the strip/tile data). We search all IFDs for any
-/// tag payload that contains an `EncodeInfo` fragment.
+/// Searches only ImageDescription and XMP in top-level IFDs. Ventana may also
+/// embed `EncodeInfo` in strip or tile data, which is not searched.
 pub(super) fn find_encode_info_xml(container: &TiffContainer) -> Result<String, TiffParseError> {
     for &ifd_id in container.top_ifds() {
         for &tag in &[tags::IMAGE_DESCRIPTION, tags::XMP] {
@@ -118,7 +106,6 @@ pub(super) fn find_encode_info_xml(container: &TiffContainer) -> Result<String, 
     ))
 }
 
-/// Extract `<EncodeInfo ...>...</EncodeInfo>` from raw tag bytes.
 pub(super) fn extract_encode_info_bytes(bytes: &[u8]) -> Option<String> {
     const END_TAG: &[u8] = b"</EncodeInfo>";
     let fragment = &bytes[memmem::find(bytes, b"<EncodeInfo")?..];
@@ -126,7 +113,6 @@ pub(super) fn extract_encode_info_bytes(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&fragment[..end]).into_owned())
 }
 
-/// Extract `<iScan .../>` or `<iScan ...></iScan>` from raw tag bytes.
 pub(super) fn extract_iscan_fragment_bytes(bytes: &[u8]) -> Option<String> {
     const END_TAG: &[u8] = b"</iScan>";
     let fragment = &bytes[memmem::find(bytes, b"<iScan")?..];

@@ -52,8 +52,6 @@ impl ManagedSlideReader for DicomReader {
             let FrameLookup::Frame(image, _) = self.frame_for_request(req) else {
                 continue;
             };
-            // The first request of an image builds its index; the rest of
-            // that image's requests, and later reads, find it built.
             if image.frame_index_pending() {
                 image.ensure_encapsulated_frames_controlled(control)?;
             }
@@ -71,15 +69,7 @@ impl ManagedSlideReader for DicomReader {
         let mut frames = Vec::new();
         let mut unknown = false;
         for req in reqs {
-            let key = (
-                req.scene.get(),
-                req.series.get(),
-                req.level.get(),
-                req.plane.get(),
-                req.col,
-                req.row,
-            );
-            if !seen.insert(key) {
+            if !seen.insert(super::batch_plan::request_key(req)) {
                 continue;
             }
             match self.frame_for_request(req) {
@@ -95,7 +85,6 @@ impl ManagedSlideReader for DicomReader {
                 None => unknown = true,
             }
         }
-        // Frames not indexed yet reserve at least one encoded unit.
         Ok(if unknown {
             bytes.max(self.slide.encoded_unit_bytes)
         } else {
@@ -114,11 +103,9 @@ impl ManagedSlideReader for DicomReader {
 }
 
 impl DicomReader {
-    /// Encoded bytes a read of `req`'s frame holds, when known. Admission
-    /// reserves this per read, so a frame's indexed length lets concurrent
-    /// single-tile reads proceed together instead of each reserving the whole
-    /// per-unit limit. Sparse gaps decode no encoded bytes. `None` covers
-    /// frames not indexed yet and requests the read will reject.
+    /// Admission reserves this per read, so indexed lengths let concurrent
+    /// single-tile reads proceed instead of each reserving the per-unit limit.
+    /// `None` covers unindexed frames and requests the read will reject.
     fn known_frame_encoded_bytes(&self, req: &TileRequest) -> Option<u64> {
         match self.frame_for_request(req) {
             FrameLookup::Frame(image, frame_index) => image
@@ -144,10 +131,9 @@ impl DicomReader {
     }
 }
 
-/// Where a tile request's encoded bytes live.
 enum FrameLookup {
     Frame(Arc<DicomImage>, u32),
-    /// A sparse-grid position with no stored frame decodes no encoded bytes.
+    /// A sparse-grid position with no stored frame.
     Gap,
     /// Requests the read will reject.
     Unknown,

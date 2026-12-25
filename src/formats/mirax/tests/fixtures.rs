@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use image::{DynamicImage, ImageFormat, RgbImage};
 use tempfile::TempDir;
 
+use crate::error::WsiError;
+use crate::test_support::expect_error;
+
 const SLIDE_ID: &str = "SYNTHETIC";
 const IMAGE_SIDE: u32 = 16;
 
@@ -22,7 +25,6 @@ pub(super) struct MiraxFixture {
     pub(super) slidedat_path: PathBuf,
     pub(super) index_path: PathBuf,
     pub(super) data_path: PathBuf,
-    /// `IMAGE_FORMAT` of zoom levels 0, 1 and 2.
     formats: [&'static str; 3],
 }
 
@@ -31,8 +33,7 @@ impl MiraxFixture {
         Self::with_formats(["JPEG", "PNG", "BMP24"])
     }
 
-    /// A complete bundle whose zoom levels store images in `formats`
-    /// (`JPEG`, `PNG` or `BMP24`, as Slidedat.ini names them).
+    /// `formats` holds the Slidedat.ini `IMAGE_FORMAT` of zoom levels 0 to 2.
     pub(super) fn with_formats(formats: [&'static str; 3]) -> Self {
         let temp = tempfile::tempdir().expect("temporary MIRAX fixture directory");
         let path = temp.path().join("synthetic.mrxs");
@@ -44,7 +45,7 @@ impl MiraxFixture {
         fs::write(&path, b"synthetic MIRAX entry").expect("write MIRAX entry");
 
         let mut data = Vec::new();
-        let positions = append_record(&mut data, &position_buffer(false));
+        let positions = append_record(&mut data, &position_buffer());
 
         let mut hierarchy = Vec::new();
         let mut level0 = Vec::new();
@@ -172,6 +173,40 @@ impl MiraxFixture {
     pub(super) fn write_index(&self, bytes: &[u8]) {
         fs::write(&self.index_path, bytes).expect("write synthetic MIRAX index")
     }
+
+    /// Appends `payload` to the data file and stores its offset and length at
+    /// `fields` in the index.
+    pub(super) fn repoint_record(&self, fields: usize, payload: &[u8]) {
+        let mut data = fs::read(&self.data_path).expect("read synthetic MIRAX data file");
+        let record = append_record(&mut data, payload);
+        write_bytes(&self.data_path, &data);
+        let mut index = self.read_index();
+        set_i32(&mut index, fields, record.offset);
+        set_i32(&mut index, fields + 4, record.len);
+        self.write_index(&index);
+    }
+
+    /// Records 0 to 3 are the positions, macro, label and thumbnail.
+    pub(super) fn replace_nonhier_record(&self, record: usize, payload: &[u8]) {
+        let index = self.read_index();
+        let nonhier_table = read_u32(&index, 18);
+        let head = read_u32(&index, nonhier_table + record * 4);
+        let page = read_u32(&index, head + 4);
+        self.repoint_record(page + 16, payload);
+    }
+}
+
+#[track_caller]
+pub(super) fn error<T>(result: Result<T, WsiError>) -> WsiError {
+    expect_error(result, "operation unexpectedly succeeded")
+}
+
+pub(super) fn read_u32(bytes: &[u8], offset: usize) -> usize {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
+}
+
+pub(super) fn set_i32(bytes: &mut [u8], offset: usize, value: i32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 pub(super) fn encode_jpeg(width: u32, height: u32, bias: u8) -> Vec<u8> {
@@ -192,6 +227,17 @@ pub(super) fn encode_jpeg(width: u32, height: u32, bias: u8) -> Vec<u8> {
     .data
 }
 
+/// Inserts `count` maximum-length COM segments before the frame header.
+pub(super) fn with_comment_segments(jpeg: &[u8], count: usize) -> Vec<u8> {
+    let mut padded = jpeg[..2].to_vec();
+    for _ in 0..count {
+        padded.extend_from_slice(&[0xFF, 0xFE, 0xFF, 0xFF]);
+        padded.extend(std::iter::repeat_n(b'x', 65533));
+    }
+    padded.extend_from_slice(&jpeg[2..]);
+    padded
+}
+
 pub(super) fn patterned_pixels(width: u32, height: u32, bias: u8) -> Vec<u8> {
     let mut pixels = vec![0; width as usize * height as usize * 3];
     for y in 0..height {
@@ -205,7 +251,6 @@ pub(super) fn patterned_pixels(width: u32, height: u32, bias: u8) -> Vec<u8> {
     pixels
 }
 
-/// One `IMAGE_SIDE` square image in a Slidedat.ini `IMAGE_FORMAT`.
 fn encode_image(format: &str, bias: u8) -> Vec<u8> {
     match format {
         "JPEG" => encode_jpeg(IMAGE_SIDE, IMAGE_SIDE, bias),
@@ -215,7 +260,7 @@ fn encode_image(format: &str, bias: u8) -> Vec<u8> {
     }
 }
 
-fn encode_raster(format: ImageFormat, width: u32, height: u32, bias: u8) -> Vec<u8> {
+pub(super) fn encode_raster(format: ImageFormat, width: u32, height: u32, bias: u8) -> Vec<u8> {
     let rgb = RgbImage::from_raw(width, height, patterned_pixels(width, height, bias))
         .expect("valid synthetic MIRAX raster dimensions");
     let mut output = Cursor::new(Vec::new());
@@ -225,11 +270,11 @@ fn encode_raster(format: ImageFormat, width: u32, height: u32, bias: u8) -> Vec<
     output.into_inner()
 }
 
-fn position_buffer(compressed_layout: bool) -> Vec<u8> {
+pub(super) fn position_buffer() -> Vec<u8> {
     let mut positions = Vec::new();
     for y in 0..4i32 {
         for x in 0..4i32 {
-            positions.push(u8::from(compressed_layout));
+            positions.push(0);
             let (position_x, position_y) = if x == 3 && y == 3 {
                 (0, 0)
             } else {
@@ -267,7 +312,7 @@ impl IndexBytes {
     }
 
     fn set_i32(&mut self, offset: usize, value: i32) {
-        self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        set_i32(&mut self.bytes, offset, value);
     }
 
     fn set_u32(&mut self, offset: usize, value: usize) {

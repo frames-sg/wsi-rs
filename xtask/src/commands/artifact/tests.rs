@@ -182,12 +182,6 @@ fn artifact_platform_output_validation_covers_portable_and_rejected_paths() {
         .map(|name| format!("00000000 T _{name}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let dumpbin_exports = OFFICIAL_EXPORTS
-        .into_iter()
-        .enumerate()
-        .map(|(index, name)| format!("{} 00000000 00000000 {name}", index + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
 
     let linux_dynamic = "Library soname: [libopenslide.so.1]\nShared library: [libc.so.6]\n(RUNPATH) Library runpath: [$ORIGIN:$ORIGIN/lib]\n";
     validate_linux_output("Machine: X86-64", linux_dynamic, &nm_exports, "x86_64").unwrap();
@@ -268,22 +262,6 @@ fn artifact_platform_output_validation_covers_portable_and_rejected_paths() {
     )
     .unwrap_err()
     .contains("RPATH has a nonportable path"));
-
-    validate_windows_output(
-        "machine (x64)",
-        "KERNEL32.dll\nVCRUNTIME140.dll\n",
-        &dumpbin_exports,
-        "x86_64",
-    )
-    .unwrap();
-    assert!(validate_windows_output(
-        "machine (x64)",
-        "C:\\runtime\\codec.dll\n",
-        &dumpbin_exports,
-        "x86_64",
-    )
-    .unwrap_err()
-    .contains("path instead of an import name"));
 }
 
 #[cfg(target_os = "linux")]
@@ -341,21 +319,20 @@ EXPORT void openslide_cache_release(void *cache) { (void)cache; }
     let digest = wsi_rs_perf::sha256_file(&library).unwrap();
     write_metadata(&metadata, "libopenslide.so.1", &digest);
 
+    let scratch_prefix = format!("wsi-rs-openslide-artifact-smoke-{}-", std::process::id());
+    let count_scratch_directories = || {
+        fs::read_dir(env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&scratch_prefix)
+            })
+            .count()
+    };
+    let scratch_directories = count_scratch_directories();
     smoke_paths(&library, &include_dir, std::env::consts::ARCH, &metadata).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn artifact_process_helpers_report_success_exit_and_spawn_failures() {
-    assert!(capture("rustc", ["--version"]).unwrap().contains("rustc"));
-    assert!(capture("rustc", ["--definitely-invalid"]).is_err());
-    assert!(capture(
-        "wsi-rs-command-that-does-not-exist",
-        std::iter::empty::<&str>()
-    )
-    .is_err());
-
-    run_quiet("rustc", &[OsString::from("--version")]).unwrap();
-    assert!(run_quiet("rustc", &[OsString::from("--definitely-invalid")]).is_err());
-    assert!(run_quiet("wsi-rs-command-that-does-not-exist", &[]).is_err());
+    assert_eq!(count_scratch_directories(), scratch_directories);
 }

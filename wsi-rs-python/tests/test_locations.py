@@ -4,7 +4,6 @@
 
 import base64
 import json
-import multiprocessing
 import os
 from pathlib import Path
 import tempfile
@@ -12,7 +11,7 @@ import unittest
 import zlib
 
 import wsi_rs
-from test_reader import JPEG, J2K, ROOT, SECOND_JPEG, separate_tables, write_tiff, write_tiff_payloads
+from test_reader import JPEG, J2K, ROOT, SECOND_JPEG, run_forked, separate_tables, write_tiff, write_tiff_payloads
 
 PIXELS = bytes((index * 7) % 256 for index in range(16 * 16 * 3))
 
@@ -63,15 +62,15 @@ def place_uncompressed_units(location):
     return bytes(tile)
 
 
-def kerchunk_refs(slide, level=0):
-    """The Python README's reference builder: one byte range per chunk."""
-    width, height = slide.levels()[level]["dimensions"]
-    locations = slide.level_tile_locations(level=level)
+def kerchunk_refs(slide):
+    """The Python README's reference builder, kept in step by hand: one byte range per chunk."""
+    width, height = slide.levels()[0]["dimensions"]
+    locations = slide.level_tile_locations(level=0)
     tile = (locations.tile_width, locations.tile_height)
     refs, codec = {}, None
     for col, row, location in locations.tiles:
         if location.kind == "absent":
-            continue  # zarr fills missing chunks with fill_value
+            continue
         unit = location.units[0] if location.kind == "stored" and len(location.units) == 1 else None
         if (unit is None or len(unit.segments) != 1 or unit.framing not in ("standalone", "jpeg_tables")
                 or unit.stored_size != tile or unit.source_region != (0, 0, *location.tile_size)
@@ -181,8 +180,7 @@ class LocationTests(unittest.TestCase):
                          ("bare_payload", "deflate", "none", "rgb"))
         self.assertEqual(self.assert_round_trip(slide, 1, 0, unit).codec, "deflate")
 
-        # A compressed tile cannot carry a predictor, so its raw read is the
-        # decoded samples while the location keeps the stored stream.
+        # A compressed tile cannot carry a predictor, so its raw read returns decoded samples.
         differenced = horizontal_difference(PIXELS, 16, 3)
         write_tiff(self.path, [zlib.compress(differenced)] * 2, compression=8, photometric=2, extra_tags={317: (3, [2])})
         slide = wsi_rs.Slide(self.path)
@@ -279,6 +277,7 @@ class LocationTests(unittest.TestCase):
         (unit,) = slide.tile_location(0, 0).units
         del slide
         self.assertEqual(unit.assemble([bytearray(JPEG)]), JPEG)
+        self.assertEqual(unit.assemble(parts=[JPEG]), JPEG)
         with self.assertRaisesRegex(ValueError, "1 segments, but 2"):
             unit.assemble([JPEG, JPEG])
         with self.assertRaisesRegex(ValueError, "segment 0"):
@@ -299,21 +298,8 @@ class LocationTests(unittest.TestCase):
             slide.tile_location(9, 0)
 
     def test_forked_handles_are_rejected(self):
-        if "fork" not in multiprocessing.get_all_start_methods():
-            self.skipTest("requires the fork start method")
         write_tiff(self.path, [JPEG, SECOND_JPEG])
-        ctx = multiprocessing.get_context("fork")
-        queue = ctx.Queue()
-        process = ctx.Process(target=inherited_location_errors, args=(wsi_rs.Slide(self.path), queue))
-        process.start()
-        try:
-            errors = queue.get(timeout=10)
-        finally:
-            process.join(timeout=10)
-            if process.is_alive():
-                process.terminate()
-                process.join()
-            queue.close()
+        errors = run_forked(self, inherited_location_errors, wsi_rs.Slide(self.path))
         self.assertEqual(len(errors), 2)
         for error in errors:
             self.assertIn("fork", error)

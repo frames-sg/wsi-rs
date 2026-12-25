@@ -1,5 +1,3 @@
-//! Checked ETS headers and declared chunk-table bounds.
-
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;

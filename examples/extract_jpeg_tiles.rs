@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        let raw = slide.source().read_raw_compressed_tile(&req)?;
+        let raw = slide.read_raw_compressed_tile(&req)?;
         if raw.compression() != Compression::Jpeg
             || raw.width() != tile_width
             || raw.height() != tile_height

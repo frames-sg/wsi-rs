@@ -19,17 +19,6 @@ impl DicomBackend {
     ) -> Result<Arc<DicomSlide>, WsiError> {
         Ok(Arc::new(DicomSlide::parse_with_config(path, config)?))
     }
-
-    fn open_cached_or_parse(
-        &self,
-        path: &Path,
-        config: BackendOpenConfig,
-    ) -> Result<Box<DicomReader>, WsiError> {
-        let slide = self
-            .probe_cache
-            .take_or_parse(path, config, || DicomSlide::parse_with_config(path, config))?;
-        Ok(Box::new(DicomReader { slide }))
-    }
 }
 
 impl Default for DicomBackend {
@@ -66,7 +55,7 @@ impl ConfiguredFormatProbe for DicomBackend {
         }
         let budget = OpenBudget::new(config.limits);
         match parse_metadata_object_with_budget(path, budget.as_ref()) {
-            Ok(meta) if is_vl_wsi(meta.obj.meta().media_storage_sop_class_uid()) => {
+            Ok(meta) => {
                 let slide = Arc::new(DicomSlide::parse_selected_metadata_with_config(
                     path,
                     config,
@@ -76,14 +65,8 @@ impl ConfiguredFormatProbe for DicomBackend {
                 self.probe_cache.insert(key, config, slide);
                 Ok(ProbeResult::detected("dicom", ProbeConfidence::Definite))
             }
-            Ok(_) | Err(_) => Ok(ProbeResult::not_detected("")),
+            Err(_) => Ok(ProbeResult::not_detected("")),
         }
-    }
-}
-
-impl DatasetReader for DicomBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        Ok(self.open_cached_or_parse(path, BackendOpenConfig::deterministic())?)
     }
 }
 
@@ -93,6 +76,9 @@ impl ConfiguredDatasetReader for DicomBackend {
         path: &Path,
         config: BackendOpenConfig,
     ) -> Result<Box<dyn ManagedSlideReader>, WsiError> {
-        Ok(self.open_cached_or_parse(path, config)?)
+        let slide = self
+            .probe_cache
+            .take_or_parse(path, config, || DicomSlide::parse_with_config(path, config))?;
+        Ok(Box::new(DicomReader { slide }))
     }
 }

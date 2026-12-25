@@ -12,8 +12,7 @@ sha2 = "0.10"
 toml = "0.8"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
-# Keep corpus and library hashing off the software SHA-256 path, consistently
-# with the reader. Runtime CPU detection retains the portable fallback.
+# Hardware SHA-256, as in the reader. Runtime CPU detection keeps the portable fallback.
 sha2 = { version = "0.10", features = ["asm"] }
 
 [lints.rust]

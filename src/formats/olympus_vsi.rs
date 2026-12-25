@@ -2,12 +2,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::core::registry::{
-    BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, DatasetReader, FormatProbe,
+    BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, FormatProbe,
     ManagedSlideReader, ProbeConfidence, ProbeResult, SlideReader,
 };
 use crate::core::types::{
-    checked_grid_tile, CpuTile, Dataset, RawCompressedTile, TileCodecKind, TileLocation,
-    TileRequest,
+    CpuTile, Dataset, RawCompressedTile, RegularTile, TileCodecKind, TileLocation, TileRequest,
 };
 use crate::error::WsiError;
 
@@ -26,7 +25,7 @@ impl FormatProbe for OlympusVsiBackend {
         if detected {
             return Ok(ProbeResult::detected("olympus", ProbeConfidence::Definite));
         }
-        // Preserve the existing externally observable negative confidence.
+        // Callers can observe this confidence, so it stays Definite.
         Ok(ProbeResult {
             detected: false,
             vendor: String::new(),
@@ -36,13 +35,6 @@ impl FormatProbe for OlympusVsiBackend {
 }
 
 impl ConfiguredFormatProbe for OlympusVsiBackend {}
-
-impl DatasetReader for OlympusVsiBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
-        Ok(reader)
-    }
-}
 
 impl ConfiguredDatasetReader for OlympusVsiBackend {
     fn open_with_config(
@@ -81,7 +73,7 @@ impl SlideReader for OlympusVsiReader {
         let mut unique = std::collections::HashMap::new();
         let mut duplicates = Vec::new();
         for (slot, req) in reqs.iter().enumerate() {
-            let (scene, level, tile) = self.tile_for_request(req)?;
+            let (scene, _, tile) = self.tile_for_request(req)?;
             let key = (req.scene.get(), tile_key(req));
             if let Some(&source_slot) = unique.get(&key) {
                 duplicates.push((slot, source_slot));
@@ -96,6 +88,7 @@ impl SlideReader for OlympusVsiReader {
                 );
                 slots.push(slot);
             } else {
+                let level = &scene.levels[0];
                 output[slot] = Some(scene.background_tile(level.tile_width, level.tile_height)?);
             }
         }
@@ -116,13 +109,10 @@ impl SlideReader for OlympusVsiReader {
     }
 
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
-        let (scene, level, tile) = self.tile_for_request(req)?;
-        match tile {
-            Some(tile) => scene
-                .decode_tile(tile)
-                .map_err(|err| WsiError::tile_read(req, err.to_string())),
-            None => scene.background_tile(level.tile_width, level.tile_height),
-        }
+        crate::core::batch::exactly_one(
+            self.read_tiles_cpu(std::slice::from_ref(req))?,
+            "Olympus ETS tile",
+        )
     }
 
     fn tile_codec_kind(&self, req: &TileRequest) -> TileCodecKind {
@@ -146,26 +136,13 @@ impl SlideReader for OlympusVsiReader {
         scene.raw_compressed_tile(tile)
     }
 
-    /// The codestream's byte range in the scene's `.ets` file, from its tile
-    /// table; tiles the table leaves out are background and absent.
+    /// Tiles missing from the ETS tile table are background, reported as absent.
     fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
-        let (scene, level, tile) = self.tile_for_request(req)?;
+        let (scene, bounds, tile) = self.tile_for_request(req)?;
         let Some(tile) = tile else {
             return Ok(TileLocation::Absent);
         };
-        let clipped = |extent: u32, tile_size: u32, index: i64| {
-            let start = u64::try_from(index)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(u64::from(tile_size));
-            u64::from(extent)
-                .saturating_sub(start)
-                .min(u64::from(tile_size)) as u32
-        };
-        scene.tile_location(
-            tile,
-            clipped(level.width, level.tile_width, req.col),
-            clipped(level.height, level.tile_height, req.row),
-        )
+        scene.tile_location(tile, bounds.width, bounds.height)
     }
 
     #[cfg(feature = "metal")]
@@ -174,7 +151,7 @@ impl SlideReader for OlympusVsiReader {
         reqs: &[TileRequest],
         sessions: &crate::output::metal::MetalBackendSessions,
     ) -> Result<Vec<crate::output::metal::MetalDeviceTile>, WsiError> {
-        let stored = self.stored_jp2k_tiles(reqs, None)?;
+        let stored = self.stored_jp2k_tiles(reqs)?;
         crate::core::batch::map_tile_results(
             crate::decode::jp2k::decode_batch_jp2k_metal(
                 &stored.jobs(j2k_core::BackendRequest::Metal),
@@ -190,7 +167,7 @@ impl SlideReader for OlympusVsiReader {
         reqs: &[TileRequest],
         sessions: &crate::output::cuda::CudaBackendSessions,
     ) -> Result<Vec<crate::output::cuda::CudaDeviceTile>, WsiError> {
-        let stored = self.stored_jp2k_tiles(reqs, None)?;
+        let stored = self.stored_jp2k_tiles(reqs)?;
         crate::core::batch::map_tile_results(
             crate::decode::jp2k::decode_batch_jp2k_cuda(
                 &stored.jobs(j2k_core::BackendRequest::Cuda),
@@ -201,7 +178,6 @@ impl SlideReader for OlympusVsiReader {
     }
 }
 
-/// Stored ETS codestreams for device reads.
 #[cfg(any(feature = "metal", feature = "cuda"))]
 struct StoredJp2kTiles<'a> {
     payloads: Vec<Vec<u8>>,
@@ -223,20 +199,15 @@ impl StoredJp2kTiles<'_> {
 }
 
 impl OlympusVsiReader {
-    /// Reads each distinct stored tile once. Sparse background tiles have no
-    /// codestream, so device reads reject them rather than upload host pixels.
+    /// Sparse background tiles have no codestream, so device reads reject them
+    /// rather than upload host pixels.
     #[cfg(any(feature = "metal", feature = "cuda"))]
-    fn stored_jp2k_tiles(
-        &self,
-        reqs: &[TileRequest],
-        control: Option<&crate::ReadControl>,
-    ) -> Result<StoredJp2kTiles<'_>, WsiError> {
+    fn stored_jp2k_tiles(&self, reqs: &[TileRequest]) -> Result<StoredJp2kTiles<'_>, WsiError> {
         use std::collections::hash_map::Entry;
         let mut unique = std::collections::HashMap::new();
         let mut payloads = Vec::new();
         let mut slots = Vec::with_capacity(reqs.len());
         for req in reqs {
-            crate::core::read_control::check_cancelled_opt(control)?;
             let (scene, _, tile) = self.tile_for_request(req)?;
             let tile = tile.ok_or_else(|| WsiError::Unsupported {
                 reason: "device backend not available for sparse ETS background tile".into(),
@@ -260,38 +231,17 @@ impl OlympusVsiReader {
     fn tile_for_request(
         &self,
         req: &TileRequest,
-    ) -> Result<(&scene::EtsScene, &scene::EtsLevel, Option<&scene::EtsTile>), WsiError> {
-        let scene = self
+    ) -> Result<(&scene::EtsScene, RegularTile, Option<&scene::EtsTile>), WsiError> {
+        let (_, level) = self
             .slide
-            .scenes
-            .get(req.scene.get())
-            .ok_or(WsiError::SceneOutOfRange {
-                index: req.scene.get(),
-                count: self.slide.scenes.len(),
-            })?;
-        if req.series.get() != 0 {
-            return Err(WsiError::SeriesOutOfRange {
-                index: req.series.get(),
-                count: 1,
-            });
-        }
-        let level =
-            scene
-                .levels
-                .get(req.level.get() as usize)
-                .ok_or(WsiError::LevelOutOfRange {
-                    level: req.level.get(),
-                    count: scene.levels.len() as u32,
-                })?;
-        scene.axes.validate_plane(req.plane.get())?;
-        checked_grid_tile(
-            req,
-            u64::from(level.tiles_across),
-            u64::from(level.tiles_down),
-        )?;
-
-        let key = tile_key(req);
-        Ok((scene, level, scene.tiles.get(&key)))
+            .dataset
+            .level_at_plane(req.scene, req.series, req.level, req.plane)?;
+        let bounds = level
+            .regular_tile(req)?
+            .ok_or_else(|| WsiError::tile_read(req, "ETS levels are regular grids"))?;
+        // Dataset scenes are built in the order of `slide.scenes`.
+        let scene = &self.slide.scenes[req.scene.get()];
+        Ok((scene, bounds, scene.tiles.get(&tile_key(req))))
     }
 }
 
@@ -340,7 +290,6 @@ impl ManagedSlideReader for OlympusVsiReader {
     }
 }
 
-/// Whether `path` has a `.vsi` extension, in any case.
 pub(crate) fn is_vsi_path(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),

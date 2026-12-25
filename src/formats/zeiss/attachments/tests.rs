@@ -22,65 +22,11 @@ fn embedded_czi_rejects_oversized_plane_before_dependency_allocation() {
 }
 
 #[test]
-fn temporary_czi_blob_is_removed_after_success_and_failure() {
-    let directory = tempfile::tempdir().expect("temporary attachment directory");
-    for should_fail in [false, true] {
-        let mut temporary_path = None;
-        let result = with_temporary_czi_blob_in(directory.path(), b"embedded-czi", |path| {
-            temporary_path = Some(path.to_path_buf());
-            assert_eq!(
-                std::fs::read(path).expect("read open temporary blob"),
-                b"embedded-czi"
-            );
-            if should_fail {
-                Err(WsiError::DisplayConversion("injected parse failure".into()))
-            } else {
-                Ok(())
-            }
-        });
-        assert_eq!(result.is_err(), should_fail);
-        assert!(
-            !temporary_path.expect("closure observed path").exists(),
-            "temporary CZI attachment must be removed by Drop"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn precreated_symlink_cannot_redirect_temporary_attachment_write() {
-    use std::os::unix::fs::symlink;
-
-    let directory = tempfile::tempdir().expect("temporary attachment directory");
-    let outside = directory.path().join("outside");
-    std::fs::write(&outside, b"preserve-me").expect("write outside sentinel");
-    let predictable = directory.path().join("wsi-rs-zeiss-attachment.czi");
-    symlink(&outside, &predictable).expect("create hostile symlink");
-
-    let mut actual = None;
-    with_temporary_czi_blob_in(directory.path(), b"embedded-czi", |path| {
-        actual = Some(path.to_path_buf());
-        assert_ne!(path, predictable);
-        Ok(())
-    })
-    .expect("exclusive temporary attachment write");
-
-    assert_eq!(
-        std::fs::read(&outside).expect("outside sentinel"),
-        b"preserve-me"
-    );
-    assert!(!actual.expect("temporary path").exists());
-    assert!(predictable.is_symlink());
-}
-
-#[test]
 fn attachment_prefix_read_reports_offset_open_and_truncation_failures() {
     fn attachment(file_position: u64) -> AttachmentInfo {
         AttachmentInfo {
             index: 0,
             file_position,
-            file_part: 0,
-            content_guid: "00000000-0000-0000-0000-000000000000".into(),
             content_file_type: "JPG".into(),
             name: "Label".into(),
             data_size: 1,

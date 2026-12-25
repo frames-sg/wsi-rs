@@ -1,9 +1,6 @@
 use super::fixtures::*;
 use super::*;
-use ::image::{DynamicImage, ImageFormat};
-use std::io::Cursor;
 
-/// Distinct RGB16 samples of a 2x2 frame.
 const RGB16_2X2: [u16; 12] = [
     0x0102, 0x0304, 0x0506, 0x1112, 0x1314, 0x1516, 0x2122, 0x2324, 0x2526, 0x3132, 0x3334, 0x3536,
 ];
@@ -36,33 +33,6 @@ fn read_first_raw_compressed_tile(path: &Path) -> RawCompressedTile {
         .expect("read first raw compressed tile")
 }
 
-fn assert_ybr_full_raw_compressed_frame_is_ycbcr(file_name: &str, transfer_syntax: &'static str) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(file_name);
-    let codestream = vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9];
-    write_test_dicom(
-        &path,
-        TestDicomOptions {
-            transfer_syntax,
-            samples_per_pixel: 3,
-            photometric_interpretation: "YBR_FULL",
-            planar_configuration: Some(0),
-            pixel_spacing: Some("0.00025\\0.00025"),
-            shared_pixel_spacing: None,
-            pixel_data: TestPixelData::Encapsulated(codestream.clone()),
-            ..TestDicomOptions::native(Vec::new())
-        },
-    );
-
-    let raw = read_first_raw_compressed_tile(&path);
-    assert_eq!(raw.compression(), Compression::Jp2kYcbcr);
-    assert_eq!(
-        raw.photometric_interpretation(),
-        EncodedTilePhotometricInterpretation::YbrFull422
-    );
-    assert_eq!(raw.data(), codestream);
-}
-
 fn rgb_bytes(tile: &CpuTile) -> Vec<u8> {
     assert_eq!(tile.width, 2);
     assert_eq!(tile.height, 2);
@@ -78,17 +48,16 @@ fn native_frame_reads_are_concurrent_and_reject_source_replacement() {
     let path = dir.path().join("retained-native.dcm");
     write_test_dicom(&path, TestDicomOptions::native(test_rgb_pixel_data()));
     let slide = DicomSlide::parse(&path).expect("parse native DICOM slide");
-    let image = &slide.levels[0].parts[0];
-    let expected = image
-        .read_tile(0, 0, 0, BackendRequest::Cpu)
-        .expect("read native frame");
+    let level = &slide.levels[0];
+    let request = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
+    let expected = level.read_tile(&request).expect("read native frame");
 
     std::thread::scope(|scope| {
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
-                    image
-                        .read_tile(0, 0, 0, BackendRequest::Cpu)
+                    level
+                        .read_tile(&request)
                         .expect("read native frame concurrently")
                 })
             })
@@ -103,19 +72,12 @@ fn native_frame_reads_are_concurrent_and_reject_source_replacement() {
         &path,
         TestDicomOptions::native(vec![0; test_rgb_pixel_data().len()]),
     );
-    let error = image
-        .read_tile(0, 0, 0, BackendRequest::Cpu)
+    let error = level
+        .read_tile(&request)
         .expect_err("replacement source must be rejected");
     assert!(error
         .to_string()
         .contains("DICOM source changed after metadata was parsed"));
-}
-
-fn load_rgb_fixture(bytes: &[u8]) -> ::image::RgbImage {
-    match ::image::load(Cursor::new(bytes), ImageFormat::Pnm).expect("load JP2K reference PPM") {
-        DynamicImage::ImageRgb8(image) => image,
-        other => other.to_rgb8(),
-    }
 }
 
 #[test]
@@ -169,28 +131,61 @@ fn opens_explicit_vr_big_endian_native_rgb_16bit() {
 }
 
 #[test]
-fn native_twelve_bit_words_clear_unused_high_bits() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("native12.dcm");
-    let stored = [
-        0xf102_u16, 0xe304, 0xd506, 0xc112, 0xb314, 0xa516, 0x9122, 0x8324, 0x7526, 0x6132, 0x5334,
-        0x4536,
+fn native_raw_and_decoded_frames_share_normalized_twelve_bit_samples() {
+    let planes = [
+        0xf102_u16, 0xc112, 0x9122, 0x6132, // R plane
+        0xe304, 0xb314, 0x8324, 0x5334, // G plane
+        0xd506, 0xa516, 0x7526, 0x4536, // B plane
     ];
-    let expected = stored.map(|sample| sample & 0x0fff);
-    let pixels = le_words(&stored);
-    write_test_dicom(
-        &path,
-        TestDicomOptions {
-            bits_stored: 12,
-            high_bit: 11,
-            ..TestDicomOptions::uint16(TestPixelData::Native(pixels))
-        },
-    );
+    let rgb = RGB16_2X2.map(|sample| sample & 0x0fff).to_vec();
+    let gray = vec![0x0102_u16, 0x0112, 0x0122, 0x0132];
+    let gray_rgb = gray.iter().flat_map(|&sample| [sample; 3]).collect();
 
-    assert_eq!(
-        read_first_tile(&path).data.as_u16(),
-        Some(expected.as_slice())
-    );
+    for (photometric_interpretation, samples_per_pixel, stored, raw_samples, decoded) in [
+        ("RGB", 3, &planes[..], rgb.clone(), rgb),
+        ("MONOCHROME1", 1, &planes[..4], gray, gray_rgb),
+    ] {
+        for big_endian in [false, true] {
+            let context = format!("{photometric_interpretation}, big_endian={big_endian}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("native12.dcm");
+            let (transfer_syntax, pixels) = if big_endian {
+                (
+                    EXPLICIT_VR_BIG_ENDIAN_TRANSFER_SYNTAX,
+                    stored.iter().flat_map(|word| word.to_be_bytes()).collect(),
+                )
+            } else {
+                (uids::EXPLICIT_VR_LITTLE_ENDIAN, le_words(stored))
+            };
+            write_test_dicom(
+                &path,
+                TestDicomOptions {
+                    transfer_syntax,
+                    samples_per_pixel,
+                    photometric_interpretation,
+                    planar_configuration: (samples_per_pixel == 3).then_some(1),
+                    bits_stored: 12,
+                    high_bit: 11,
+                    ..TestDicomOptions::uint16(TestPixelData::Native(pixels))
+                },
+            );
+
+            let raw_bytes = raw_samples
+                .iter()
+                .flat_map(|sample| sample.to_ne_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                read_first_raw_compressed_tile(&path).data(),
+                raw_bytes,
+                "{context}"
+            );
+            assert_eq!(
+                read_first_tile(&path).data.as_u16(),
+                Some(decoded.as_slice()),
+                "{context}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -344,7 +339,6 @@ fn decodes_sixteen_bit_rle_lossless_rgb_frame() {
     assert_eq!(tile.data.as_u16().unwrap(), RGB16_2X2);
 }
 
-/// Lossless 16-bit JPEG 2000 codestream of [`RGB16_2X2`].
 fn rgb16_2x2_jpeg2000() -> Vec<u8> {
     j2k_native::encode(
         &le_words(&RGB16_2X2),
@@ -614,7 +608,6 @@ fn decodes_rle_monochrome_frames_to_gray_rgb() {
     let expected: Vec<u8> = gray8.iter().flat_map(|&gray| [gray; 3]).collect();
     assert_eq!(tile.data.as_u8().unwrap(), expected.as_slice());
 
-    // Twelve significant bits of 16: the stored high bits are masked off.
     let gray16 = [0xF123_u16, 0x0FFF, 0x0000, 0xA001, 0x0800, 0x0800];
     let native: Vec<u8> = gray16.iter().flat_map(|word| word.to_le_bytes()).collect();
     let tile = decode_rle_lossless_frame(
@@ -640,14 +633,11 @@ fn rle_frames_are_read_as_pydicom_reads_them() {
     };
     assert_eq!(decode(&frame).unwrap(), rgb);
 
-    // A last segment that runs on past its rows, as some encoders write it:
-    // the extra samples are discarded.
+    // Some encoders run the last segment past its rows.
     let mut overlong = frame.clone();
     overlong.extend_from_slice(&[0xFE, 0x55]);
     assert_eq!(decode(&overlong).unwrap(), rgb);
 
-    // A header naming more segments than the frame's samples is an error,
-    // not a frame read from its first segments.
     let mut extra_segment = frame.clone();
     extra_segment[0..4].copy_from_slice(&4u32.to_le_bytes());
     let end = extra_segment.len() as u32;
@@ -661,7 +651,6 @@ fn rle_frames_are_read_as_pydicom_reads_them() {
         })
     ));
 
-    // A segment that ends before its rows do is an error.
     assert!(matches!(
         decode(&frame[..frame.len() - 2]),
         Err(WsiError::Codec {
@@ -671,7 +660,6 @@ fn rle_frames_are_read_as_pydicom_reads_them() {
     ));
 }
 
-/// A JPEG-LS codestream of `samples`, interleaved, as j2k-jpegls encodes it.
 fn jpegls_encoded(samples: j2k_jpegls::JpegLsSamples<'_>, bit_depth: u8, near: u8) -> Vec<u8> {
     let mut options = j2k_jpegls::JpegLsEncodeOptions::new(bit_depth);
     options.near = near;
@@ -716,7 +704,6 @@ fn decodes_jpegls_lossless_rgb_frame_and_passes_its_codestream_through() {
 
 #[test]
 fn decodes_jpegls_gray_and_near_lossless_frames() {
-    // Twelve-bit gray words, as DICOM stores them in 16 bits.
     let gray12 = [0x0FFF_u16, 0x0123, 0x0800, 0x0000, 0x0ABC, 0x0007];
     let codestream = jpegls_encoded(
         j2k_jpegls::JpegLsSamples::U16 {
@@ -740,7 +727,6 @@ fn decodes_jpegls_gray_and_near_lossless_frames() {
     let expected: Vec<u16> = gray12.iter().flat_map(|&word| [word; 3]).collect();
     assert_eq!(tile.data.as_u16().unwrap(), expected.as_slice());
 
-    // A near-lossless stream decodes within its NEAR of the source.
     let rgb: Vec<u8> = (0..48u8).map(|value| value.wrapping_mul(37)).collect();
     let near = jpegls_encoded(
         j2k_jpegls::JpegLsSamples::U8 {
@@ -797,24 +783,29 @@ fn jpegls_frames_must_match_the_image_they_belong_to() {
 }
 
 #[test]
-fn rejects_rle_working_set_above_decoded_image_budget() {
+fn rejects_rle_and_jpegls_working_sets_above_decoded_image_budget() {
     let mut frame = vec![0; 64];
     frame[0..4].copy_from_slice(&1u32.to_le_bytes());
     frame[4..8].copy_from_slice(&64u32.to_le_bytes());
+    let (width, height, photometric) = (16_384, 8_193, "MONOCHROME2");
+    let bit_depth = DicomBitDepth::Eight;
 
-    let error = decode_rle_lossless_frame(
-        &frame,
-        16_384,
-        8_193,
-        1,
-        "MONOCHROME2",
-        DicomBitDepth::Eight,
-    )
-    .expect_err("oversized RLE working set must be rejected before allocation");
-    assert!(
-        matches!(error, WsiError::ResourceLimit { .. }),
-        "unexpected error: {error}"
-    );
+    for (result, expected) in [
+        (
+            decode_rle_lossless_frame(&frame, width, height, 1, photometric, bit_depth),
+            "DICOM RLE decoded working set",
+        ),
+        (
+            decode_jpegls_frame(&frame, width, height, 1, photometric, bit_depth),
+            "DICOM JPEG-LS decoded working set",
+        ),
+    ] {
+        let error = result.expect_err("oversized working set must be rejected before allocation");
+        assert!(
+            matches!(error, WsiError::ResourceLimit { resource, .. } if resource == expected),
+            "unexpected error: {error}"
+        );
+    }
 }
 
 #[test]
@@ -841,48 +832,37 @@ fn reads_htj2k_rpcl_raw_compressed_frame_without_dicom_padding() {
 }
 
 #[test]
-fn reads_htj2k_rpcl_ybr_full_raw_compressed_frame_as_ycbcr() {
-    assert_ybr_full_raw_compressed_frame_is_ycbcr(
-        "htj2k-rpcl-ybr-full.dcm",
-        HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-    );
-}
-
-#[test]
-fn reads_general_htj2k_ybr_full_raw_compressed_frame_as_ycbcr() {
-    assert_ybr_full_raw_compressed_frame_is_ycbcr(
-        "htj2k-general-ybr-full.dcm",
-        "1.2.840.10008.1.2.4.203",
-    );
-}
-
-#[test]
-fn reads_legacy_htj2k_ybr_full_422_raw_compressed_frame_as_ycbcr() {
-    for transfer_syntax in [HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX, HTJ2K_TRANSFER_SYNTAX] {
+fn reads_jpeg2000_family_ybr_raw_compressed_frames_as_ycbcr() {
+    let codestream = vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9];
+    for (transfer_syntax, photometric_interpretation) in [
+        (HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX, "YBR_FULL"),
+        (HTJ2K_TRANSFER_SYNTAX, "YBR_FULL"),
+        (HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX, "YBR_FULL_422"),
+        (HTJ2K_TRANSFER_SYNTAX, "YBR_FULL_422"),
+        (uids::JPEG2000_LOSSLESS, "YBR_RCT"),
+    ] {
+        let context = format!("{transfer_syntax} {photometric_interpretation}");
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("htj2k-legacy-ybr-full-422.dcm");
-        let codestream = vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9];
+        let path = dir.path().join("ybr.dcm");
         write_test_dicom(
             &path,
             TestDicomOptions {
-                transfer_syntax,
-                samples_per_pixel: 3,
-                photometric_interpretation: "YBR_FULL_422",
-                planar_configuration: Some(0),
-                pixel_spacing: Some("0.00025\\0.00025"),
-                shared_pixel_spacing: None,
-                pixel_data: TestPixelData::Encapsulated(codestream.clone()),
-                ..TestDicomOptions::native(Vec::new())
+                photometric_interpretation,
+                ..TestDicomOptions::encapsulated(transfer_syntax, codestream.clone())
             },
         );
 
         let raw = read_first_raw_compressed_tile(&path);
-        assert_eq!(raw.compression(), Compression::Jp2kYcbcr);
+        assert_eq!(raw.compression(), Compression::Jp2kYcbcr, "{context}");
+        assert_eq!((raw.width(), raw.height()), (2, 2), "{context}");
+        assert_eq!(raw.bits_allocated(), 8, "{context}");
+        assert_eq!(raw.samples_per_pixel(), 3, "{context}");
         assert_eq!(
             raw.photometric_interpretation(),
-            EncodedTilePhotometricInterpretation::YbrFull422
+            EncodedTilePhotometricInterpretation::YbrFull422,
+            "{context}"
         );
-        assert_eq!(raw.data(), codestream);
+        assert_eq!(raw.data(), codestream, "{context}");
     }
 }
 
@@ -1036,38 +1016,6 @@ fn transfer_syntax_classification_covers_every_supported_uid() {
 }
 
 #[test]
-fn reads_jpeg2000_ybr_rct_raw_compressed_frame_as_ycbcr() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("jpeg2000-ybr-rct.dcm");
-    let codestream = vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9];
-    write_test_dicom(
-        &path,
-        TestDicomOptions {
-            transfer_syntax: uids::JPEG2000_LOSSLESS,
-            samples_per_pixel: 3,
-            photometric_interpretation: "YBR_RCT",
-            planar_configuration: Some(0),
-            pixel_spacing: Some("0.00025\\0.00025"),
-            shared_pixel_spacing: None,
-            pixel_data: TestPixelData::Encapsulated(codestream.clone()),
-            ..TestDicomOptions::native(Vec::new())
-        },
-    );
-
-    let raw = read_first_raw_compressed_tile(&path);
-    assert_eq!(raw.compression(), Compression::Jp2kYcbcr);
-    assert_eq!(raw.width(), 2);
-    assert_eq!(raw.height(), 2);
-    assert_eq!(raw.bits_allocated(), 8);
-    assert_eq!(raw.samples_per_pixel(), 3);
-    assert_eq!(
-        raw.photometric_interpretation(),
-        EncodedTilePhotometricInterpretation::YbrFull422
-    );
-    assert_eq!(raw.data(), codestream);
-}
-
-#[test]
 fn decodes_jpeg2000_rgb_ybr_ict_and_ybr_rct_paths_independently() {
     let cases = [
         (
@@ -1121,7 +1069,7 @@ fn decodes_jpeg2000_rgb_ybr_ict_and_ybr_rct_paths_independently() {
         let tile = read_first_tile(&path);
         crate::test_support::assert_cpu_tile_matches_rgb_fixture_with_tolerance(
             &tile,
-            &load_rgb_fixture(reference),
+            &crate::test_support::load_fixture_rgb(reference),
             max_delta,
             mean_x100,
             name,

@@ -12,7 +12,6 @@ use super::Jp2kDecodeJob;
 use crate::core::types::CpuTile;
 use crate::error::WsiError;
 
-/// A tile's CPU decode failure as batch callers receive it.
 fn tile_error(error: WsiError) -> WsiError {
     WsiError::Codec {
         codec: "j2k",
@@ -28,12 +27,9 @@ pub(crate) fn decode_batch_jp2k(jobs: &[Jp2kDecodeJob<'_>]) -> Vec<Result<CpuTil
     record(Event::CpuJp2kBatches, 1);
     record(Event::CpuJp2kTiles, jobs.len());
     if jobs.len() == 2 {
-        // Two independent native decoders stay below j2k 0.10.0's four
-        // worst-case generic claims. Reuse the invoking Rayon pool instead of
-        // creating scoped codec threads, and consume each validated view once.
-        // Larger batches retain the codec's aggregate admission and scheduler.
-        // Singleton batches retain the established fallback: this specialization
-        // regressed constrained-cache concurrent singleton reads by 5–6%.
+        // J2K admits at least four worst-case claims. Two serial decoders
+        // can share the invoking pool without spawning codec threads.
+        // Larger batches need aggregate admission and scheduling.
         return crate::core::batch::install_codec_cpu(|| {
             use rayon::prelude::*;
             jobs.par_iter()
@@ -109,7 +105,6 @@ pub(super) fn try_decode_prepared_batch_jp2k_with_j2k(
     materialize_jp2k_batch_outputs(prepared, outputs).ok()
 }
 
-/// Each job's CPU tile from its decoded output, in job order.
 pub(super) fn materialize_jp2k_batch_outputs(
     prepared: &[PreparedJp2kJob<'_>],
     outputs: Vec<Vec<u8>>,

@@ -1,18 +1,13 @@
-//! Lossless, coefficient-domain JPEG cropping.
+//! Lossless JPEG cropping in the coefficient domain, as `jpegtran -crop` does.
 //!
-//! A crop entropy-decodes an MCU-aligned window of the source to quantized
-//! DCT blocks and entropy-codes that window as a new baseline JPEG, as
-//! `jpegtran -crop` does. Quantized coefficients and quant tables never
-//! change, so the crop decodes to the source's samples. Pixels of
-//! unsubsampled components match exactly; subsampled chroma can differ along
-//! the crop's edges, because fancy upsampling reads neighbouring blocks.
+//! Quantized coefficients and quant tables never change. Pixels of unsubsampled
+//! components match the source exactly. Subsampled chroma can differ along the
+//! crop's edges because fancy upsampling reads neighbouring blocks.
 //!
-//! j2k-jpeg does the cropping: [`j2k_jpeg::transcode::lossless_crop`] for one
-//! stored JPEG, and windowed coefficient extraction for JPEGs stacked into
-//! one image, which this module assembles and re-emits. What stays here is
-//! WSI policy: a single-JPEG crop that is not available returns the whole
-//! JPEG with the tile located in it, as JPEG 2000 and JPEG XR raw tiles cut
-//! from a larger image do.
+//! j2k-jpeg crops one stored JPEG. JPEGs stacked into one image are assembled
+//! here from its windowed coefficient extraction. When a single-JPEG crop is not
+//! available, the whole JPEG is returned with the tile located in it, as for
+//! JPEG 2000 and JPEG XR raw tiles cut from a larger image.
 
 mod blocks;
 mod source;
@@ -27,6 +22,7 @@ use j2k_jpeg::{JpegEncodeError, JpegError, SofKind};
 
 use super::dct_reemit::{encode_baseline_dct_image_with_markers, DctFrameMarkers};
 use super::frame::JpegFrameInfo;
+use crate::core::limits::ensure_within;
 use crate::core::types::{
     Compression, EncodedTilePhotometricInterpretation, PixelRect, RawCompressedTile,
 };
@@ -34,14 +30,11 @@ use crate::error::WsiError;
 use source::SourceFrame;
 use stack::{CropWindow, SourceStack, TouchedPart, WindowBlocks};
 
-/// The resources a crop's coefficient working set and output are charged to.
 const COEFFICIENT_RESOURCE: &str = "lossless JPEG crop DCT coefficients";
 const OUTPUT_RESOURCE: &str = "lossless JPEG crop output";
 /// JPEG's limit on the 8x8 blocks of one MCU (T.81 B.2.3).
 const MAX_BLOCKS_PER_MCU: u32 = 10;
 
-/// Result of a lossless JPEG crop: the cropped window, or the whole source
-/// when the crop does not fit its limits.
 #[derive(Debug, Clone)]
 pub(crate) struct LosslessJpeg {
     /// Standalone JPEG: a baseline crop, or the source unchanged, which may
@@ -50,22 +43,15 @@ pub(crate) struct LosslessJpeg {
     /// Dimensions encoded in its SOF.
     pub(crate) width: u32,
     pub(crate) height: u32,
-    /// The requested rectangle inside `data`'s image: (x, y, width, height).
-    /// x/y are non-zero when a crop starts at an earlier MCU boundary, or
-    /// when the whole source holds the request away from its origin.
+    /// The requested (x, y, width, height) within `data`, offset from its origin when
+    /// a crop starts at an earlier MCU boundary or the whole source is returned.
     pub(crate) tile_region: (u32, u32, u32, u32),
-    /// Bits, samples, and photometric interpretation of `data`.
     pub(crate) info: JpegFrameInfo,
 }
 
 impl LosslessJpeg {
-    /// A raw tile of this result that must cover a `tile` of (width, height).
-    ///
-    /// Color signalling is read back the way whole-image passthrough reads a
-    /// stored JPEG, so a crop and its source report the same photometric
-    /// interpretation. `tile_region` is set unless the image is exactly the
-    /// tile.
-    pub(crate) fn into_raw_tile(self, tile: (u32, u32)) -> Result<RawCompressedTile, WsiError> {
+    /// `tile_region`, which must cover a `tile` of (width, height).
+    pub(crate) fn checked_tile_region(&self, tile: (u32, u32)) -> Result<PixelRect, WsiError> {
         let (x, y, width, height) = self.tile_region;
         if (width, height) != tile {
             return Err(WsiError::Unsupported {
@@ -75,25 +61,29 @@ impl LosslessJpeg {
                 ),
             });
         }
-        let whole = (x, y, width, height) == (0, 0, self.width, self.height);
+        Ok(PixelRect::new(x, y, width, height))
+    }
+
+    /// The result must cover a `tile` of (width, height). Color signalling is read
+    /// back as whole-image passthrough reads it, so a crop and its source report the
+    /// same photometric interpretation.
+    pub(crate) fn into_raw_tile(self, tile: (u32, u32)) -> Result<RawCompressedTile, WsiError> {
+        let tile_region = self.checked_tile_region(tile)?;
         let raw = super::standalone_raw_jpeg_tile(self.data)?;
-        let builder = RawCompressedTile::builder(Compression::Jpeg)
-            .dimensions(raw.width(), raw.height())
+        Ok(RawCompressedTile::builder(Compression::Jpeg)
+            .dimensions(self.width, self.height)
             .bits_allocated(raw.bits_allocated())
             .samples_per_pixel(raw.samples_per_pixel())
-            .photometric_interpretation(raw.photometric_interpretation());
-        let builder = if whole {
-            builder
-        } else {
-            builder.tile_region(PixelRect::new(x, y, width, height))
-        };
-        Ok(builder.data(raw.into_data()).build()?)
+            .photometric_interpretation(raw.photometric_interpretation())
+            .tile_region_unless_whole(tile_region)
+            .data(raw.into_data())
+            .build()?)
     }
 }
 
-/// Worst-case entropy-coded bytes of one 8x8 block under the standard
-/// Huffman tables a crop writes: an 11-bit DC difference and 63 10-bit AC
-/// coefficients, each behind a code of up to 16 bits (1660 bits), doubled
+/// Worst-case entropy-coded bytes of one 8x8 block under the standard Huffman
+/// tables a crop writes. An 11-bit DC difference with a code of up to 11 bits and
+/// 63 10-bit AC coefficients with codes of up to 16 bits make 1660 bits, doubled
 /// for 0xFF byte stuffing.
 const MAX_CROP_BLOCK_BYTES: u64 = 416;
 /// Quantization and Huffman tables, frame and scan headers of a crop.
@@ -103,7 +93,6 @@ const CROP_HEADER_BYTES: u64 = 1024;
 /// multi-scan sources, accumulates a whole-image `i32` plane (256 more);
 /// the rest covers its restart index and result metadata.
 const MAX_EXTRACTED_BLOCK_BYTES: u64 = 2 * 64 * 2 + 64 * 4;
-/// Coefficient bytes per block of the cropped window.
 const WINDOW_BLOCK_BYTES: u64 = 64 * 2;
 
 /// Upper bound on the 8x8 blocks covering `width` x `height` pixels for any
@@ -114,53 +103,54 @@ fn max_blocks(width: u32, height: u32) -> u64 {
     side(width).saturating_mul(side(height)).saturating_mul(3)
 }
 
-/// Worst-case size of a lossless crop of a `width` x `height` rectangle
-/// from a `source_len`-byte JPEG. The crop copies the source's JFIF and
-/// Adobe segments, which the source length bounds.
+/// Worst-case crop size. `source_len` bounds the JFIF and Adobe segments copied
+/// from the source.
 pub(crate) fn lossless_crop_output_bound(source_len: u64, width: u32, height: u32) -> u64 {
     source_len
         .saturating_add(CROP_HEADER_BYTES)
         .saturating_add(max_blocks(width, height).saturating_mul(MAX_CROP_BLOCK_BYTES))
 }
 
-/// Upper bound on the coefficient working set of a crop of a `crop` (width,
-/// height) rectangle when its source JPEG is at most `source` (width,
-/// height): the whole source extracted, plus the cropped window. Admission
-/// reserves it before the source is read; it is never below the peak
-/// j2k-jpeg estimates from the source's headers
-/// ([`j2k_jpeg::transcode::estimate_dct_windows`]), which gates the crop.
+/// Upper bound on the coefficient working set for a source of at most `source`
+/// (width, height), extracted whole, plus the `crop` window. Admission reserves
+/// it before the source is read, so it must never be below the peak from
+/// [`j2k_jpeg::transcode::estimate_dct_windows`], which gates the crop.
 pub(crate) fn lossless_crop_coefficient_bound(source: (u32, u32), crop: (u32, u32)) -> u64 {
     max_blocks(source.0, source.1)
         .saturating_mul(MAX_EXTRACTED_BLOCK_BYTES)
         .saturating_add(max_blocks(crop.0, crop.1).saturating_mul(WINDOW_BLOCK_BYTES))
 }
 
-/// Coefficient budget of a crop of a `crop` (width, height) rectangle whose
-/// working set may hold `reservation` bytes: what remains once the
-/// `source_len` source bytes held, the JFIF/Adobe segments the crop copies
-/// out of them (at most `source_len` more) and the worst-case output are set
-/// aside.
-/// A single-JPEG crop whose extraction j2k-jpeg estimates above it returns
-/// the whole JPEG instead ([`lossless_crop_or_whole_jpeg`]); a stacked crop
-/// fails with [`WsiError::ResourceLimit`]. Either is decided before any
-/// entropy decoding.
+/// The source bytes, up to as many again for the JFIF/Adobe segments copied out
+/// of them, and the worst-case output.
+fn lossless_crop_set_aside(source_len: u64, crop: (u32, u32)) -> u64 {
+    source_len
+        .saturating_mul(2)
+        .saturating_add(lossless_crop_output_bound(source_len, crop.0, crop.1))
+}
+
+/// Coefficient budget left from `reservation` after [`lossless_crop_set_aside`].
 pub(crate) fn lossless_crop_coefficient_budget(
     reservation: u64,
     source_len: u64,
     crop: (u32, u32),
 ) -> u64 {
-    reservation.saturating_sub(
-        source_len
-            .saturating_mul(2)
-            .saturating_add(lossless_crop_output_bound(source_len, crop.0, crop.1)),
-    )
+    reservation.saturating_sub(lossless_crop_set_aside(source_len, crop))
 }
 
-/// The raw tile `rect` of the standalone JPEG `data`: a lossless crop, or
-/// `data` whole with `tile_region` locating `rect` when the crop does not
-/// fit. `working_set` is what admission reserved for `data`, the
-/// coefficients and the output together; `max_output_bytes` bounds the
-/// crop, as in [`lossless_crop_or_whole_jpeg`].
+/// Reservation whose [`lossless_crop_coefficient_budget`] is the
+/// [`lossless_crop_coefficient_bound`] of `source` and `crop`.
+pub(crate) fn lossless_crop_reservation(
+    source_len: u64,
+    source: (u32, u32),
+    crop: (u32, u32),
+) -> u64 {
+    lossless_crop_set_aside(source_len, crop)
+        .saturating_add(lossless_crop_coefficient_bound(source, crop))
+}
+
+/// [`lossless_crop_or_whole_jpeg`] as a raw tile. `working_set` is the admission
+/// reservation for `data`, the coefficients and the output together.
 pub(crate) fn lossless_crop_raw_tile(
     data: Vec<u8>,
     rect: PixelRect,
@@ -178,31 +168,26 @@ pub(crate) fn lossless_crop_raw_tile(
     .into_raw_tile(tile)
 }
 
-/// A crop j2k-jpeg did not make. Every codec error is sorted by variant.
 #[derive(Debug)]
 pub(super) enum CropFailure {
-    /// The stream is intact as far as it was read, but its crop is not
-    /// available: it needs more working storage than admitted, or j2k-jpeg
-    /// does not cut its coding. A single stored JPEG that raw passthrough
-    /// can describe is returned whole instead; otherwise this error stands.
+    /// The stream is intact as far as it was read, but the crop needs more storage
+    /// than admitted or j2k-jpeg does not cut its coding. A single JPEG that raw
+    /// passthrough can describe is returned whole instead.
     Unavailable(WsiError),
     /// The request or the stream is invalid. Nothing stands in for the crop.
     Invalid(WsiError),
 }
 
 impl CropFailure {
-    /// The error of a crop that has no whole JPEG to return instead.
     pub(super) fn into_error(self) -> WsiError {
         match self {
             Self::Unavailable(err) | Self::Invalid(err) => err,
         }
     }
 
-    /// Sorts a header-parse or coefficient-extraction error.
     pub(super) fn from_decode(err: JpegError) -> Self {
         match err {
-            // Working storage beyond what was admitted, which j2k-jpeg
-            // decides from the headers, before any entropy decoding.
+            // j2k-jpeg decides this from the headers, before any entropy decoding.
             JpegError::MemoryCapExceeded { requested, cap } => {
                 Self::Unavailable(WsiError::ResourceLimit {
                     resource: COEFFICIENT_RESOURCE,
@@ -210,7 +195,6 @@ impl CropFailure {
                     limit: cap as u64,
                 })
             }
-            // Valid JPEG the crop does not cut.
             JpegError::NotImplemented { .. }
             | JpegError::UnsupportedSof { .. }
             | JpegError::UnsupportedPredictor { .. }
@@ -232,9 +216,8 @@ impl CropFailure {
                         reason: format!("lossless JPEG crop rectangle is invalid: {err}"),
                     }),
             ),
-            // Everything else is a malformed or corrupt stream, or a codec
-            // failure. `JpegError` is non-exhaustive: a variant added later
-            // is an error too, never a silent whole-JPEG answer.
+            // `JpegError` is non-exhaustive, so a variant added later is an error too,
+            // never a silent whole-JPEG answer.
             err => Self::Invalid(WsiError::Jpeg(format!(
                 "lossless JPEG crop could not read its source: {err}"
             ))),
@@ -246,9 +229,8 @@ impl From<LosslessCropError> for CropFailure {
     fn from(err: LosslessCropError) -> Self {
         match err {
             LosslessCropError::Decode(err) => Self::from_decode(err),
-            // The coefficients are valid but baseline JPEG cannot hold them:
-            // 16-bit quantization values, or magnitudes beyond the baseline
-            // Huffman categories.
+            // Baseline JPEG cannot hold 16-bit quantization values or magnitudes beyond
+            // the baseline Huffman categories.
             LosslessCropError::Encode(JpegEncodeError::InvalidDctImage { reason }) => {
                 Self::Unavailable(WsiError::Unsupported {
                     reason: format!(
@@ -256,7 +238,6 @@ impl From<LosslessCropError> for CropFailure {
                     ),
                 })
             }
-            // The crop is larger than j2k-jpeg emits.
             LosslessCropError::Encode(JpegEncodeError::MemoryCapExceeded { requested, cap }) => {
                 Self::Unavailable(WsiError::ResourceLimit {
                     resource: OUTPUT_RESOURCE,
@@ -271,10 +252,9 @@ impl From<LosslessCropError> for CropFailure {
     }
 }
 
-/// Refuses a multi-component frame whose `sampling` factors (h, v) put more
-/// blocks in an MCU than JPEG allows. j2k-jpeg parses such a header, so a
-/// stream that breaks the standard this way would otherwise be handed on
-/// whole when its crop is unavailable.
+/// j2k-jpeg parses a multi-component header with more blocks per MCU than JPEG
+/// allows, so without this check such a stream could be handed on whole when its
+/// crop is unavailable.
 fn check_blocks_per_mcu(sampling: &[(u8, u8)]) -> Result<(), WsiError> {
     let blocks: u32 = sampling
         .iter()
@@ -292,28 +272,23 @@ fn check_blocks_per_mcu(sampling: &[(u8, u8)]) -> Result<(), WsiError> {
 /// quantized coefficients, or return the JPEG unchanged when the crop is not
 /// available.
 ///
-/// The crop is [`j2k_jpeg::transcode::lossless_crop`]'s: it starts at the
-/// MCU-grid corner at or above-left of (x, y) and ends at the requested far
-/// edges clamped to the source, so an aligned origin yields exactly the
-/// requested tile and `tile_region` locates the request otherwise. Baseline
-/// and progressive Huffman sources with 1 or 3 8-bit components are
-/// supported; the output is baseline sequential, keeps the source's
-/// JFIF/Adobe markers, component IDs and quant tables, and has no restart
-/// interval.
+/// The crop starts at the MCU-grid corner at or above-left of (x, y) and ends at
+/// the requested far edges clamped to the source. `tile_region` locates the
+/// request. Sources are baseline or progressive Huffman JPEGs with 1 or 3 8-bit
+/// components. The output is baseline sequential, keeps the source's JFIF/Adobe
+/// markers, component IDs and quant tables, and has no restart interval.
 ///
-/// `max_coefficient_bytes` bounds the extraction's working set as j2k-jpeg
-/// estimates it from the headers: the window's quantized blocks for a
-/// single-scan baseline source, the whole image's accumulation for a
-/// progressive or multi-scan one. When the estimate exceeds the budget,
-/// nothing is entropy-decoded and the result is `standalone` itself, with
-/// `tile_region` locating the clamped request in the whole image as a crop
-/// would. A crop larger than `max_output_bytes`, which the standard Huffman
-/// tables it is coded with can make of a source coded with optimized ones,
-/// also returns `standalone` when that fits. So does an 8-bit gray or
-/// 3-component baseline or progressive JPEG the crop does not cut, such as a
-/// progressive one with a restart interval. Other coding processes stay
-/// unsupported, and a malformed or corrupt stream is always an error
-/// ([`CropFailure`]).
+/// `max_coefficient_bytes` bounds the working set j2k-jpeg estimates from the
+/// headers. That is the window's blocks for a single-scan baseline source and the
+/// whole image for a progressive or multi-scan one. Over budget, nothing is
+/// entropy-decoded.
+///
+/// `standalone` is returned whole when the crop is over budget, when j2k-jpeg
+/// cannot cut it, such as with quantization values baseline JPEG cannot hold, or when
+/// the crop exceeds `max_output_bytes` and `standalone` does not. A crop uses the
+/// standard Huffman tables, so it can outgrow a source with optimized ones. Other
+/// coding processes stay unsupported. A malformed header is always an error, and
+/// corrupt entropy data is an error once it is decoded.
 pub(crate) fn lossless_crop_or_whole_jpeg(
     standalone: Vec<u8>,
     rect: (u32, u32, u32, u32),
@@ -365,10 +340,9 @@ pub(crate) fn lossless_crop_or_whole_jpeg(
     })
 }
 
-/// `standalone`'s frame from its headers, when it is an 8-bit gray or
-/// 3-component baseline or progressive Huffman JPEG, as raw JPEG passthrough
-/// describes them. A header j2k-jpeg parses but that breaks the JPEG
-/// standard is an error: such a stream is never handed on whole.
+/// `Some` only for 8-bit gray or 3-component baseline or progressive Huffman
+/// JPEGs. A header that j2k-jpeg parses but that breaks the JPEG standard is an
+/// error, so it is never handed on whole.
 fn whole_jpeg_info(standalone: &[u8]) -> Result<Option<JpegFrameInfo>, WsiError> {
     let Ok(header) = j2k_jpeg::Decoder::inspect(standalone) else {
         return Ok(None);
@@ -397,19 +371,16 @@ fn whole_jpeg_info(standalone: &[u8]) -> Result<Option<JpegFrameInfo>, WsiError>
     }))
 }
 
-/// [`lossless_crop_or_whole_jpeg`]'s crop for an image stored as standalone
-/// JPEGs stacked top to bottom, such as TIFF strips. `parts[i]` covers the
-/// rows starting at the sum of the previous parts' heights.
+/// [`lossless_crop_or_whole_jpeg`]'s crop for standalone JPEGs stacked top to
+/// bottom, such as TIFF strips.
 ///
-/// j2k-jpeg crops one JPEG, so the stack is assembled here from its windowed
-/// extraction of each part. Every part must share width, components,
-/// sampling factors and color signalling, every part the crop touches the
-/// same quant tables, and every part but the last must be a whole number of
-/// MCU rows tall. Only the MCU windows of the touched parts are
-/// entropy-decoded, one part at a time; `max_coefficient_bytes` bounds the
-/// cropped window's blocks plus the largest working set j2k-jpeg estimates
-/// for one touched part. No single stored JPEG holds the stack, so exceeding
-/// it returns [`WsiError::ResourceLimit`] before any entropy decoding.
+/// All parts must share width, components, sampling factors and color signalling,
+/// and the parts the crop touches must share quant tables. Every part but the last
+/// must be a whole number of MCU rows tall. Touched parts are entropy-decoded one
+/// at a time, so `max_coefficient_bytes` bounds the cropped window's blocks plus
+/// the largest working set of one touched part. No single stored JPEG holds the
+/// stack, so exceeding it returns [`WsiError::ResourceLimit`] before any entropy
+/// decoding.
 pub(crate) fn lossless_crop_jpeg_stack(
     parts: &[&[u8]],
     rect: (u32, u32, u32, u32),
@@ -420,13 +391,7 @@ pub(crate) fn lossless_crop_jpeg_stack(
     let window = CropWindow::new(rect, &stack)?;
     let touched = stack.touched_parts(&window)?;
     let requested = stack.coefficient_bytes(&window, &touched);
-    if requested > max_coefficient_bytes {
-        return Err(WsiError::ResourceLimit {
-            resource: COEFFICIENT_RESOURCE,
-            requested,
-            limit: max_coefficient_bytes,
-        });
-    }
+    ensure_within(COEFFICIENT_RESOURCE, requested, max_coefficient_bytes)?;
     crop_window(&stack, &window, &touched)
 }
 
@@ -441,8 +406,7 @@ fn check_nonzero_rect((_, _, width, height): (u32, u32, u32, u32)) -> Result<(),
     Ok(())
 }
 
-/// The far edges (x_end, y_end) of `rect` clamped to a `width` x `height`
-/// image. Its origin must lie inside the image.
+/// Returns the far edges (x_end, y_end) clamped to the image.
 fn clamp_rect(
     (x, y, w, h): (u32, u32, u32, u32),
     (width, height): (u32, u32),
@@ -462,8 +426,6 @@ fn clamp_rect(
     Ok((x_end.min(width), y_end.min(height)))
 }
 
-/// Entropy-decode `window` in the parts it touches and code its blocks as a
-/// new baseline JPEG.
 fn crop_window(
     stack: &SourceStack<'_>,
     window: &CropWindow,

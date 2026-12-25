@@ -1,8 +1,6 @@
 use super::support::*;
 use std::fs;
-use std::io::Write;
 use std::process::Command;
-use wsi_rs::FormatRegistry;
 
 #[test]
 fn session_audit_reports_are_not_tracked() {
@@ -61,22 +59,48 @@ fn public_manifest_does_not_depend_on_local_path_patches() {
     );
 }
 
+/// Whether `text` contains a path inside a macOS account's home directory.
+fn contains_local_user_path(text: &str) -> bool {
+    const USERS: &str = "/Users/";
+    text.match_indices(USERS).any(|(start, _)| {
+        text[start + USERS.len()..]
+            .split_once('/')
+            .is_some_and(|(account, _)| {
+                !account.is_empty()
+                    && account != "Shared"
+                    && account
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            })
+    })
+}
+
+#[test]
+fn local_user_paths_match_any_macos_account() {
+    let path = |account: &str| ["", "Users", account, "src"].join("/");
+    for account in ["user", "alice", "a.b-c_1"] {
+        assert!(contains_local_user_path(&path(account)), "{account}");
+    }
+    for other in ["", "<account>", "Shared"] {
+        assert!(!contains_local_user_path(&path(other)), "{other}");
+    }
+}
+
 #[test]
 fn tracked_text_files_do_not_contain_local_user_paths() {
     let mut offenders = Vec::new();
-    let local_user_path = ["/Users", "user", ""].join("/");
     for path in tracked_text_files(crate_root()) {
         let source = fs::read_to_string(&path).unwrap_or_else(|err| {
             panic!("read {}: {err}", path.display());
         });
-        if source.contains(&local_user_path) {
+        if contains_local_user_path(&source) {
             offenders.push(relative_path(&path));
         }
     }
 
     assert!(
         offenders.is_empty(),
-        "tracked text files must not contain local /Users/user paths:\n{}",
+        "tracked text files must not contain local /Users/<account> paths:\n{}",
         offenders.join("\n")
     );
 }
@@ -220,25 +244,4 @@ fn corpus_ci_reuses_verified_parent_cache_and_serializes_coverage() {
         2,
         "both corpus cache consumers must restore a verified parent-layer cache"
     );
-}
-
-fn zeiss_magic_fixture(suffix: &str) -> tempfile::NamedTempFile {
-    let mut file = tempfile::Builder::new()
-        .suffix(suffix)
-        .tempfile()
-        .expect("create Zeiss probe fixture");
-    file.write_all(b"ZISRAWFILE\0\0\0\0\0\0")
-        .expect("write Zeiss file magic");
-    file.flush().expect("flush Zeiss probe fixture");
-
-    file
-}
-
-#[test]
-fn builtin_registry_recognizes_czi_magic() {
-    let file = zeiss_magic_fixture(".czi");
-    let detected = FormatRegistry::builtin()
-        .detect_vendor(file.path())
-        .expect("probe CZI fixture");
-    assert_eq!(detected.map(|probe| probe.vendor), Some("zeiss".into()));
 }

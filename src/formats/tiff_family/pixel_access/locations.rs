@@ -1,11 +1,7 @@
-//! Tile locations: which byte ranges of the TIFF file hold each tile, read
-//! from the parsed IFDs without touching tile bodies.
+//! Stored byte ranges of TIFF tiles, from parsed IFDs and bounded header reads.
 //!
-//! Every tile of one plane source shares its codec description, JPEG tables
-//! and NDPI header bytes. They are built on a source's first location and
-//! kept in [`TiffLocations`], so a level enumeration costs one table lookup
-//! per tile, plus a small read of each JPEG tile's markers where the tags
-//! leave its color to them (see [`TiffPixelReader::unit_codec`]).
+//! [`TiffLocations`] keeps the codec, JPEG tables and NDPI header that a plane
+//! source's tiles share.
 
 use std::path::Path;
 
@@ -22,8 +18,6 @@ pub(super) use codec::{
 };
 use ndpi::NdpiParams;
 
-/// The slide file every unit refers to, and the per-source parameters
-/// shared by its tile locations.
 pub(super) struct TiffLocations {
     path: Arc<Path>,
     file_len: u64,
@@ -39,13 +33,10 @@ impl TiffLocations {
         }
     }
 
-    /// Whether `range` lies inside the file.
     fn holds(&self, range: ByteRange) -> bool {
         range.end().is_some_and(|end| end <= self.file_len)
     }
 
-    /// One `framing` unit of `codec` holding `range`, validated against the
-    /// file.
     fn unit(
         &self,
         (codec, framing): (EncodedCodec, StoredFraming),
@@ -63,15 +54,12 @@ impl TiffLocations {
     }
 }
 
-/// Leading bytes of a stored JPEG or J2K stream read to find its size:
-/// the headers before the first scan or tile-part, which real tiles keep
-/// within the first bound. A second, larger read covers long headers.
+/// Successive header read limits for JPEG and J2K sizes. The second covers long
+/// headers.
 const STREAM_HEADER_READ_BYTES: [u64; 2] = [4 * 1024, 64 * 1024];
 
-/// The (width, height) raw reads take from a JPEG, from its leading bytes:
-/// the raw scanner stops at the first scan, so the headers decide it. A
-/// `head` that is not the `complete` stream decides only once it reaches
-/// that scan; before it, a later SOF could still replace the size.
+/// The raw scanner stops at the first scan. A partial `head` must reach that scan
+/// because a later SOF could still replace the size.
 fn jpeg_header_size(head: &[u8], complete: bool) -> Option<(u32, u32)> {
     if !head.starts_with(&[0xFF, 0xD8]) || !(complete || jpeg_header_reaches_scan(head)) {
         return None;
@@ -81,10 +69,8 @@ fn jpeg_header_size(head: &[u8], complete: bool) -> Option<(u32, u32)> {
         .map(|info| (info.width, info.height))
 }
 
-/// The (width, height) raw reads take from a J2K stream or JP2/JPH file,
-/// from its leading bytes. JPEG 2000 inspection needs only the main header,
-/// but in a file it needs whole boxes, so a partial file is inspected
-/// through the start of its codestream box.
+/// JPEG 2000 inspection needs only the main header, but whole boxes in a file, so
+/// a partial file is inspected from its codestream box.
 fn j2k_header_size(head: &[u8], complete: bool) -> Option<(u32, u32)> {
     let input = if complete {
         head
@@ -127,17 +113,13 @@ fn jp2_codestream_start(head: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// What every tile of one plane source shares.
 enum SourceParams {
     /// Stored TIFF tiles or strips.
     Units(UnitCodec),
-    /// NDPI restart intervals and the whole-level JPEG they belong to.
     Ndpi(NdpiParams),
 }
 
 impl TiffPixelReader {
-    /// Where `req`'s encoded bytes are stored; see
-    /// [`SlideReader::tile_location`].
     pub(super) fn tiff_tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
         let source = self.tile_source_for(req)?;
         match source {
@@ -203,7 +185,6 @@ impl TiffPixelReader {
         }
     }
 
-    /// The cached parameters of `req`'s plane source, built on first use.
     /// Failures are not cached, so a transient read error is retried.
     fn location_params(
         &self,
@@ -260,9 +241,8 @@ impl TiffPixelReader {
             .cloned()
     }
 
-    /// The units of stored TIFF tile `tile_idx` (one per sample plane), or
-    /// `Absent` when the file stores no bytes for it. `source_region` is the
-    /// part of the stored tile the requested tile shows, and `clipped` the
+    /// Returns one unit per sample plane, or `Absent` when the file stores no bytes.
+    /// `source_region` is the shown part of the stored tile and `clipped` is the
     /// stored tile's size inside the image.
     fn stored_tile_location(
         &self,
@@ -328,13 +308,10 @@ impl TiffPixelReader {
         )?))
     }
 
-    /// The size a stored tile at `range` is encoded at. TIFF stores every
-    /// tile at the full `tile` size, but some writers encode JPEG and J2K
-    /// tiles clipped by the right or bottom edge at their `clipped` size, or
-    /// larger. Raw reads report the size in the stream's own header, so a
-    /// clipped tile's headers are read and parsed here with the same
-    /// functions; interior tiles add no reads. A stream whose size cannot be
-    /// read, or that raw reads would refuse as too small, keeps `tile`.
+    /// TIFF stores full-size tiles, but some writers encode JPEG and J2K edge tiles at
+    /// their `clipped` size or larger. Reads edge-tile headers to match the size raw
+    /// reads report. A size that is unreadable, or too small for raw reads, keeps
+    /// `tile`.
     fn stored_tile_size(
         &self,
         codec: &UnitCodec,
@@ -363,7 +340,6 @@ impl TiffPixelReader {
                 j2k_header_size(&head, complete)
             };
             if size.is_some() || complete {
-                // Raw reads refuse a stream smaller than the clipped tile.
                 return Ok(size
                     .filter(|&(width, height)| width >= clipped.0 && height >= clipped.1)
                     .unwrap_or(tile));
@@ -372,9 +348,7 @@ impl TiffPixelReader {
         Ok(tile)
     }
 
-    /// One unit of `codec` holding `range`, with the codec of its own color
-    /// markers where the tags leave its color to them. A range outside the
-    /// file is refused by the unit builder before any read.
+    /// The unit builder refuses a range outside the file, so its markers are not read.
     fn stored_unit(
         &self,
         req: &TileRequest,
@@ -398,8 +372,8 @@ impl TiffPixelReader {
         )
     }
 
-    /// A Ventana reduced-level cell: the `1 / subtiles_per_tile` share of a
-    /// stored tile, as [`Self::read_tiled_ifd_subtile`] crops it.
+    /// A Ventana reduced-level cell, `1 / subtiles_per_tile` of a stored tile per axis,
+    /// cropped as by [`Self::read_tiled_ifd_subtile`].
     fn subtile_location(
         &self,
         req: &TileRequest,

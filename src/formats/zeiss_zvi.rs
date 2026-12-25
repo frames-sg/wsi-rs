@@ -25,13 +25,10 @@ use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
 use crate::core::limits::{ensure_within, entry_bytes, reserved_map, reserved_vec};
 use crate::core::registry::{
     BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, ConservativeManagedReader,
-    DatasetReader, FormatProbe, ManagedSlideReader, OpenBudget, ProbeConfidence, ProbeResult,
-    SlideReader,
+    FormatProbe, ManagedSlideReader, OpenBudget, ProbeConfidence, ProbeResult, SlideReader,
 };
 use crate::core::types::*;
 use crate::decode::jpeg::decode_jpeg_rgb_region;
-#[cfg(test)]
-use crate::decode::jpeg::{decode_batch_jpeg, JpegDecodeJob};
 use crate::error::WsiError;
 use crate::properties::Properties;
 
@@ -44,8 +41,7 @@ const MAX_ZVI_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ZVI_STREAMS: usize = 32_768;
 const MAX_ZVI_PLANES: usize = 16_384;
 const MAX_ZVI_TAGS: usize = 16_384;
-/// Directory entries the location map reads: every stream, its storages and
-/// unused slots.
+/// Covers storages and unused slots as well as streams.
 const MAX_ZVI_DIRECTORY_ENTRIES: usize = 8 * MAX_ZVI_STREAMS;
 const MAX_ZVI_AXIS_INDEX: u32 = 65_535;
 
@@ -79,13 +75,6 @@ impl FormatProbe for ZeissZviBackend {
 }
 
 impl ConfiguredFormatProbe for ZeissZviBackend {}
-
-impl DatasetReader for ZeissZviBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
-        Ok(reader)
-    }
-}
 
 impl ConfiguredDatasetReader for ZeissZviBackend {
     fn open_with_config(

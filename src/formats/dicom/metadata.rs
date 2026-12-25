@@ -28,11 +28,10 @@ pub(super) struct ParsedDicomMetadata {
     pub(super) pixel_spacing: Option<(f64, f64)>,
     pub(super) objective_lens_power: Option<f64>,
     pub(super) source_icc_profiles: Vec<SourceIccProfile>,
-    /// Sample precision validated by [`Self::classify`]; 8-bit until then.
+    /// Placeholder 8-bit value until [`Self::classify`] validates it.
     pub(super) bit_depth: DicomBitDepth,
 }
 
-/// Stored sample precision of a supported DICOM image.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DicomBitDepth {
     /// BitsAllocated 8, BitsStored 8, HighBit 7.
@@ -60,6 +59,12 @@ impl DicomBitDepth {
         }
     }
 
+    /// `BitsStored`, when it leaves unused high bits in each stored word.
+    pub(super) fn significant_bits(self) -> Option<u16> {
+        let bits_stored = u16::from(self.bits_stored());
+        (bits_stored < self.bits_allocated()).then_some(bits_stored)
+    }
+
     pub(super) fn sample_type(self) -> SampleType {
         match self {
             Self::Eight => SampleType::Uint8,
@@ -73,7 +78,6 @@ impl DicomBitDepth {
 }
 
 impl ParsedDicomMetadata {
-    /// The image's role, from its Image Type alone.
     pub(super) fn role(&self) -> ImageRole {
         let image_type_refs = self
             .image_type
@@ -93,8 +97,6 @@ impl ParsedDicomMetadata {
         }
     }
 
-    /// Classify the image and, for supported roles, validate its pixel format
-    /// and record its sample precision.
     pub(super) fn classify(&mut self) -> Result<ImageRole, WsiError> {
         let role = self.role();
         if role != ImageRole::Ignore {
@@ -102,43 +104,40 @@ impl ParsedDicomMetadata {
         }
         Ok(role)
     }
+
+    /// Extends `obj` through the functional groups. Every other field precedes them.
+    pub(super) fn read_functional_groups(&mut self) -> Result<(), WsiError> {
+        self.obj =
+            reread_metadata_object_until(&self.path, tags::PIXEL_DATA, &self.source_identity)?;
+        self.pixel_spacing = optional_pixel_spacing_mpp(&self.obj)?;
+        Ok(())
+    }
 }
 
 pub(super) fn parse_metadata_object_with_budget(
     path: &Path,
     budget: &OpenBudget,
 ) -> Result<ParsedDicomMetadata, WsiError> {
-    // Stop after the top-level matrix geometry is available, but before pixel
-    // data. This keeps cold-open cheap while still building the correct
-    // pyramid geometry for tiled DICOM pyramids.
-    let meta = parse_metadata_object_until_with_budget(
-        path,
-        tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
-        budget,
-    )?;
+    // Matrix geometry precedes the functional groups, so stopping there keeps
+    // cold opens cheap. Only sparse grids need the per-frame positions.
+    let mut meta = parse_metadata_before_functional_groups(path, budget)?;
     if meta.dimension_organization_type.as_deref() == Some("TILED_SPARSE") {
-        return parse_metadata_object_full_with_budget(path, budget);
+        meta.read_functional_groups()?;
     }
     Ok(meta)
 }
 
-pub(super) fn parse_metadata_object_full_with_budget(
+/// Stops before the per-frame groups, which can be large and never hold the shared spacing.
+pub(super) fn reread_pixel_spacing(
     path: &Path,
-    budget: &OpenBudget,
-) -> Result<ParsedDicomMetadata, WsiError> {
-    parse_metadata_object_until_with_budget(path, tags::PIXEL_DATA, budget)
-}
-
-pub(super) type Level0Properties = (Option<(f64, f64)>, Option<f64>);
-
-pub(super) fn parse_level0_properties(path: &Path) -> Result<Level0Properties, WsiError> {
-    let obj = open_metadata_object_until(path, tags::PIXEL_DATA)?.object;
-    let pixel_spacing = optional_pixel_spacing_mpp(&obj)?;
-    let objective_lens_power = optional_f64_at(
-        &obj,
-        (tags::OPTICAL_PATH_SEQUENCE, 0, tags::OBJECTIVE_LENS_POWER),
+    source_identity: &FileIdentity,
+) -> Result<Option<(f64, f64)>, WsiError> {
+    let obj = reread_metadata_object_until(
+        path,
+        tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+        source_identity,
     )?;
-    Ok((pixel_spacing, objective_lens_power))
+    optional_pixel_spacing_mpp(&obj)
 }
 
 pub(super) fn optional_pixel_spacing_mpp(
@@ -159,9 +158,9 @@ pub(super) fn optional_pixel_spacing_mpp(
     optional_pair_f64_at(obj, tags::PIXEL_SPACING)
 }
 
-fn parse_metadata_object_until_with_budget(
+/// Leaves `pixel_spacing` unset because the shared functional groups take precedence for it.
+pub(super) fn parse_metadata_before_functional_groups(
     path: &Path,
-    stop_tag: dicom_core::Tag,
     budget: &OpenBudget,
 ) -> Result<ParsedDicomMetadata, WsiError> {
     if matches!(
@@ -174,7 +173,11 @@ fn parse_metadata_object_until_with_budget(
         )));
     }
 
-    let opened = open_metadata_object_until_with_budget(path, stop_tag, budget)?;
+    let opened = open_metadata_object_until_with_budget(
+        path,
+        tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+        budget,
+    )?;
     let obj = opened.object;
 
     if !is_vl_wsi(obj.meta().media_storage_sop_class_uid()) {
@@ -217,11 +220,6 @@ fn parse_metadata_object_until_with_budget(
         path,
     )?;
     let dimension_organization_type = optional_string(&obj, tags::DIMENSION_ORGANIZATION_TYPE)?;
-    let pixel_spacing = if stop_tag == tags::PIXEL_DATA {
-        optional_pixel_spacing_mpp(&obj)?
-    } else {
-        None
-    };
     let samples_per_pixel = optional_u32(&obj, tags::SAMPLES_PER_PIXEL)?
         .unwrap_or(1)
         .try_into()
@@ -261,7 +259,7 @@ fn parse_metadata_object_until_with_budget(
         total_pixel_matrix_columns,
         total_pixel_matrix_rows,
         dimension_organization_type,
-        pixel_spacing,
+        pixel_spacing: None,
         objective_lens_power,
         source_icc_profiles,
         bit_depth: DicomBitDepth::Eight,
@@ -605,16 +603,15 @@ pub(super) fn parse_sparse_tile_map_with_budget(
         .unwrap_or(u64::MAX)
         .saturating_mul(32);
     budget.retain_index(index_bytes)?;
-    let mut map = HashMap::new();
-    map.try_reserve(items.len())
-        .map_err(|_| WsiError::ResourceLimit {
-            resource: "tile/frame index",
-            requested: index_bytes,
-            limit: budget.limits().tile_index_bytes(),
-        })?;
+    let mut map = crate::core::limits::reserved_map(
+        items.len(),
+        "tile/frame index",
+        index_bytes,
+        budget.limits().tile_index_bytes(),
+    )?;
 
     for (frame_index, item) in items.iter().enumerate() {
-        let col_position = required_u32_at_item(
+        let col_position = required_u32(
             item,
             (
                 tags::PLANE_POSITION_SLIDE_SEQUENCE,
@@ -623,7 +620,7 @@ pub(super) fn parse_sparse_tile_map_with_budget(
             ),
             "ColumnPositionInTotalImagePixelMatrix",
         )?;
-        let row_position = required_u32_at_item(
+        let row_position = required_u32(
             item,
             (
                 tags::PLANE_POSITION_SLIDE_SEQUENCE,
@@ -644,7 +641,7 @@ pub(super) fn parse_sparse_tile_map_with_budget(
     Ok(map)
 }
 
-pub(super) fn is_vl_wsi(sop_class_uid: &str) -> bool {
+fn is_vl_wsi(sop_class_uid: &str) -> bool {
     sop_class_uid == uids::VL_WHOLE_SLIDE_MICROSCOPY_IMAGE_STORAGE
 }
 
@@ -714,11 +711,11 @@ pub(super) fn optional_string(
 }
 
 pub(super) fn required_u32(
-    obj: &DefaultDicomObject,
-    tag: dicom_core::Tag,
+    obj: &dicom_object::InMemDicomObject,
+    selector: impl Into<dicom_core::ops::AttributeSelector>,
     name: &str,
 ) -> Result<u32, WsiError> {
-    obj.element(tag)
+    obj.entry_at(selector)
         .map_err(|_| WsiError::DisplayConversion(format!("missing {name}")))?
         .to_int::<u32>()
         .map_err(|err| WsiError::DisplayConversion(format!("invalid {name}: {err}")))
@@ -769,17 +766,6 @@ pub(super) fn verify_optional_int(
         )),
         _ => Ok(()),
     }
-}
-
-pub(super) fn required_u32_at_item(
-    obj: &dicom_object::InMemDicomObject,
-    selector: impl Into<dicom_core::ops::AttributeSelector>,
-    name: &str,
-) -> Result<u32, WsiError> {
-    obj.entry_at(selector)
-        .map_err(|_| WsiError::DisplayConversion(format!("missing {name}")))?
-        .to_int::<u32>()
-        .map_err(|err| WsiError::DisplayConversion(format!("invalid {name}: {err}")))
 }
 
 pub(super) fn optional_f64_at(

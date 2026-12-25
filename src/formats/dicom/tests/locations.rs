@@ -1,18 +1,17 @@
 use super::fixtures::*;
 use super::runtime::{
-    dataset_for_levels, reader_and_first_image, test_dicom_image_with_transfer_syntax, tile_request,
+    reader_and_first_image, reader_for_levels, test_dicom_image_with_transfer_syntax, tile_request,
 };
 use super::*;
 use crate::core::types::{
     ByteOrder, ByteRange, PixelRect, PlanarConfiguration, StoredFraming, TileLocation,
 };
 use crate::decode::jp2k::{decode_batch_jp2k, Jp2kDecodeJob};
-use crate::formats::dicom::image::DicomLocationFile;
 use crate::test_support::locations::{assembled, single_unit};
 
 const RGB_CODESTREAM: &[u8] = include_bytes!("../../../../tests/fixtures/jp2k/rgb_nomct.j2k");
 
-/// A JPEG with an even byte count, so its DICOM fragment needs no padding.
+/// Even length avoids DICOM fragment padding.
 fn even_length_jpeg(width: u16, height: u16, seed: u8) -> Vec<u8> {
     let mut jpeg = encode_test_jpeg_rgb(width, height, seed);
     if jpeg.len() % 2 == 1 {
@@ -22,7 +21,6 @@ fn even_length_jpeg(width: u16, height: u16, seed: u8) -> Vec<u8> {
     jpeg
 }
 
-/// A 32x24 slide of four 16x16 JPEG frames; the bottom row is cut to 8 rows.
 fn write_jpeg_grid(path: &Path) -> Vec<Vec<u8>> {
     let frames = (0..4)
         .map(|seed| even_length_jpeg(16, 16, seed * 40))
@@ -104,34 +102,51 @@ fn jpeg_frame_locations_assemble_to_raw_tiles_that_decode_like_read_tile() {
 }
 
 #[test]
-fn jpeg_tile_location_rejects_replaced_source() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn tile_location_rejects_replaced_source() {
+    let fixtures = tempfile::tempdir().unwrap();
+    let jpeg = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/public_dicom/progressive-sof2.dcm");
-    for cache_location_file in [true, false] {
-        let path = dir
-            .path()
-            .join(format!("replaced-{cache_location_file}.dcm"));
-        std::fs::copy(&fixture, &path).unwrap();
-        let slide = Slide::open(&path).unwrap();
-        if cache_location_file {
-            slide.tile_location(&tile_request(0, 0)).unwrap();
+    let native = fixtures.path().join("native.dcm");
+    write_test_dicom(&native, TestDicomOptions::native(test_rgb_pixel_data()));
+    let rle = fixtures.path().join("rle.dcm");
+    let frame = rle_rgb_frame(&[255, 0, 0, 255], &[0, 255, 0, 255], &[0, 0, 255, 0]);
+    write_test_dicom(
+        &rle,
+        TestDicomOptions::encapsulated(RLE_TRANSFER_SYNTAX, frame),
+    );
+
+    let mut violations = Vec::new();
+    for (syntax, fixture) in [("JPEG", &jpeg), ("native", &native), ("RLE", &rle)] {
+        for located_before in [true, false] {
+            // Opening a slide also reads its siblings, so each case has its own directory.
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("source.dcm");
+            std::fs::copy(fixture, &path).unwrap();
+            let slide = Slide::open(&path).unwrap();
+            if located_before {
+                slide.tile_location(&tile_request(0, 0)).unwrap();
+            }
+
+            std::fs::rename(&path, path.with_extension("original")).unwrap();
+            let mut replacement = std::fs::read(fixture).unwrap();
+            replacement.extend_from_slice(&[0; 16]);
+            std::fs::write(&path, replacement).unwrap();
+
+            let location = slide.tile_location(&tile_request(0, 0));
+            let rejected = matches!(
+                &location,
+                Err(WsiError::InvalidSlide { message, .. })
+                    if message.contains("DICOM source changed after metadata was parsed")
+            );
+            if !rejected {
+                violations.push((syntax, located_before, location));
+            }
         }
-
-        std::fs::rename(&path, path.with_extension("original")).unwrap();
-        let mut replacement = std::fs::read(&fixture).unwrap();
-        replacement.extend_from_slice(&[0; 16]);
-        std::fs::write(&path, replacement).unwrap();
-
-        let error = slide
-            .tile_location(&tile_request(0, 0))
-            .expect_err("location tail reads must reject a replacement source");
-        assert!(matches!(
-            error,
-            WsiError::InvalidSlide { message, .. }
-                if message.contains("DICOM source changed after metadata was parsed")
-        ));
     }
+    assert!(
+        violations.is_empty(),
+        "(syntax, located before, location): {violations:?}"
+    );
 }
 
 #[test]
@@ -472,8 +487,7 @@ fn twelve_bit_rle_raw_frames_keep_stored_words_and_report_significant_bits() {
         "RLE bytes pass through unchanged"
     );
 
-    // Decoding all 16 bits keeps the stored high bits; masking them to the
-    // significant bits gives read_tile's samples.
+    // Decode all 16 bits so the stored high bits survive.
     let decoded = decode_rle_lossless_frame(
         raw.data(),
         2,
@@ -527,9 +541,7 @@ fn rle_frames_pass_through_as_bare_payloads_with_their_padding() {
     );
 }
 
-/// A sparse 8x8 grid storing frame 0 at (0, 0) in two fragments and frame 1
-/// at (2, 1) in a fragment that `bad_frame_len` may extend past the end of
-/// the 10000-byte file.
+/// `bad_frame_len` may extend frame 1, at (2, 1), past the 10000-byte file.
 fn sparse_reader(bad_frame_len: u32) -> (tempfile::TempDir, DicomReader) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sparse.dcm");
@@ -541,12 +553,8 @@ fn sparse_reader(bad_frame_len: u32) -> (tempfile::TempDir, DicomReader) {
         uids::JPEG2000_LOSSLESS,
     );
     let mut image = Arc::try_unwrap(image).expect("fresh test image");
-    image.frame_store.location_file = std::sync::OnceLock::from(DicomLocationFile {
-        source_identity: FileIdentity::from_path(&path).unwrap(),
-        file: std::sync::OnceLock::new(),
-    });
-    image.frame_store.source_path = Arc::from(path.as_path());
-    image.frame_store.path = path;
+    image.frame_store.source_identity = FileIdentity::from_path(&path).unwrap();
+    image.frame_store.path = Arc::from(path);
     image.frame_store.source_len = 10_000;
     let fragment = |payload_offset, len| DicomFragmentRef {
         payload_offset,
@@ -563,15 +571,7 @@ fn sparse_reader(bad_frame_len: u32) -> (tempfile::TempDir, DicomReader) {
             frame_ranges: vec![0..2, 2..3],
         }));
     let levels = build_levels(Path::new("sparse.dcm"), vec![Arc::new(image)]).unwrap();
-    let reader = DicomReader {
-        slide: Arc::new(DicomSlide {
-            encoded_unit_bytes: crate::SlideLimits::default().encoded_unit_bytes(),
-            dataset: dataset_for_levels(&levels),
-            levels,
-            associated: HashMap::new(),
-        }),
-    };
-    (dir, reader)
+    (dir, reader_for_levels(levels))
 }
 
 #[test]
@@ -591,6 +591,9 @@ fn sparse_grid_gaps_are_absent_and_stored_frames_keep_their_fragments() {
         .read_raw_compressed_tile(&tile_request(1, 0))
         .unwrap_err();
     assert!(error.to_string().contains("sparse missing"), "{error}");
+    let gap = reader.read_tile_cpu(&tile_request(1, 0)).unwrap();
+    assert_eq!((gap.width, gap.height), (512, 512));
+    assert!(gap.data.as_u8().unwrap().iter().all(|&byte| byte == 0));
 
     let slide = Slide::from_source_with_cache_bytes(Box::new(reader), 0);
     let level = slide
@@ -632,4 +635,42 @@ fn frames_past_the_end_of_the_file_are_errors() {
         matches!(error, WsiError::TileRead { col: 2, row: 1, .. }),
         "{error}"
     );
+}
+
+#[test]
+fn full_grid_tiles_past_the_u32_frame_range_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversized-matrix.dcm");
+    // 2^30 tiles per row place tile (0, 4) at frame 2^32, which wraps to frame 0.
+    write_test_dicom(
+        &path,
+        TestDicomOptions {
+            total_pixel_matrix_rows: 10,
+            total_pixel_matrix_columns: 1 << 31,
+            ..TestDicomOptions::native(test_rgb_pixel_data())
+        },
+    );
+    // The base-only guard skips slides with a second level.
+    write_test_dicom(
+        &dir.path().join("level1.dcm"),
+        TestDicomOptions {
+            sop_instance_uid: "1.2.826.0.1.3680043.10.777.2",
+            ..TestDicomOptions::native(test_rgb_pixel_data())
+        },
+    );
+    // `Slide::open` applies the tile index limit to this grid; registry readers do not.
+    let reader = crate::FormatRegistry::builtin().open(&path).unwrap();
+
+    let req = tile_request(0, 4);
+    for result in [
+        reader.read_tile_cpu(&req).map(drop),
+        reader.read_raw_compressed_tile(&req).map(drop),
+        reader.tile_location(&req).map(drop),
+    ] {
+        let error = result.expect_err("the only stored frame belongs to tile (0, 0)");
+        assert!(
+            error.to_string().contains("exceeds pixel data length"),
+            "{error}"
+        );
+    }
 }

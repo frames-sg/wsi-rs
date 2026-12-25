@@ -293,11 +293,7 @@ fn encapsulated_extraction_rejects_invalid_index_graphs_before_io() {
         };
     assert!(matches!(missing_source, WsiError::IoWithPath { .. }));
 
-    let missing_fragment_source = match image.read_encapsulated_fragments(&[DicomFragmentRef {
-        item_offset: 0,
-        payload_offset: 8,
-        len: 1,
-    }]) {
+    let missing_fragment_source = match image.extract_encapsulated_frame(0, 2, 3, 4, false) {
         Ok(_) => panic!("fragment read against a missing source must fail"),
         Err(error) => error,
     };
@@ -313,7 +309,6 @@ fn native_frame_extraction_fails_without_reparsing_the_source() {
     let path = dir.path().join("native-pixel-data.dcm");
     write_test_dicom(&path, TestDicomOptions::native(test_rgb_pixel_data()));
     let (_reader, image) = reader_and_first_image(&path);
-    // A re-parse of the source would now fail with an InvalidSlide error.
     std::fs::write(&path, b"no longer a DICOM file").unwrap();
 
     let single = image.extract_encapsulated_frame(0, 2, 3, 4, false);

@@ -1,5 +1,4 @@
 //! Native panning matrix supplementing perf-runner's whole-slide diagonal trace.
-//! Run with WSI_RS_PAN_PATH and WSI_RS_PAN_OUTPUT in a release build.
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
 use serde_json::json;

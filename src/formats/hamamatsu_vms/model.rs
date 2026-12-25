@@ -9,14 +9,13 @@ pub(super) struct VmsSlide {
     pub(super) encoded_unit_bytes: u64,
 }
 
-/// A standalone associated JPEG, reread on each uncached read.
 pub(super) struct VmsAssociatedFile {
     pub(super) path: PathBuf,
-    /// Identity when the slide was opened; a file that no longer matches is
-    /// refused.
+    /// Recorded at open. Reads refuse a file that no longer matches.
     pub(super) identity: FileIdentity,
 }
 
+#[derive(Clone)]
 pub(super) struct VmsLevel {
     pub(super) scale_denom: u32,
     pub(super) jpegs: Vec<Arc<VmsJpeg>>,
@@ -26,14 +25,10 @@ pub(super) struct VmsLevel {
 }
 
 pub(super) struct VmsJpeg {
-    pub(super) path: PathBuf,
-    /// `path`, shared by every tile location in this file.
-    pub(super) location_path: Arc<Path>,
-    /// Decoder parameters shared by every tile of this file.
+    pub(super) path: Arc<Path>,
     pub(super) codec: EncodedCodec,
-    /// Standalone header of each tile shape (interior, right edge, bottom
-    /// edge, corner): the file header with SOF set to the tile size and the
-    /// restart interval removed. Built on first use and shared by tiles.
+    /// Indexed by tile shape (interior, right edge, bottom edge, corner) and built
+    /// on first use.
     pub(super) tile_prefixes: [OnceLock<Arc<[u8]>>; 4],
     /// Sequential cursor used only while extending the lazy restart-marker index.
     pub(super) file: Mutex<File>,
@@ -60,14 +55,13 @@ impl VmsLevel {
         path: &Path,
         jpegs: Vec<Arc<VmsJpeg>>,
         jpegs_across: u32,
-        scale_denom: u32,
     ) -> Result<Self, WsiError> {
         let first = jpegs
             .first()
             .ok_or_else(|| WsiError::invalid_slide(path, "VMS level has no JPEG shards"))?
             .clone();
         Ok(Self {
-            scale_denom,
+            scale_denom: 1,
             jpegs,
             jpegs_across,
             base_tiles_across: first.tiles_across,

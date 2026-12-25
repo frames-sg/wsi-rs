@@ -27,9 +27,9 @@ The source scanner stores progressive (SOF2) JPEG frames under the baseline tran
 SOF2 fixture declares JPEG Full Progression (1.2.840.10008.1.2.4.55), and a DICOM unit test relabels
 it as baseline to cover that scanner's layout.
 
-The `.ppm` files are decoded with independent decoders.
-`public_dicom_frames_match_independent_decoder_pixels` compares every pixel: lossless YBR_RCT must
-match exactly; progressive JPEG and irreversible YBR_ICT must match within the decoder tolerances.
+`public_dicom_frames_match_independent_decoder_pixels` checks every pixel against the independent
+PPM decodes. Lossless YBR_RCT must match exactly. Progressive JPEG and irreversible YBR_ICT allow
+the decoder tolerances.
 
 `ybr-rct.svcache` is a `.svcache` file built from the RCT fixture. The test reads it with the source
 file absent and compares every pixel with the OpenJPEG reference exactly. Rebuilding it changes the

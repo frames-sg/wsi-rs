@@ -34,10 +34,6 @@ struct ShimCache {
     owner: Arc<TileCache>,
 }
 
-type FfiResult<T> = Result<T, FfiPanic>;
-
-struct FfiPanic;
-
 fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
@@ -389,57 +385,45 @@ pub unsafe extern "C" fn openslide_read_region(
 ) {
     let len = checked_pixel_len(w, h).unwrap_or(0);
     let mut written = false;
-    let read = |handle: &OpenSlideHandle| -> FfiResult<()> {
+    let read = |handle: &OpenSlideHandle| {
         if w < 0 || h < 0 {
             handle.set_error(format!(
                 "negative region width ({w}) or height ({h}) is not allowed"
             ));
-            return Err(FfiPanic);
+            return;
         }
-        if handle.has_error() {
-            return Err(FfiPanic);
-        }
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
-        if dest.is_null() {
-            return Ok(());
+        if handle.has_error() || w == 0 || h == 0 || dest.is_null() {
+            return;
         }
         let Some(slide) = handle.slide() else {
-            return Err(FfiPanic);
+            return;
         };
         let Some(series) = first_series(handle) else {
             handle.set_error("slide has no readable series");
-            return Err(FfiPanic);
+            return;
         };
         if level < 0 {
-            return Ok(());
+            return;
         }
         let Some(level_meta) = series.levels.get(level as usize) else {
-            return Ok(());
+            return;
         };
         let Some(pixel_len) = checked_pixel_len(w, h) else {
             handle.set_error("region dimensions exceed addressable memory");
-            return Err(FfiPanic);
+            return;
         };
-        let width = match u32::try_from(w) {
-            Ok(width) => width,
-            Err(_) => {
-                handle.set_error(format!("region width {w} exceeds u32 range"));
-                return Err(FfiPanic);
-            }
+        let Ok(width) = u32::try_from(w) else {
+            handle.set_error(format!("region width {w} exceeds u32 range"));
+            return;
         };
-        let height = match u32::try_from(h) {
-            Ok(height) => height,
-            Err(_) => {
-                handle.set_error(format!("region height {h} exceeds u32 range"));
-                return Err(FfiPanic);
-            }
+        let Ok(height) = u32::try_from(h) else {
+            handle.set_error(format!("region height {h} exceeds u32 range"));
+            return;
         };
         let Some(((level_x, level_y), subpixel_offset)) = handle.read_origin(x, y, level as usize)
         else {
             handle.set_error(format!("level {level} has invalid geometry"));
-            return Err(FfiPanic);
+            return;
         };
         let req = RegionRequest::new(
             SceneId::new(0),
@@ -454,19 +438,13 @@ pub unsafe extern "C" fn openslide_read_region(
         // the duration of the call.
         let destination = unsafe { slice::from_raw_parts_mut(dest, pixel_len) };
         match region::read_region_into(slide, level_meta, &req, subpixel_offset, destination) {
-            Ok(()) => {
-                written = true;
-                Ok(())
-            }
-            Err(err) => {
-                handle.set_error(err.to_string());
-                Err(FfiPanic)
-            }
+            Ok(()) => written = true,
+            Err(err) => handle.set_error(err.to_string()),
         }
     };
     // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
-    let result = unsafe { with_handle(osr, read) }.unwrap_or(Err(FfiPanic));
-    if result.is_err() || !written {
+    unsafe { with_handle(osr, read) };
+    if !written {
         // Successful reads overwrite every pixel. Empty reads and failures
         // still clear the complete destination, including partially written output.
         // SAFETY: `clear_u32` validates null and zero length before writing.
@@ -608,31 +586,32 @@ pub unsafe extern "C" fn openslide_read_associated_image(
     dest: *mut u32,
 ) {
     let mut cleanup_len = 0;
-    let read = |handle: &OpenSlideHandle| -> FfiResult<()> {
+    let mut written = false;
+    let read = |handle: &OpenSlideHandle| {
         // SAFETY: The caller's `name` is null or a readable C string.
         let Some(name) = (unsafe { associated_name(handle, name) }) else {
-            return Err(FfiPanic);
+            return;
         };
         let Some(info) = handle.associated_image_info_bytes(name) else {
-            return Ok(());
+            return;
         };
         let Some(len) = checked_pixel_len(i64::from(info.width), i64::from(info.height)) else {
             handle.set_error("associated image dimensions exceed addressable memory");
-            return Err(FfiPanic);
+            return;
         };
         cleanup_len = len;
         if handle.has_error() {
             // SAFETY: `len` is the validated pixel count for the named image;
             // `clear_u32` handles a null destination.
             unsafe { clear_u32(dest, len) };
-            return Ok(());
+            return;
         }
         if dest.is_null() {
             handle.set_error("associated image destination is NULL");
-            return Err(FfiPanic);
+            return;
         }
         let Some(slide) = handle.slide() else {
-            return Err(FfiPanic);
+            return;
         };
         let name = name.to_string_lossy();
         // SAFETY: `clear_u32` validates null and zero length before writing.
@@ -645,25 +624,19 @@ pub unsafe extern "C" fn openslide_read_associated_image(
                 // SAFETY: `dest` was checked non-null above and the source
                 // buffer length exactly matches the associated image size.
                 unsafe { ptr::copy_nonoverlapping(argb.as_ptr(), dest, argb.len()) };
-                Ok(())
+                written = true;
             }
-            Ok(argb) => {
-                handle.set_error(format!(
-                    "associated image returned {} pixels for expected {} pixels",
-                    argb.len(),
-                    len
-                ));
-                Err(FfiPanic)
-            }
-            Err(err) => {
-                handle.set_error(err.to_string());
-                Err(FfiPanic)
-            }
+            Ok(argb) => handle.set_error(format!(
+                "associated image returned {} pixels for expected {} pixels",
+                argb.len(),
+                len
+            )),
+            Err(err) => handle.set_error(err.to_string()),
         }
     };
     // SAFETY: The C ABI permits null or a live handle, as `with_handle` does.
-    let result = unsafe { with_handle(osr, read) }.unwrap_or(Err(FfiPanic));
-    if result.is_err() {
+    unsafe { with_handle(osr, read) };
+    if !written {
         // SAFETY: The length was checked and captured inside the unwind
         // boundary; no pointer dereference or arithmetic happens here.
         unsafe { clear_u32(dest, cleanup_len) };
@@ -786,7 +759,6 @@ pub unsafe extern "C" fn openslide_cache_release(cache: *mut openslide_cache_t) 
     });
 }
 
-/// The repository's raw JPEG 2000 fixture that the unit tests open.
 #[cfg(test)]
 fn rgb_nomct_fixture() -> std::ffi::CString {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

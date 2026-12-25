@@ -80,9 +80,8 @@ fn whole_jpegxr_subblock_passes_through_unchanged() {
     assert_eq!(raw.data(), JXR);
 }
 
-/// A 1x1 anchor at the canvas origin and a 16x16 subblock at x = 250, so
-/// tile (1, 0) is the 10x16 right part of the subblock and tile (0, 0)
-/// combines the anchor, background and the subblock's left part.
+/// Tile (1, 0) is the right 10x16 part of the 16x16 subblock. Tile (0, 0) combines
+/// the anchor, background and the subblock's left part.
 fn straddling_fixture(compression: i32, data: Vec<u8>) -> tempfile::NamedTempFile {
     let mut block = SubblockSpec::bgr24(250, 0, 16, 16, data);
     block.compression = compression;
@@ -151,16 +150,7 @@ fn lossy_compositions_point_to_tile_location() {
 #[test]
 fn tile_inside_part_of_a_jpeg_subblock_is_cropped_losslessly() {
     use j2k_jpeg::transcode::{extract_dct_blocks, DctExtractOptions};
-    // A 48x16 JPEG at x = 220 puts canvas columns 256..268 (tile (1, 0)) at
-    // subblock columns 36..48.
-    let pixels: Vec<u8> = (0..48 * 16)
-        .flat_map(|index| [(index * 7) as u8, (index * 3) as u8, (255 - index) as u8])
-        .collect();
-    let jpeg = jpeg_rgb(48, 16, &pixels);
-    let mut block = SubblockSpec::bgr24(220, 0, 48, 16, jpeg.clone());
-    block.compression = 1;
-    let anchor = SubblockSpec::bgr24(0, 0, 1, 1, vec![3, 2, 1]);
-    let fixture = write_fixture(&[anchor, block], &[], &metadata_xml(268, 16));
+    let (fixture, jpeg) = jpeg_crop_fixture();
     let slide = Slide::open(fixture.path()).unwrap();
     let req = TileRequest::new(0, 0, 0, 1, 0);
 
@@ -174,13 +164,11 @@ fn tile_inside_part_of_a_jpeg_subblock_is_cropped_losslessly() {
     assert_eq!(raw.compression(), Compression::Jpeg);
     let stored = extract_dct_blocks(&jpeg, DctExtractOptions::default()).unwrap();
     let cropped = extract_dct_blocks(raw.data(), DctExtractOptions::default()).unwrap();
-    // The crop starts at the MCU corner at or before x = 36.
     let max_h = stored.components.iter().map(|c| c.h_samp).max().unwrap();
     let mcu_width = 8 * u32::from(max_h);
     let crop_x = 36 / mcu_width * mcu_width;
     assert_eq!(raw.tile_region(), PixelRect::new(36 - crop_x, 0, 12, 16));
     assert_eq!((raw.width(), raw.height()), (48 - crop_x, 16));
-    // Quantized coefficients are copied from the stored JPEG unchanged.
     let mcu_col = (crop_x / mcu_width) as usize;
     for (src, out) in stored.components.iter().zip(&cropped.components) {
         assert_eq!((out.h_samp, out.v_samp), (src.h_samp, src.v_samp));
@@ -228,7 +216,6 @@ fn uncompressed_tiles_locate_bgr_payloads_and_return_exact_rgb_samples() {
     assert_eq!(Some(raw.data()), slide.read_tile(&req).unwrap().as_u8());
     assert_eq!(&raw.data()[..6], &[1, 2, 3, 4, 5, 6]);
 
-    // The reduced subblock is the whole level-1 tile.
     let reduced = TileRequest::new(0, 0, 1, 0, 0);
     let (_, units) = stored_units(slide.tile_location(&reduced).unwrap());
     let [unit] = units.as_slice() else {
@@ -302,8 +289,8 @@ fn data_range_past_the_file_end_is_an_error() {
     assert!(error.to_string().contains("exceeds"), "{error}");
 }
 
-/// A 48x16 JPEG subblock at x = 220, so canvas columns 256..268 (tile
-/// (1, 0)) are its columns 36..48, beside an uncompressed 1x1 anchor.
+/// Tile (1, 0) covers canvas columns 256..268, which are columns 36..48 of the
+/// JPEG subblock at x = 220.
 fn jpeg_crop_fixture() -> (tempfile::NamedTempFile, Vec<u8>) {
     let pixels: Vec<u8> = (0..48 * 16)
         .flat_map(|index| [(index * 7) as u8, (index * 3) as u8, (255 - index) as u8])
@@ -365,7 +352,6 @@ fn jpeg_crops_over_the_lossless_crop_limit_return_the_whole_subblock() {
         Some(expected.as_slice())
     );
 
-    // Under the default limit the same tile is cropped, with the same color.
     let crop = Slide::open(fixture.path())
         .unwrap()
         .read_raw_compressed_tile(&req)

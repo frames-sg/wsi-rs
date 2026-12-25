@@ -1,6 +1,7 @@
-pub(super) use super::raster::bitmap_to_sample_buffer;
+use super::locations::placement_in_tile;
+use super::metadata::level_ratio;
 use super::raster::rgb_u8_tile;
-use super::slide::ZeissSlide;
+use super::slide::{checked_subblock, ZeissSlide};
 
 use super::*;
 use crate::core::execution_telemetry::{record, Event};
@@ -18,25 +19,17 @@ impl ZeissSlide {
             return Ok(None);
         }
 
-        let candidate_indices = self
-            .canvas_level_tile_subblocks
-            .get(req.level.get() as usize)
-            .and_then(|tiles| tiles.get(&(req.col, req.row)));
-        let Some([index]) = candidate_indices.map(Vec::as_slice) else {
+        let &[index] = self.tile_candidates(req.level.get(), req.col, req.row) else {
             return Ok(None);
         };
         let czi = self.czi.lock().unwrap_or_else(|error| error.into_inner());
-        let info = czi.subblocks().get(*index).ok_or_else(|| {
-            WsiError::DisplayConversion(format!("Zeiss subblock index {index} out of range"))
-        })?;
+        let info = checked_subblock(&czi, index)?;
         Ok(self
             .subblock_is_exact_tile(info, level, req.col, req.row)
             .then(|| info.clone()))
     }
 
-    /// Whether `info` is one classic-JPEG subblock covering tile (`col`, `row`)
-    /// of the regularly tiled `level` exactly, so its bytes can be served as
-    /// that tile.
+    /// Whether `info` is a JPEG subblock whose bytes are exactly tile (`col`, `row`).
     pub(super) fn subblock_is_exact_tile(
         &self,
         info: &DirectorySubBlockInfo,
@@ -139,18 +132,8 @@ impl ZeissSlide {
             return Ok(cached);
         }
 
-        let buffer =
-            if let Some(buffer) = self.scene_tile_image_local(&req, level_ref, tile, sources)? {
-                record(Event::ZeissLocalTileHits, 1);
-                buffer
-            } else {
-                let level_img = self.scene_level_image(scene, level as usize)?;
-                let x = (col as u32).saturating_mul(tile.tile_width);
-                let y = (row as u32).saturating_mul(tile.tile_height);
-                let w = tile.tile_width.min(level_img.width.saturating_sub(x));
-                let h = tile.tile_height.min(level_img.height.saturating_sub(y));
-                crop_rgb_interleaved_u8_buffer(level_img.as_ref(), x, y, w, h)?
-            };
+        let buffer = self.scene_tile_image_local(&req, level_ref, tile, sources)?;
+        record(Event::ZeissLocalTileHits, 1);
         let retained_bytes = u64::try_from(buffer.data.byte_size()).unwrap_or(u64::MAX);
         self.tile_cache
             .lock()
@@ -159,87 +142,43 @@ impl ZeissSlide {
         Ok(buffer)
     }
 
-    /// Composes regular `tile` of `req`'s level from the subblocks that cover it.
     fn scene_tile_image_local(
         &self,
         req: &TileRequest,
         level_ref: &Level,
         tile: RegularTile,
         sources: Option<&super::batch::PreparedSubblocks>,
-    ) -> Result<Option<CpuTile>, WsiError> {
-        let RegularTile {
-            x: tile_x,
-            y: tile_y,
-            width: tile_w,
-            height: tile_h,
-            ..
-        } = tile;
-        let candidate_indices = self
-            .canvas_level_tile_subblocks
-            .get(req.level.get() as usize)
-            .and_then(|tiles| tiles.get(&(req.col, req.row)).cloned())
-            .unwrap_or_default();
+    ) -> Result<CpuTile, WsiError> {
+        let candidate_indices = self.tile_candidates(req.level.get(), req.col, req.row);
         let tile_rgb_len = crate::core::limits::checked_product_to_usize(
-            &[u64::from(tile_w), u64::from(tile_h), 3],
+            &[u64::from(tile.width), u64::from(tile.height), 3],
             crate::core::limits::MAX_DECODED_IMAGE_BYTES,
             "Zeiss RGB tile",
         )
         .map_err(WsiError::DisplayConversion)?;
+        let blank = || rgb_u8_tile(tile.width, tile.height, vec![0; tile_rgb_len]);
         if candidate_indices.is_empty() {
-            return rgb_u8_tile(tile_w, tile_h, vec![0; tile_rgb_len]).map(Some);
+            return blank();
         }
-        let level_ratio = level_ref.downsample.round().max(1.0) as i32;
-        let tile_origin_x = i32::try_from(tile_x)
+        let ratio = level_ratio(level_ref);
+        let tile_origin_x = i32::try_from(tile.x)
             .map_err(|_| WsiError::DisplayConversion("Zeiss tile x overflow".into()))?;
-        let tile_origin_y = i32::try_from(tile_y)
+        let tile_origin_y = i32::try_from(tile.y)
             .map_err(|_| WsiError::DisplayConversion("Zeiss tile y overflow".into()))?;
 
-        let Some(candidate_infos) = self.supported_candidate_subblocks(candidate_indices)? else {
-            return Ok(None);
-        };
-        let tile_rect = IntRect::new(
-            tile_origin_x,
-            tile_origin_y,
-            i32::try_from(tile_w)
-                .map_err(|_| WsiError::DisplayConversion("Zeiss tile width overflow".into()))?,
-            i32::try_from(tile_h)
-                .map_err(|_| WsiError::DisplayConversion("Zeiss tile height overflow".into()))?,
-        );
-        let subblocks: Vec<_> = candidate_infos
-            .iter()
-            .filter(|&info| {
-                let global_rect = IntRect::new(
-                    (info.rect.x - self.subblock_origin.0).div_euclid(level_ratio),
-                    (info.rect.y - self.subblock_origin.1).div_euclid(level_ratio),
-                    i32::try_from(info.stored_size.w).unwrap_or(i32::MAX),
-                    i32::try_from(info.stored_size.h).unwrap_or(i32::MAX),
-                );
-                global_rect.intersect(tile_rect).is_some()
-            })
-            .cloned()
-            .collect();
+        let mut subblocks = self.supported_candidate_subblocks(candidate_indices)?;
+        subblocks
+            .retain(|info| placement_in_tile(info, self.subblock_origin, ratio, &tile).is_some());
         if subblocks.is_empty() {
-            // The candidate loop either returns early or selects every input,
-            // and this branch is only reached from a nonempty candidate list.
-            let pixel_type = candidate_infos[0].pixel_type;
-            return Bitmap::zeros(pixel_type, tile_w, tile_h)
-                .map_err(|source| WsiError::DisplayConversion(source.to_string()))
-                .and_then(bitmap_to_sample_buffer)
-                .map(Some);
+            return blank();
         }
 
-        let tile = self.compose_subblocks_with_sources(
+        self.compose_subblocks_with_sources(
             &subblocks,
-            (tile_w, tile_h),
+            (tile.width, tile.height),
             (tile_origin_x, tile_origin_y),
-            level_ratio,
+            ratio,
             sources,
-        )?;
-        if tile.data.as_u8().is_none() {
-            return Err(WsiError::DisplayConversion(
-                "Zeiss local tile path requires 8-bit RGB-compatible subblocks".into(),
-            ));
-        }
-        Ok(Some(tile))
+        )
     }
 }

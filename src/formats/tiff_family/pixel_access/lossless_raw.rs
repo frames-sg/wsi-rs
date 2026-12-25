@@ -10,19 +10,14 @@ use crate::decode::jpeg::lossless::{
 };
 
 impl TiffPixelReader {
-    /// Crops `rect` out of `parts`, standalone JPEGs stacked top to bottom,
-    /// without changing quantized coefficients. A rectangle covering a whole
-    /// single part returns that part unchanged, whatever its frame type
-    /// (baseline, extended or progressive).
+    /// Crops `rect` from standalone JPEG `parts` stacked top to bottom without
+    /// changing quantized coefficients. A single part matching `rect` passes
+    /// through unchanged, including progressive JPEG.
     ///
-    /// The sources, the coefficient planes and the worst-case output share
-    /// the lossless-crop limit: the coefficient budget is what remains of it
-    /// after the sources and the output ([`lossless_crop_coefficient_budget`]).
-    /// A single part whose crop needs more is returned whole, with
-    /// `tile_region` locating `rect` in it; stacked parts fail with
-    /// [`WsiError::ResourceLimit`]. An output above the encoded-unit limit
-    /// fails too. `photometric` maps the output and its frame description to
-    /// the photometric interpretation the source decodes with.
+    /// Sources, coefficients and worst-case output share the lossless-crop limit.
+    /// A single part whose crop exceeds it is returned whole with `tile_region`,
+    /// while stacked parts fail with [`WsiError::ResourceLimit`]. Output must also
+    /// fit the encoded-unit limit. `photometric` reports how the source decodes.
     pub(super) fn lossless_jpeg_raw_tile(
         &self,
         mut parts: Vec<Vec<u8>>,
@@ -38,7 +33,7 @@ impl TiffPixelReader {
             _ => None,
         };
         let (data, info, tile_region) = match whole_part {
-            Some(info) => (parts.swap_remove(0), info, None),
+            Some(info) => (parts.swap_remove(0), info, rect),
             None => {
                 let source_bytes = parts
                     .iter()
@@ -60,34 +55,20 @@ impl TiffPixelReader {
                     let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
                     lossless_crop_jpeg_stack(&parts, tuple, budget)?
                 };
-                let (x, y, width, height) = crop.tile_region;
-                if (width, height) != (rect.width, rect.height) {
-                    return Err(WsiError::Unsupported {
-                        reason: format!(
-                            "JPEG crop covers {width}x{height}, not the {}x{} tile; the stored \
-                             JPEG is smaller than its container declares",
-                            rect.width, rect.height
-                        ),
-                    });
-                }
-                let region = PixelRect::new(x, y, width, height);
-                let whole = PixelRect::new(0, 0, crop.width, crop.height);
-                (crop.data, crop.info, (region != whole).then_some(region))
+                let tile_region = crop.checked_tile_region((rect.width, rect.height))?;
+                (crop.data, crop.info, tile_region)
             }
         };
         self.check_raw_output_limit(data.len(), "lossless JPEG crop output")?;
         let photometric_interpretation = photometric(&data, &info)?;
-        let builder = RawCompressedTile::builder(Compression::Jpeg)
+        Ok(RawCompressedTile::builder(Compression::Jpeg)
             .dimensions(info.width, info.height)
             .bits_allocated(info.bits_allocated)
             .samples_per_pixel(info.samples_per_pixel)
             .photometric_interpretation(photometric_interpretation)
-            .data(data);
-        Ok(match tile_region {
-            Some(region) => builder.tile_region(region),
-            None => builder,
-        }
-        .build()?)
+            .tile_region_unless_whole(tile_region)
+            .data(data)
+            .build()?)
     }
 
     /// A raw JPEG of the `rect` of TIFF JPEG `units`, one stored tile or
@@ -107,21 +88,15 @@ impl TiffPixelReader {
             .map(|unit| merge_missing_jpeg_tables(self.read_single_segment(unit)?, jpeg_tables))
             .collect::<Result<Vec<_>, WsiError>>()?;
         self.lossless_jpeg_raw_tile(parts, rect, |data, info| {
-            self.tiff_jpeg_raw_photometric(ifd_id, data, info)
+            self.tiff_jpeg_raw_photometric_with_tables(ifd_id, data, jpeg_tables, info)
         })
     }
 
-    /// Refuses, from the location metadata alone and before any unit is
-    /// read, a crop that cannot be served. Each unit is prepared as its
-    /// stored bytes, its framing and up to `merged_tables` bytes of JPEG
-    /// tables merged in.
-    ///
-    /// - One unit must make a standalone JPEG within the encoded-unit limit.
-    ///   A crop that then does not fit the lossless-crop limit returns that
-    ///   whole JPEG, so nothing more is refused.
-    /// - Stacked units have no single JPEG to return instead: the prepared
-    ///   streams and the crop's worst-case output must fit the lossless-crop
-    ///   limit (the coefficient budget is what then remains of it).
+    /// Rejects crops from location metadata before reading any unit. Each unit is
+    /// sized as prepared, with its framing and up to `merged_tables` bytes of JPEG
+    /// tables. One unit only has to fit the encoded-unit limit because an oversized
+    /// crop can return the whole JPEG. Stacked units have no such fallback, so they
+    /// and their worst-case output must fit the lossless-crop limit.
     fn check_lossless_crop_sources(
         &self,
         units: &[EncodedUnit],
@@ -149,20 +124,16 @@ impl TiffPixelReader {
         ensure_within(resource, requested, limit).map(drop)
     }
 
-    /// Transient bytes a raw read of `req` reserves when it returns stored
-    /// JPEG units of a subtile, strip or NDPI level, or `None` for other
-    /// reads: preparing the units' standalone streams
-    /// ([`crop_source_preparation`]), raised to the lossless-crop limit when
-    /// the read crops them. Either covers the returned tile, a crop or a
-    /// whole stored JPEG.
+    /// Transient bytes reserved for raw subtile, strip or NDPI level JPEG reads,
+    /// or `None` for other reads. Uses the larger of unit preparation and, for
+    /// crops, the lossless-crop limit.
     pub(super) fn raw_jpeg_unit_reservation(
         &self,
         req: &TileRequest,
     ) -> Result<Option<u64>, WsiError> {
         let (location, merged_tables) = match self.tile_source_for(req)? {
-            // Only tiles no restart interval serves read the level JPEG. A
-            // level JPEG that cannot be located leaves the restart read's
-            // result in place, so it is not read either.
+            // Only tiles no restart interval serves read the level JPEG, and only
+            // when it can be located.
             TileSource::NdpiJpeg { .. } => match self.ndpi_level_jpeg_location(req) {
                 Ok(Some(location)) => (location, 0),
                 Ok(None) | Err(_) => return Ok(None),
@@ -202,8 +173,7 @@ impl TiffPixelReader {
         }))
     }
 
-    /// Fails when a raw tile built for a source admitted at the encoded-unit
-    /// limit outgrows it.
+    /// Raw output can exceed the encoded-unit limit even when its source fits.
     pub(super) fn check_raw_output_limit(
         &self,
         len: usize,
@@ -213,8 +183,7 @@ impl TiffPixelReader {
         ensure_within(resource, len as u64, limit).map(drop)
     }
 
-    /// The bytes of `unit`'s single segment, refused above the encoded-unit
-    /// limit before reading.
+    /// Enforces the encoded-unit limit before reading the segment.
     pub(super) fn read_single_segment(&self, unit: &EncodedUnit) -> Result<Vec<u8>, WsiError> {
         let [segment] = unit.segments() else {
             return Err(WsiError::Unsupported {
@@ -231,14 +200,10 @@ impl TiffPixelReader {
             .map_err(|err| err.into_wsi_error(self.container.path()))
     }
 
-    /// Raw passthrough of an NDPI tile at `location` in its level's single
-    /// JPEG: the JPEG itself when the tile is the whole level, otherwise a
-    /// lossless crop of the tile's rectangle. Levels without restart markers
-    /// are read this way, and so are restart-interval tiles the MCU-starts
-    /// table cannot locate or whose intervals cross image rows. A level too
-    /// large to crop within the lossless-crop limit returns its whole JPEG,
-    /// with `tile_region` locating the tile; one over the encoded-unit limit
-    /// fails with [`WsiError::ResourceLimit`].
+    /// Passes through a whole NDPI level JPEG or losslessly crops the tile from
+    /// it. Used for levels without restart markers and for tiles whose restart
+    /// intervals cannot be located or cross image rows. Limits follow
+    /// [`Self::lossless_jpeg_raw_tile`].
     pub(super) fn read_ndpi_level_jpeg_raw_tile(
         &self,
         req: &TileRequest,
@@ -274,11 +239,9 @@ impl TiffPixelReader {
     }
 }
 
-/// Bytes of preparing `units` as standalone streams, each its stored bytes,
-/// its framing and up to `merged_tables` bytes of JPEG tables: the prepared
-/// streams, and the peak preparing the last one adds beside them, its stored
-/// bytes and a copy of the tables (units read as stored, with no tables or
-/// framing to add, are not copied).
+/// Returns the prepared stream bytes, counting framing and up to
+/// `merged_tables` per unit, and the largest extra copy held while preparing
+/// one. Standalone units without tables are not copied.
 fn crop_source_preparation(units: &[EncodedUnit], merged_tables: u64) -> (u64, u64) {
     let stored = |unit: &EncodedUnit| unit.stored_len().unwrap_or(u64::MAX);
     let prepared = units.iter().fold(0u64, |total, unit| {
@@ -296,8 +259,7 @@ fn crop_source_preparation(units: &[EncodedUnit], merged_tables: u64) -> (u64, u
     (prepared, preparation)
 }
 
-/// The standalone stream of `unit` from its stored `bytes`, which are
-/// released once a framed copy is built.
+/// Consumes the stored bytes so they are released after framing.
 fn framed_stream(unit: &EncodedUnit, bytes: Vec<u8>) -> Result<Vec<u8>, WsiError> {
     if unit.framing() == StoredFraming::Standalone {
         return Ok(bytes);

@@ -1,12 +1,9 @@
-//! Shared helpers for the native benchmark tests.
-
 use sha2::{Digest, Sha256};
 use wsi_rs::{CacheConfig, CpuTile, DecodeAcceleration, DecodeExecutionOptions, SlideOpenOptions};
 
 /// The cache profiles every native benchmark measures, by recorded name.
 pub(crate) const CACHE_PROFILES: [&str; 3] = ["default", "disabled", "small"];
 
-/// The cache configuration a recorded profile name stands for.
 pub(crate) fn cache_profile(name: &str) -> CacheConfig {
     match name {
         "default" => CacheConfig::default(),
@@ -20,7 +17,7 @@ pub(crate) fn cache_profile(name: &str) -> CacheConfig {
     }
 }
 
-/// Process-wide decode route counters, or null without `route-telemetry`.
+/// Counters are process-wide.
 pub(crate) fn execution_counters() -> serde_json::Value {
     #[cfg(feature = "route-telemetry")]
     {
@@ -32,7 +29,6 @@ pub(crate) fn execution_counters() -> serde_json::Value {
     }
 }
 
-/// SHA-256 over each 8-bit tile's width, height and samples, in order.
 pub(crate) fn tile_checksum(tiles: &[CpuTile]) -> String {
     let mut digest = Sha256::new();
     for tile in tiles {
@@ -43,7 +39,6 @@ pub(crate) fn tile_checksum(tiles: &[CpuTile]) -> String {
     format!("{:x}", digest.finalize())
 }
 
-/// Open options with `cache` and the given decode acceleration.
 pub(crate) fn open_options(
     cache: CacheConfig,
     acceleration: DecodeAcceleration,
@@ -55,7 +50,6 @@ pub(crate) fn open_options(
         )
 }
 
-/// Open options with `cache` that decode on the CPU only.
 pub(crate) fn cpu_only_options(cache: CacheConfig) -> SlideOpenOptions {
     open_options(cache, DecodeAcceleration::CpuOnly)
 }

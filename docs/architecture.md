@@ -1,8 +1,7 @@
 # Architecture
 
-How the code is organized and how a read flows through it. For using the library, see the
-[README](../README.md) and the [API documentation](https://docs.rs/wsi-rs). For tests, conformance
-runs and release checks, see [Testing](testing.md).
+See the [README](../README.md) and [API documentation](https://docs.rs/wsi-rs) for usage, and
+[Testing](testing.md) for validation, conformance and release checks.
 
 ## Repository Layout
 
@@ -10,11 +9,10 @@ runs and release checks, see [Testing](testing.md).
 - `wsi-rs-openslide-shim/`: the OpenSlide-compatible C library and its installer.
 - `wsi-rs-python/`: the Python binding for metadata, tile geometry, compressed tiles and tile
   locations.
-- `tests/`: integration tests and fixtures. `tests/repo_policy/` holds repository checks such as the
-  unsafe-code policy.
+- `tests/`: integration tests and fixtures. See [Test Layout](testing.md#test-layout).
 - `test-support/`: helpers shared by tests, including the parity-corpus manifest and the OpenSlide
   oracle.
-- `fuzz/`: one fuzz target per parser.
+- `fuzz/`: parser targets and seeds. See [Fuzzing](testing.md#fuzzing).
 - `perf-runner/`: benchmarks wsi-rs and OpenSlide through the same C API.
 - `xtask/`: `cargo xtask` commands for checks, tests, releases and benchmarks.
 - `api/`: public API snapshots checked by `cargo xtask api-check`. Refresh them with
@@ -45,9 +43,8 @@ runs and release checks, see [Testing](testing.md).
 ## Opening a Slide
 
 `Slide::open` resolves the path through the `.svcache` policy, then hands it to a `FormatRegistry`.
-Every registered format checks whether it recognizes the file. A `Definite` match beats a `Likely`
-one; among equal matches the format registered first wins. The winning format parses the file's
-metadata and builds a `Dataset`.
+It probes formats in registration order and stops at the first `Definite` match. Otherwise it
+uses the first `Likely` match. The selected format parses the metadata and builds a `Dataset`.
 
 Parsing draws on an `OpenBudget`, which keeps two running totals across every file in the slide
 (MIRAX, VMS and VSI slides are several files): metadata bytes against
@@ -59,44 +56,36 @@ opening.
 
 ## Reading a Region
 
-A region read goes through four steps:
+| Stage | Work |
+| --- | --- |
+| Plan | `RegionReadPlan` validates the request and finds its tiles. Whole-pixel rectangles are _integral_; the rest are _fractional_. |
+| Admit | `Slide::with_admission` reserves memory. Reads wait first-in, first-out in `SlideAdmission`; a request that can never fit is rejected. |
+| Resolve | `RegionTileResolver` uses cached tiles and batch-decodes misses. `core::cache::flights` lets concurrent reads share one missing-tile decode. |
+| Compose | Integral reads copy rows. Fractional reads use OpenSlide/Pixman arithmetic and rounding. |
 
-1. **Plan.** `RegionReadPlan` validates the request and finds the tiles that cover the rectangle. If
-   the rectangle lines up with whole pixels on the level, the read is _integral_. Otherwise it is
-   _fractional_ and needs interpolation.
-2. **Admit.** `Slide::with_admission` reserves the memory the read needs from the slide's budget.
-   Reads that would go over it wait in the `SlideAdmission` queue, first in, first out. Requests too
-   large to ever fit are rejected.
-3. **Resolve.** `RegionTileResolver` takes tiles from the cache, decodes the missing ones in batches
-   and stores the results. When two reads need the same missing tile at once, one decodes it and the
-   other waits for the result (`core::cache::flights`).
-4. **Compose.** Integral reads copy tile rows into the output. Fractional reads interpolate with the
-   same arithmetic and rounding as OpenSlide's renderer (Pixman), so the pixels match OpenSlide.
+Large regions stream in memory-sized batches. Formats such as NDPI can handle a region
+directly. Declined requests use the generic path.
 
-Planning, resolution and composition live in `core::registry::composition`. Large regions stream
-through in batches sized to the memory budget. A format can provide its own region path (NDPI does);
-the generic path handles any request it declines.
-
-Tile reads (`read_tile`, `read_tiles`) skip planning and composition: they admit, resolve and return
-tiles in request order. Every batch read returns exactly one result per request, in order.
+`read_tile` and `read_tiles` skip region planning and composition. They admit,
+resolve and return one ordered result per request.
 
 ## Raw Tiles and Byte Locations
 
-`read_raw_compressed_tile` returns a tile's encoded bytes and `tile_location` reports where they are
-stored (`src/core/types/locations.rs`). Each format implements both from the same index, so for a
-stored unit that covers its tile, `EncodedUnit::assemble` over the bytes at its ranges equals the
-raw tile; format tests check that round trip. `Slide::level_tile_locations` lists every cell of a
-regular grid, or the stored entries of an irregular layout, and counts shared header and table
-buffers once against the tile-index limit.
+`tile_location` reports the stored byte ranges and framing (`src/core/types/locations.rs`).
+For a unit covering a whole tile, `EncodedUnit::assemble` normally reproduces the
+[raw tile](../README.md#encoded-tiles). A bare TIFF payload that `RawCompressedTile` cannot
+describe instead yields decoded samples on a raw read. Subsampled YCbCr bare payloads have locations only.
+`Slide::level_tile_locations` lists every cell of a regular grid or the stored entries of an
+irregular layout. Shared header and table buffers count once against the tile-index limit.
 
 A tile that is part of a stored JPEG is cropped in the coefficient domain. j2k-jpeg does the work
 and `src/decode/jpeg/lossless.rs` holds the policy around it:
 
 - `lossless_crop_or_whole_jpeg` crops one stored JPEG with `j2k_jpeg::transcode::lossless_crop`.
   When j2k-jpeg's estimate of the crop's working set exceeds its budget, when the crop's output
-  would exceed `encoded_unit_bytes`, or when the crop cannot cut the source (such as a progressive
-  JPEG with a restart interval), it returns the whole standalone JPEG with `tile_region` locating
-  the tile: the same bytes `tile_location` and `EncodedUnit::assemble` give.
+  would exceed `encoded_unit_bytes`, or when the crop cannot cut the source (such as one with
+  quantization values baseline JPEG cannot hold), it returns the whole standalone JPEG with
+  `tile_region` locating the tile: the same bytes `tile_location` and `EncodedUnit::assemble` give.
 - `lossless_crop_jpeg_stack` crops vertically stacked JPEGs such as TIFF strips. It extracts each
   part's coefficient window and re-emits the assembled image through `dct_reemit.rs`, a thin wrapper
   over j2k-jpeg's baseline encoder. With no single JPEG to fall back to, a crop that does not fit
@@ -112,13 +101,13 @@ fit `operation_transient_bytes`.
 
 ## Caches
 
-Each slide has three caches, all bounded by bytes and evicting the least recently used entry:
+Each slide has three byte-bounded caches that evict the least recently used entry.
+[Memory](../README.md#memory) lists their budgets.
 
-- **Decoded tiles**, shared by all reads of the slide (64 MiB by default).
-- **Display tiles** for `read_display_tile` (32 MiB).
+- **Decoded tiles**, shared by all reads of the slide.
+- **Display tiles** for `read_display_tile`.
 - **Format caches** for format-specific data such as DICOM frames, NDPI restart offsets, CZI source
-  blocks and decoded TIFF strips. They split one budget: 32 MiB by default, or half of
-  `CacheConfig`'s shared tile bytes when that is set.
+  blocks and decoded TIFF strips. They share one budget.
 
 A cache too small for an entry decodes without storing it.
 
@@ -134,24 +123,11 @@ Reads that return tiles in CPU memory (`read_tile`, `read_tiles`, `read_region` 
 shim) decode on the CPU in every build. `DecodeAcceleration::Auto` and `CpuOnly` behave the same;
 `Auto` allows a later minor release to move a codec to the GPU where measurements show a win.
 
-The CPU wins because most of a JPEG 2000 decode is entropy decoding, which is serial within each
-code-block (about 85% of CPU time on 256×256 slide tiles), and GPU output must then be read back.
-Measured on an M4 Pro (8 performance and 4 efficiency cores) with `svs-jp2k-001`'s densest 256×256
-tiles, Metal output read back, in milliseconds (2026-11-14):
+JPEG 2000 entropy decoding is serial within each code-block. Returning GPU output to the CPU
+also costs a transfer. See [GPU decoding measurements](testing.md#gpu-decoding-measurements).
 
-| CPU decode threads | 1 tile, CPU / Metal | 16 tiles | 256 tiles |
-| -----------------: | ------------------- | -------- | --------- |
-|                  1 | 0.7 / 4.7           | 20 / 12  | 340 / 67  |
-|                  2 | 0.7 / 4.7           | 13 / 12  | 175 / 67  |
-|                  4 | 0.7 / 4.7           | 7.3 / 12 | 91 / 67   |
-|                 12 | 0.7 / 4.7           | 3.8 / 12 | 43 / 67   |
-
-The Metal column is one batch; wsi-rs submits device work in windows (below), one after another, so
-256 tiles take about 200 ms.
-
-`read_tile_metal`, `read_tiles_metal`, `read_tile_cuda` and `read_tiles_cuda` decode JPEG 2000 and
-HTJ2K on the GPU and return an error when they can't; they never fall back to the CPU.
-`download_cpu()` copies a tile to CPU memory.
+The [explicit Metal and CUDA reads](../README.md#feature-flags) return errors for unsupported
+input. They never fall back to CPU decoding.
 
 - **Metal** decodes compatible tiles in windows of up to 16 images and 4 MiB of output, counting 4
   bytes per pixel. Tiles must be unsigned 8-bit RGB. YCbCr-to-RGB conversion runs on the GPU with
@@ -166,14 +142,20 @@ HTJ2K on the GPU and return an error when they can't; they never fall back to th
 
 ## Formats
 
-**TIFF family** (Aperio, NDPI, Leica, Ventana, Philips, Trestle, ARGOS, Huron, OME-TIFF, generic
-TIFF). `container` reads TIFF and BigTIFF structure, including SubIFDs. Each module under `layout`
-recognizes one vendor and maps its images to pyramid levels and associated images. A generic layout
-catches any other tiled TIFF, and strip-only TIFFs whose largest image is 8-bit grayscale or RGB,
-which it presents as 256×256 tiles. An uncompressed tile reads only its own rows. Compressed strips
-are decoded whole and kept in the format cache, so neighboring tiles share them; each must fit the
-decoded-image limit, but the whole image need not. The generic layout declines a strip-only `.vsi`
-file, which reaches it only when the Olympus companion folder is missing.
+**TIFF family** covers Aperio, NDPI, Leica, Ventana, Philips, Trestle, ARGOS,
+Huron, OME-TIFF and generic TIFF.
+
+- `container` reads TIFF and BigTIFF structures, including SubIFDs.
+- Vendor modules under `layout` map images to pyramid levels and associated
+  images.
+- The generic layout accepts other tiled TIFFs. It also presents a supported
+  strip-only image as 256×256 tiles when the largest image is 8-bit grayscale
+  or RGB.
+- Uncompressed reads touch only the requested rows. Compressed strips decode
+  whole and remain in the format cache for neighboring tiles. Each strip must
+  fit the decoded-image limit; the whole image need not.
+- The generic layout declines strip-only `.vsi` files, which reach it only
+  when the Olympus companion folder is missing.
 
 **NDPI** stores each level as one large JPEG. When the JPEG has restart markers, wsi-rs presents it
 as virtual tiles one restart interval wide and one MCU tall, and decodes only the intervals a read
@@ -193,11 +175,10 @@ once even when several requested tiles share it.
 JPEG's restart markers to place tiles.
 
 **Hamamatsu VMU** stores 12-bit samples in column-ordered NGR files. wsi-rs reads them as virtual
-tiles of at most 256×64 pixels and returns all 16 bits. The C shim converts to 8 bits the way
-OpenSlide does (`sample >> 4`).
+tiles of at most 256×64 pixels and returns all 16 bits. The
+[C shim](../wsi-rs-openslide-shim/README.md#compatibility) converts them to 8 bits.
 
-**Olympus VSI** keeps pixels in `.ets` companion files, one per scene. Tiles are JPEG 2000 and
-decode on the codec pool like other JPEG 2000 tiles.
+**Olympus VSI** keeps pixels in `.ets` companion files, one per scene. Tiles are JPEG 2000.
 
 **Zeiss CZI** stores a mosaic of overlapping blocks. The parser is in this repository
 (`formats/zeiss/container`); `formats/zeiss/preflight.rs` checks every segment's size and position
@@ -207,28 +188,37 @@ fixed order, and decoded blocks are cached because neighboring tiles reuse them.
 **Zeiss ZVI** is an OLE compound file of image planes. wsi-rs places the planes on a mosaic from
 their stage positions and keeps channels and Z planes.
 
-**Raw JPEG 2000** files have one image. Each wavelet resolution becomes a level with a downsample of
-2, 4, 8 and so on, decoded at that resolution rather than by shrinking the full image. A level with
-a side over 4096 pixels is read as virtual 1024×1024 tiles, each a region decode of the codestream,
-so the decoded-image limit applies per tile. The reader retains one prepared J2K source. CPU and
-Metal reads send their source rectangles and wavelet reductions to the codec, and the reader
-restores request order when the codec groups tiles by output shape. Smaller levels decode whole.
-Metal accepts reductions up to 3; deeper reductions return `WsiError::Unsupported`. CUDA needs the
-full resolution as one tile. A raw read of a full-resolution tile returns the whole codestream with
-`tile_region` set; reduced resolutions have no raw read and no byte location.
+**Raw JPEG 2000** files have one image.
 
-**`.svcache`** files hold every level of every plane of a slide already decoded and
-zstd-compressed, with its associated images and display metadata. `SvcachePolicy` decides whether
-`Slide::open` uses one, and `src/bin/svcache.rs` builds them.
+- Each wavelet resolution becomes a level with downsample 2, 4, 8 and so on.
+  The codec decodes that resolution instead of shrinking the full image.
+- A level with either side over 4096 pixels uses virtual 1024×1024 tiles.
+  Each tile is a codestream region decode, so the decoded-image limit applies
+  per tile. Smaller levels decode whole.
+- The reader retains one prepared J2K source. CPU and Metal reads submit source
+  rectangles and wavelet reductions; the reader restores request order after
+  the codec groups outputs by shape.
+- Metal accepts reductions through 3. Deeper reductions return
+  `WsiError::Unsupported`. CUDA requires one full-resolution tile.
+- A full-resolution raw read returns the whole codestream. In a tiled level,
+  `tile_region` locates the tile, which has no byte location. Reduced levels
+  have no raw read or byte location.
+
+**`.svcache`** stores decoded, zstd-compressed tiles for every level and plane.
+See [Pre-decoded Cache Files](../README.md#pre-decoded-cache-files) for the contents,
+`src/bin/svcache.rs` commands and lookup policy.
 
 ## OpenSlide Shim
 
-`wsi-rs-openslide-shim` exports OpenSlide's C functions and forwards them to a `Slide`. Large
-`read_region` calls are written in horizontal bands of 262,144 pixels, or 32,768 pixels for
-irregular tile layouts such as MIRAX, so memory stays bounded and the pixels do not depend on thread
-count. Irregular reads up to 256×256 are written in one pass, as is any read that splitting would
-change at the edges or that exceeds the slide's read limits. Slides opened through the shim use a 32
-MiB tile cache, matching OpenSlide 4.0.1, and no display cache.
+`wsi-rs-openslide-shim` forwards OpenSlide C calls to a `Slide`.
+
+- Large `read_region` calls use horizontal bands of 262,144 pixels, or 32,768
+  pixels for irregular layouts such as MIRAX. This bounds memory and keeps
+  output independent of thread count.
+- Irregular reads up to 256×256 use one pass. So do reads whose edges would
+  change when split, or whose size exceeds the slide's read limits.
+- Shim slides use a 32 MiB tile cache, matching OpenSlide 4.0.1, and no
+  display cache.
 
 ## Unsafe Code
 

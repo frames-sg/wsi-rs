@@ -1,76 +1,10 @@
 use super::*;
 use crate::formats::tiff_family::container::TiffContainer;
-use crate::formats::tiff_family::test_support::{build_bigtiff, build_tiff, SyntheticTag};
+use crate::formats::tiff_family::test_support::{
+    build_bigtiff, build_tiff, build_tiff_tree, SyntheticIfd, SyntheticTag,
+};
 use std::io::Write;
 use tempfile::NamedTempFile;
-
-/// Build a minimal classic TIFF file in memory with the given IFDs.
-/// Each IFD is a list of (tag, type_id, count, value_bytes).
-/// Supports only inline tags (value fits in 4 bytes) for simplicity.
-#[allow(clippy::type_complexity)]
-fn build_synthetic_tiff(ifds: &[Vec<(u16, u16, u32, [u8; 4])>]) -> NamedTempFile {
-    let mut buf = Vec::new();
-
-    // TIFF header: little-endian, classic TIFF
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    let first_ifd_pos = buf.len();
-    buf.extend_from_slice(&0u32.to_le_bytes());
-
-    let mut ifd_offsets = Vec::new();
-    let mut next_ifd_patch_positions = Vec::new();
-
-    for tags in ifds.iter() {
-        let ifd_offset = buf.len() as u32;
-        ifd_offsets.push(ifd_offset);
-
-        let mut all_tags = tags.clone();
-        all_tags.sort_by_key(|t| t.0);
-
-        let entry_count = all_tags.len() as u16;
-        buf.extend_from_slice(&entry_count.to_le_bytes());
-
-        for (tag_id, type_id, count, value) in &all_tags {
-            buf.extend_from_slice(&tag_id.to_le_bytes());
-            buf.extend_from_slice(&type_id.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(value);
-        }
-
-        let next_pos = buf.len();
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        next_ifd_patch_positions.push(next_pos);
-    }
-
-    // Patch first IFD offset.
-    let offset_bytes = ifd_offsets[0].to_le_bytes();
-    buf[first_ifd_pos..first_ifd_pos + 4].copy_from_slice(&offset_bytes);
-
-    // Chain IFDs.
-    for i in 0..ifd_offsets.len() - 1 {
-        let patch_pos = next_ifd_patch_positions[i];
-        let next_offset = ifd_offsets[i + 1];
-        let bytes = next_offset.to_le_bytes();
-        buf[patch_pos..patch_pos + 4].copy_from_slice(&bytes);
-    }
-
-    let mut file = NamedTempFile::new().unwrap();
-    file.write_all(&buf).unwrap();
-    file.flush().unwrap();
-    file
-}
-
-/// Helper: create a LONG tag value (type_id=4, count=1).
-fn long_tag(tag: u16, value: u32) -> (u16, u16, u32, [u8; 4]) {
-    (tag, 4, 1, value.to_le_bytes())
-}
-
-/// Helper: create a SHORT tag value (type_id=3, count=1), stored in first 2 bytes.
-fn short_tag(tag: u16, value: u16) -> (u16, u16, u32, [u8; 4]) {
-    let mut val = [0u8; 4];
-    val[0..2].copy_from_slice(&value.to_le_bytes());
-    (tag, 3, 1, val)
-}
 
 fn clone_tempfile(src: &NamedTempFile) -> NamedTempFile {
     let bytes = std::fs::read(src.path()).unwrap();
@@ -80,15 +14,13 @@ fn clone_tempfile(src: &NamedTempFile) -> NamedTempFile {
     file
 }
 
-// ── Detection tests ──────────────────────────────────────────────
-
 #[test]
 fn detect_tiled_tiff() {
-    let file = build_synthetic_tiff(&[vec![
-        long_tag(tags::IMAGE_WIDTH, 1024),
-        long_tag(tags::IMAGE_LENGTH, 768),
-        long_tag(tags::TILE_WIDTH, 256),
-        long_tag(tags::TILE_LENGTH, 256),
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 1024),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 768),
+        SyntheticTag::long(tags::TILE_WIDTH, 256),
+        SyntheticTag::long(tags::TILE_LENGTH, 256),
     ]]);
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -98,10 +30,9 @@ fn detect_tiled_tiff() {
 
 #[test]
 fn reject_non_tiled_tiff() {
-    // No TILE_WIDTH tag -> not tiled.
-    let file = build_synthetic_tiff(&[vec![
-        long_tag(tags::IMAGE_WIDTH, 1024),
-        long_tag(tags::IMAGE_LENGTH, 768),
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 1024),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 768),
     ]]);
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -111,13 +42,12 @@ fn reject_non_tiled_tiff() {
 
 #[test]
 fn reject_ndpi() {
-    // NDPI marker tag present -> NdpiInterpreter should handle it.
-    let file = build_synthetic_tiff(&[vec![
-        long_tag(tags::IMAGE_WIDTH, 1024),
-        long_tag(tags::IMAGE_LENGTH, 768),
-        long_tag(tags::TILE_WIDTH, 256),
-        long_tag(tags::TILE_LENGTH, 256),
-        long_tag(tags::NDPI_MARKER, 1),
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 1024),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 768),
+        SyntheticTag::long(tags::TILE_WIDTH, 256),
+        SyntheticTag::long(tags::TILE_LENGTH, 256),
+        SyntheticTag::long(tags::NDPI_MARKER, 1),
     ]]);
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -125,16 +55,14 @@ fn reject_ndpi() {
     assert!(!interp.detect(&container));
 }
 
-// ── Interpret tests ──────────────────────────────────────────────
-
 #[test]
 fn interpret_single_level() {
-    let file = build_synthetic_tiff(&[vec![
-        long_tag(tags::IMAGE_WIDTH, 1024),
-        long_tag(tags::IMAGE_LENGTH, 768),
-        long_tag(tags::TILE_WIDTH, 256),
-        long_tag(tags::TILE_LENGTH, 256),
-        short_tag(tags::COMPRESSION, 7), // JPEG
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 1024),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 768),
+        SyntheticTag::long(tags::TILE_WIDTH, 256),
+        SyntheticTag::long(tags::TILE_LENGTH, 256),
+        SyntheticTag::short(tags::COMPRESSION, 7), // JPEG
     ]]);
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -147,7 +75,6 @@ fn interpret_single_level() {
     assert_eq!(series.levels[0].dimensions, (1024, 768));
     assert!((series.levels[0].downsample - 1.0).abs() < 0.001);
 
-    // tiles_across = ceil(1024/256) = 4, tiles_down = ceil(768/256) = 3
     match &series.levels[0].tile_layout {
         TileLayout::Regular {
             tile_width,
@@ -163,7 +90,6 @@ fn interpret_single_level() {
         other => panic!("expected Regular tile layout, got: {:?}", other),
     }
 
-    // Tile source should exist for level 0.
     let key = TileSourceKey {
         scene: 0usize,
         series: 0usize,
@@ -180,19 +106,18 @@ fn interpret_single_level() {
         other => panic!("expected TiledIfd, got: {:?}", other),
     }
 
-    // Vendor property.
     assert_eq!(layout.dataset.properties.vendor(), Some("generic-tiff"),);
     assert!(layout.dataset.properties.quickhash1().is_some());
 }
 
 #[test]
 fn dataset_identity_is_path_independent_for_same_contents() {
-    let file_a = build_synthetic_tiff(&[vec![
-        long_tag(tags::IMAGE_WIDTH, 1024),
-        long_tag(tags::IMAGE_LENGTH, 768),
-        long_tag(tags::TILE_WIDTH, 256),
-        long_tag(tags::TILE_LENGTH, 256),
-        short_tag(tags::COMPRESSION, 7),
+    let file_a = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 1024),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 768),
+        SyntheticTag::long(tags::TILE_WIDTH, 256),
+        SyntheticTag::long(tags::TILE_LENGTH, 256),
+        SyntheticTag::short(tags::COMPRESSION, 7),
     ]]);
     let file_b = clone_tempfile(&file_a);
 
@@ -211,20 +136,18 @@ fn dataset_identity_is_path_independent_for_same_contents() {
 
 #[test]
 fn interpret_multi_level_sorted() {
-    // Two tiled IFDs: smaller first in file, larger second.
-    // Interpreter should sort largest as level 0.
-    let file = build_synthetic_tiff(&[
+    let file = build_tiff(&[
         vec![
-            long_tag(tags::IMAGE_WIDTH, 512),
-            long_tag(tags::IMAGE_LENGTH, 384),
-            long_tag(tags::TILE_WIDTH, 256),
-            long_tag(tags::TILE_LENGTH, 256),
+            SyntheticTag::long(tags::IMAGE_WIDTH, 512),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 384),
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_LENGTH, 256),
         ],
         vec![
-            long_tag(tags::IMAGE_WIDTH, 2048),
-            long_tag(tags::IMAGE_LENGTH, 1536),
-            long_tag(tags::TILE_WIDTH, 256),
-            long_tag(tags::TILE_LENGTH, 256),
+            SyntheticTag::long(tags::IMAGE_WIDTH, 2048),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 1536),
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_LENGTH, 256),
         ],
     ]);
 
@@ -235,20 +158,16 @@ fn interpret_multi_level_sorted() {
     let series = &layout.dataset.scenes[0].series[0];
     assert_eq!(series.levels.len(), 2);
 
-    // Level 0 = largest.
     assert_eq!(series.levels[0].dimensions, (2048, 1536));
     assert!((series.levels[0].downsample - 1.0).abs() < 0.001);
 
-    // Level 1 = smaller.
     assert_eq!(series.levels[1].dimensions, (512, 384));
     assert!(series.levels[1].downsample > 1.0);
-    // downsample ~ avg(2048/512, 1536/384) / 1 = avg(4.0, 4.0) = 4.0
     assert!((series.levels[1].downsample - 4.0).abs() < 0.01);
 }
 
 #[test]
 fn interpret_sorts_levels_whose_area_overflows_u64() {
-    // BigTIFF LONG8 sizes: the 2^32 x 2^32 level's area does not fit in u64.
     let level = |side: u64| {
         vec![
             SyntheticTag::long8(tags::IMAGE_WIDTH, side),
@@ -274,18 +193,18 @@ fn jpeg_tables_are_read_per_level_with_level0_fallback() {
     let level1_tables = [0xFF, 0xD8, 0x11, 0x11];
     let level = |side: u32| {
         vec![
-            long_tag(tags::IMAGE_WIDTH, side),
-            long_tag(tags::IMAGE_LENGTH, side),
-            long_tag(tags::TILE_WIDTH, 256),
-            long_tag(tags::TILE_LENGTH, 256),
-            short_tag(tags::COMPRESSION, 7),
+            SyntheticTag::long(tags::IMAGE_WIDTH, side),
+            SyntheticTag::long(tags::IMAGE_LENGTH, side),
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_LENGTH, 256),
+            SyntheticTag::short(tags::COMPRESSION, 7),
         ]
     };
     let with_tables = |mut ifd: Vec<_>, tables: [u8; 4]| {
-        ifd.push((tags::JPEG_TABLES, 7, 4, tables));
+        ifd.push(SyntheticTag::bytes(tags::JPEG_TABLES, tables.to_vec()));
         ifd
     };
-    let file = build_synthetic_tiff(&[
+    let file = build_tiff(&[
         with_tables(level(2048), level0_tables),
         with_tables(level(1024), level1_tables),
         level(512),
@@ -314,21 +233,20 @@ fn jpeg_tables_are_read_per_level_with_level0_fallback() {
 
 #[test]
 fn interpret_stripped_as_associated() {
-    // One tiled IFD + one stripped IFD.
-    let file = build_synthetic_tiff(&[
+    let file = build_tiff(&[
         vec![
-            long_tag(tags::IMAGE_WIDTH, 1024),
-            long_tag(tags::IMAGE_LENGTH, 768),
-            long_tag(tags::TILE_WIDTH, 256),
-            long_tag(tags::TILE_LENGTH, 256),
+            SyntheticTag::long(tags::IMAGE_WIDTH, 1024),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 768),
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_LENGTH, 256),
         ],
         vec![
-            long_tag(tags::IMAGE_WIDTH, 400),
-            long_tag(tags::IMAGE_LENGTH, 300),
-            short_tag(tags::COMPRESSION, 7),
-            long_tag(tags::STRIP_OFFSETS, 100),
-            long_tag(tags::STRIP_BYTE_COUNTS, 500),
-            (tags::JPEG_TABLES, 7, 4, [0xFF, 0xD8, 0xFF, 0xD9]),
+            SyntheticTag::long(tags::IMAGE_WIDTH, 400),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 300),
+            SyntheticTag::short(tags::COMPRESSION, 7),
+            SyntheticTag::long(tags::STRIP_OFFSETS, 100),
+            SyntheticTag::long(tags::STRIP_BYTE_COUNTS, 500),
+            SyntheticTag::bytes(tags::JPEG_TABLES, vec![0xFF, 0xD8, 0xFF, 0xD9]),
         ],
     ]);
 
@@ -336,15 +254,12 @@ fn interpret_stripped_as_associated() {
     let interp = GenericTiffInterpreter;
     let layout = interp.interpret(&container).unwrap();
 
-    // Pyramid should have 1 level.
     assert_eq!(layout.dataset.scenes[0].series[0].levels.len(), 1);
 
-    // Associated image should exist.
     assert!(layout.dataset.associated_images.contains_key("image_0"));
     let ai = &layout.dataset.associated_images["image_0"];
     assert_eq!(ai.dimensions, (400, 300));
 
-    // Associated source should exist.
     assert!(layout.associated_sources.contains_key("image_0"));
     match layout.associated_sources.get("image_0").unwrap() {
         TileSource::Stripped {
@@ -363,19 +278,19 @@ fn interpret_stripped_as_associated() {
 
 #[test]
 fn interpret_ignores_associated_only_icc_for_main_series() {
-    let file = build_synthetic_tiff(&[
+    let file = build_tiff(&[
         vec![
-            long_tag(tags::IMAGE_WIDTH, 1024),
-            long_tag(tags::IMAGE_LENGTH, 768),
-            long_tag(tags::TILE_WIDTH, 256),
-            long_tag(tags::TILE_LENGTH, 256),
+            SyntheticTag::long(tags::IMAGE_WIDTH, 1024),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 768),
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_LENGTH, 256),
         ],
         vec![
-            long_tag(tags::IMAGE_WIDTH, 400),
-            long_tag(tags::IMAGE_LENGTH, 300),
-            long_tag(tags::STRIP_OFFSETS, 100),
-            long_tag(tags::STRIP_BYTE_COUNTS, 500),
-            (tags::ICC_PROFILE, 7, 4, [1, 2, 3, 4]),
+            SyntheticTag::long(tags::IMAGE_WIDTH, 400),
+            SyntheticTag::long(tags::IMAGE_LENGTH, 300),
+            SyntheticTag::long(tags::STRIP_OFFSETS, 100),
+            SyntheticTag::long(tags::STRIP_BYTE_COUNTS, 500),
+            SyntheticTag::bytes(tags::ICC_PROFILE, vec![1, 2, 3, 4]),
         ],
     ]);
 
@@ -390,10 +305,9 @@ fn interpret_ignores_associated_only_icc_for_main_series() {
 
 #[test]
 fn interpret_no_tiled_ifds_returns_error() {
-    // Only stripped IFDs.
-    let file = build_synthetic_tiff(&[vec![
-        long_tag(tags::IMAGE_WIDTH, 400),
-        long_tag(tags::IMAGE_LENGTH, 300),
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 400),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 300),
     ]]);
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -410,11 +324,11 @@ fn interpret_no_tiled_ifds_returns_error() {
 
 #[test]
 fn interpret_axes_default() {
-    let file = build_synthetic_tiff(&[vec![
-        long_tag(tags::IMAGE_WIDTH, 512),
-        long_tag(tags::IMAGE_LENGTH, 512),
-        long_tag(tags::TILE_WIDTH, 256),
-        long_tag(tags::TILE_LENGTH, 256),
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 512),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 512),
+        SyntheticTag::long(tags::TILE_WIDTH, 256),
+        SyntheticTag::long(tags::TILE_LENGTH, 256),
     ]]);
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -427,14 +341,11 @@ fn interpret_axes_default() {
 
 #[test]
 fn interpret_tile_count_ceil() {
-    // Width not evenly divisible by tile width.
-    // 1000 / 256 = 3.90625 -> tiles_across = 4
-    // 500 / 256 = 1.953125 -> tiles_down = 2
-    let file = build_synthetic_tiff(&[vec![
-        long_tag(tags::IMAGE_WIDTH, 1000),
-        long_tag(tags::IMAGE_LENGTH, 500),
-        long_tag(tags::TILE_WIDTH, 256),
-        long_tag(tags::TILE_LENGTH, 256),
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 1000),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 500),
+        SyntheticTag::long(tags::TILE_WIDTH, 256),
+        SyntheticTag::long(tags::TILE_LENGTH, 256),
     ]]);
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -454,26 +365,105 @@ fn interpret_tile_count_ceil() {
     }
 }
 
-#[test]
-fn compression_mapping() {
-    assert_eq!(compression_from_tag(1), Compression::None);
-    assert_eq!(compression_from_tag(6), Compression::Jpeg);
-    assert_eq!(compression_from_tag(7), Compression::Jpeg);
-    assert_eq!(compression_from_tag(5), Compression::Lzw);
-    assert_eq!(compression_from_tag(8), Compression::Deflate);
-    assert_eq!(compression_from_tag(32946), Compression::Deflate);
-    assert_eq!(compression_from_tag(50000), Compression::Zstd);
-    assert_eq!(compression_from_tag(32773), Compression::PackBits);
-    assert_eq!(compression_from_tag(33003), Compression::Jp2kYcbcr);
-    assert_eq!(compression_from_tag(33005), Compression::Jp2kYcbcr);
-    assert_eq!(compression_from_tag(33004), Compression::Jp2kRgb);
-    assert_eq!(compression_from_tag(999), Compression::Other(999));
+/// A 2x2 image of one tile, without its offsets. `bits` holds one value per sample.
+fn tiled_image_tags(compression: u16, bits: &[u32], format: u32) -> Vec<SyntheticTag> {
+    vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 2),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 2),
+        SyntheticTag::long(tags::TILE_WIDTH, 2),
+        SyntheticTag::long(tags::TILE_LENGTH, 2),
+        SyntheticTag::short(tags::COMPRESSION, compression),
+        SyntheticTag::short(tags::PHOTOMETRIC, if bits.len() == 3 { 2 } else { 1 }),
+        SyntheticTag::short(tags::SAMPLES_PER_PIXEL, bits.len() as u16),
+        SyntheticTag::long_array(tags::BITS_PER_SAMPLE, bits),
+        SyntheticTag::long_array(tags::SAMPLE_FORMAT, &vec![format; bits.len()]),
+    ]
 }
 
-// ── Strip-only detection ─────────────────────────────────────────
+fn interpreted_sample_type(ifd_tags: Vec<SyntheticTag>) -> Result<SampleType, TiffParseError> {
+    let file = build_tiff(&[ifd_tags]);
+    let container = TiffContainer::open(file.path()).unwrap();
+    let layout = GenericTiffInterpreter.interpret(&container)?;
+    Ok(layout.dataset.scenes[0].series[0].sample_type)
+}
 
-/// Tags of a strip-only image. The strip table points at nothing; detection
-/// and layout never read strip data.
+#[test]
+fn tiled_sample_type_covers_only_combinations_the_reader_decodes() {
+    use SampleType::{Float32, Uint16, Uint8};
+
+    let plain = (tags::PREDICTOR, 1);
+    // Compression, BitsPerSample, SampleFormat, one more tag, expected type.
+    let cases = [
+        (1, vec![16; 3], 1, plain, Uint16),
+        (8, vec![16], 1, (tags::PREDICTOR, 2), Uint16),
+        (1, vec![32], 3, plain, Float32),
+        (1, vec![8; 3], 1, plain, Uint8),
+        // JPEG, JPEG 2000 and JPEG XR decode to 8 bits whatever their sample tags say.
+        (7, vec![16; 3], 1, plain, Uint8),
+        (7, vec![8, 16, 8], 1, plain, Uint8),
+        (33004, vec![16; 3], 1, plain, Uint8),
+        (22610, vec![16; 3], 1, plain, Uint8),
+        // The reader rejects the rest.
+        (1, vec![16; 3], 2, plain, Uint8),
+        (1, vec![32; 3], 3, plain, Uint8),
+        (8, vec![32], 3, (tags::PREDICTOR, 2), Uint8),
+        (8, vec![32], 3, (tags::PREDICTOR, 3), Uint8),
+        (1, vec![16; 3], 1, (tags::PLANAR_CONFIGURATION, 2), Uint8),
+    ];
+    for (compression, bits, format, (tag, value), expected) in cases {
+        let mut ifd_tags = tiled_image_tags(compression, &bits, format);
+        ifd_tags.push(SyntheticTag::short(tag, value));
+        assert_eq!(
+            interpreted_sample_type(ifd_tags).unwrap(),
+            expected,
+            "compression={compression} bits={bits:?} format={format} tag {tag}={value}"
+        );
+    }
+
+    let mixed = tiled_image_tags(1, &[8, 16, 8], 1);
+    assert!(matches!(
+        interpreted_sample_type(mixed),
+        Err(TiffParseError::InvalidTag { .. })
+    ));
+}
+
+#[test]
+fn tiled_slides_report_the_sample_type_their_tiles_decode_to() {
+    let rgb16: Vec<u16> = (0..12).map(|index| index * 5000).collect();
+    let gray32 = [0.25f32, -1.5, 3.0, 1024.0];
+    let open_and_read = |mut ifd_tags: Vec<SyntheticTag>, tile: Vec<u8>| {
+        ifd_tags.push(SyntheticTag::long(
+            tags::TILE_BYTE_COUNTS,
+            tile.len() as u32,
+        ));
+        ifd_tags.push(SyntheticTag::blob_offsets(tags::TILE_OFFSETS, vec![tile]));
+        let file = build_tiff_tree(&[SyntheticIfd {
+            tags: ifd_tags,
+            sub_ifds: Vec::new(),
+        }]);
+        let slide = crate::Slide::open(file.path()).unwrap();
+        let tile = slide
+            .read_tile(&TileRequest::new(0usize, 0usize, 0u32, 0, 0))
+            .unwrap();
+        (slide.dataset().scenes[0].series[0].sample_type, tile)
+    };
+
+    let (sample_type, tile) = open_and_read(
+        tiled_image_tags(1, &[16; 3], 1),
+        rgb16.iter().copied().flat_map(u16::to_le_bytes).collect(),
+    );
+    assert_eq!(sample_type, SampleType::Uint16);
+    assert_eq!(tile.data.as_u16(), Some(rgb16.as_slice()));
+
+    let (sample_type, tile) = open_and_read(
+        tiled_image_tags(1, &[32], 3),
+        gray32.into_iter().flat_map(f32::to_le_bytes).collect(),
+    );
+    assert_eq!(sample_type, SampleType::Float32);
+    assert_eq!(tile.data.sample_type(), sample_type);
+}
+
+/// A strip-only image whose strip entries all point at one placeholder byte.
 #[derive(Clone, Copy)]
 struct StripImage {
     width: u32,
@@ -692,7 +682,6 @@ fn strip_only_tiff_opens_its_largest_image_as_the_level() {
             compression,
             ..
         } => {
-            // The first of the two equally large images wins.
             assert_eq!(*ifd_id, container.top_ifds()[1]);
             assert_eq!(*compression, Compression::Lzw);
         }
@@ -747,8 +736,6 @@ fn stripped_level_records_clamped_rows_per_strip_and_jpeg_tables() {
 
 #[test]
 fn strip_only_olympus_vsi_is_declined() {
-    // A VSI file reaches the TIFF backend only without its companion folder;
-    // its strip-based overview is not the slide.
     let source = build_tiff(&[StripImage::RGB.tags()]);
     let dir = tempfile::tempdir().unwrap();
     for (name, detected) in [

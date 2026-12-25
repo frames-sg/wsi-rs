@@ -1,4 +1,3 @@
-//! One immutable raw codestream shared by its pyramid levels and viewport reads.
 use std::sync::Arc;
 
 use j2k::{
@@ -6,8 +5,8 @@ use j2k::{
     EncodedImage, J2kReferenceGrid, PreparedImage, PreparedImageOperation, Rect,
 };
 
+use super::codec_error;
 use super::cpu::{decode_jp2k_region_to_sample_buffer, decoded_region_dimensions};
-use super::{codec_error, Jp2kColorSpace};
 use crate::core::types::{ColorSpace, CpuTile};
 use crate::WsiError;
 
@@ -17,8 +16,7 @@ pub(crate) struct CodestreamSource {
     pub(super) prepared: Option<PreparedImage>,
 }
 
-/// Options for the codec's batch decoders, shared by CPU region reads and
-/// Metal batches.
+/// Shared by CPU region reads and Metal batches.
 pub(super) fn options() -> BatchDecodeOptions {
     let mut options = BatchDecodeOptions::default();
     options.layout = BatchLayout::Nhwc;
@@ -93,15 +91,7 @@ impl CodestreamSource {
         let Some(image) = &self.prepared else {
             return regions
                 .iter()
-                .map(|&(roi, scale)| {
-                    decode_jp2k_region_to_sample_buffer(
-                        &self.bytes,
-                        roi,
-                        scale,
-                        j2k::CpuDecodeParallelism::Auto,
-                        Jp2kColorSpace::Rgb,
-                    )
-                })
+                .map(|&(roi, scale)| decode_jp2k_region_to_sample_buffer(&self.bytes, roi, scale))
                 .collect();
         };
         let operations = self.operations(image, regions)?;

@@ -1,6 +1,6 @@
 use super::super::*;
 use super::support::MockSource;
-use std::collections::HashMap;
+use crate::test_support::{regular_rgb_dataset_for_test, RegularLevelForTest};
 use std::sync::Arc;
 
 #[test]
@@ -51,9 +51,8 @@ fn read_display_tile_composes_subtile_from_regular_grid() {
     assert_eq!(&data[..3], &[255, 0, 0]);
 }
 
-/// Mock source with a non-256-aligned level (300x260) to test edge tile
-/// origin calculation. Each pixel encodes its level-space x coordinate in
-/// the red channel so we can verify the tile was read from the right origin.
+/// Red encodes the level-space x coordinate modulo 256 to check the edge tile
+/// origin.
 struct EdgeMockSource {
     ds: Dataset,
 }
@@ -61,33 +60,18 @@ struct EdgeMockSource {
 impl EdgeMockSource {
     fn new() -> Self {
         Self {
-            ds: Dataset {
-                id: DatasetId::new(2),
-                scenes: vec![Scene {
-                    id: "s0".into(),
-                    name: None,
-                    series: vec![Series {
-                        id: "ser0".into(),
-                        axes: AxesShape::default(),
-                        levels: vec![Level {
-                            dimensions: (300, 260),
-                            downsample: 1.0,
-                            tile_layout: TileLayout::Regular {
-                                tile_width: 256,
-                                tile_height: 256,
-                                tiles_across: 2,
-                                tiles_down: 2,
-                            },
-                        }],
-                        sample_type: SampleType::Uint8,
-                        channels: vec![],
-                    }],
-                }],
-                associated_images: HashMap::new(),
-                properties: crate::Properties::new(),
-                icc_profiles: HashMap::new(),
-                source_icc_profiles: Vec::new(),
-            },
+            ds: regular_rgb_dataset_for_test(
+                DatasetId::new(2),
+                "s0",
+                "ser0",
+                RegularLevelForTest {
+                    dimensions: (300, 260),
+                    tile_width: 256,
+                    tile_height: 256,
+                    tiles_across: 2,
+                    tiles_down: 2,
+                },
+            ),
         }
     }
 }
@@ -97,7 +81,6 @@ impl SlideReader for EdgeMockSource {
         &self.ds
     }
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
-        // Return native 256x256 tiles with pixel R = (tile_origin_x + px) & 0xFF
         let tile_origin_x = req.col as u32 * 256;
         let level_w = 300u32;
         let tile_w = 256.min(level_w.saturating_sub(tile_origin_x));
@@ -107,8 +90,8 @@ impl SlideReader for EdgeMockSource {
             for x in 0..tile_w {
                 let idx = ((y * tile_w + x) * 3) as usize;
                 let abs_x = tile_origin_x + x;
-                data[idx] = (abs_x & 0xFF) as u8; // R = level-space x
-                data[idx + 1] = (y & 0xFF) as u8; // G = local y
+                data[idx] = (abs_x & 0xFF) as u8;
+                data[idx + 1] = (y & 0xFF) as u8;
                 data[idx + 2] = 42;
             }
         }
@@ -121,16 +104,10 @@ impl SlideReader for EdgeMockSource {
             data: CpuTileData::u8(data),
         })
     }
-    fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-        Err(WsiError::AssociatedImageNotFound(name.into()))
-    }
 }
 
 #[test]
 fn display_tile_edge_origin_correct_with_full_tile_width() {
-    // Level is 300x260. With 256x256 grid, last column (col=1) starts at
-    // x=256 and has content_width=44. Passing tile_width=256 must produce
-    // an origin of 256 (not col*content_width=1*44=44).
     let source: Box<dyn SlideReader> = Box::new(EdgeMockSource::new());
     let cache = Arc::new(TileCache::new(64 * 1024 * 1024));
     let handle = Slide::from_source(source, cache);
@@ -148,11 +125,9 @@ fn display_tile_edge_origin_correct_with_full_tile_width() {
         })
         .unwrap();
 
-    // The edge tile should be clipped to 44x256.
     assert_eq!(buf.width, 44);
     assert_eq!(buf.height, 256);
 
-    // First pixel should be from level-space x=256, not x=44.
     let data = buf.data.as_u8().unwrap();
     let first_r = data[0];
     assert_eq!(
@@ -161,4 +136,59 @@ fn display_tile_edge_origin_correct_with_full_tile_width() {
         "edge tile first pixel R should encode level-space x=256, got x={}",
         first_r,
     );
+}
+
+#[test]
+fn composed_display_tile_is_clipped_at_the_level_corner() {
+    let handle = Slide::from_source(
+        Box::new(EdgeMockSource::new()),
+        Arc::new(TileCache::new(1024 * 1024)),
+    );
+
+    let tile = handle
+        .read_display_tile(&TileViewRequest::new(0, 0, 0, 2, 2, 128, 128))
+        .unwrap();
+    assert_eq!((tile.width, tile.height), (44, 4));
+
+    for (col, row) in [(3, 0), (0, 3), (i64::MAX, 0), (0, i64::MAX)] {
+        let error = handle
+            .read_display_tile(&TileViewRequest::new(0, 0, 0, col, row, 128, 128))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("origin out of bounds"),
+            "({col}, {row}): {error}"
+        );
+    }
+}
+
+#[test]
+fn composed_display_tile_left_of_the_level_is_zero_filled_at_any_distance() {
+    let handle = Slide::from_source(
+        Box::new(EdgeMockSource::new()),
+        Arc::new(TileCache::new(1024 * 1024)),
+    );
+    // The middle column puts the origin exactly 2^32 pixels from the level's right edge.
+    for col in [-1, 75 - (1i64 << 30), i64::MIN] {
+        let tile = handle
+            .read_display_tile(&TileViewRequest::new(0, 0, 0, col, 0, 4, 4))
+            .unwrap();
+        assert_eq!((tile.width, tile.height), (4, 4), "column {col}");
+        assert!(
+            tile.data.as_u8().unwrap().iter().all(|&sample| sample == 0),
+            "column {col}"
+        );
+    }
+}
+
+#[test]
+fn composed_display_tile_keeps_its_width_in_a_level_wider_than_u32() {
+    let mut source = EdgeMockSource::new();
+    source.ds.scenes[0].series[0].levels[0].dimensions.0 = (1 << 32) + 1;
+    let handle = Slide::from_source(Box::new(source), Arc::new(TileCache::new(1024 * 1024)));
+
+    let tile = handle
+        .read_display_tile(&TileViewRequest::new(0, 0, 0, 1, 0, 128, 128))
+        .unwrap();
+    assert_eq!((tile.width, tile.height), (128, 128));
+    assert_eq!(&tile.data.as_u8().unwrap()[..3], &[128, 0, 42]);
 }

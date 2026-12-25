@@ -6,14 +6,12 @@ use crate::core::cache::CacheConfig;
 use crate::core::types::ColorSpace;
 
 impl<K: Hash + Eq> SourceBlockCache<K> {
-    /// The block cache's lock, for tests that poison it or inspect it.
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, PrivateCache<K, Arc<CpuTile>>>> {
         self.blocks.lock()
     }
 }
 
 impl AssociatedImageCache {
-    /// The image cache's lock, for tests that poison it or inspect it.
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, PrivateCache<String, CpuTile>>> {
         self.images.lock()
     }

@@ -2,14 +2,13 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::core::cache::{CacheConfig, CacheKey, TileCache};
-use crate::core::decode_runtime::{DecodeExecutionOptions, DecodeRuntime, DecodeRuntimeReader};
+use crate::core::decode_runtime::{DecodeExecutionOptions, DecodeRuntimeReader};
 use crate::core::limits::{ReadWork, SlideAdmission};
 use crate::core::types::*;
 use crate::error::WsiError;
 
-/// Default maximum region size in pixels. Prevents OOM from unreasonably large
-/// region requests (32 megapixels = 128 MiB for RGBA8).
-pub(crate) const DEFAULT_MAX_REGION_PIXELS: u64 = 32 * 1024 * 1024;
+/// Region pixel limit for reads without configured [`SlideLimits`].
+pub(crate) const DEFAULT_MAX_REGION_PIXELS: u64 = SlideLimits::default_const().region_pixels();
 
 mod composition;
 mod managed;
@@ -23,7 +22,7 @@ mod traits;
 pub use crate::core::limits::{SlideLimitError, SlideLimits};
 pub(crate) use composition::{
     cairo_subtile_surface_u8, composite_region_from_source,
-    composite_region_from_source_in_batches, crop_rgb_interleaved_buffer,
+    composite_region_from_source_in_batches, crop_interleaved_samples, crop_rgb_interleaved_buffer,
     crop_rgb_interleaved_u8_buffer, read_display_tile_from_source,
 };
 pub(crate) use managed::ConservativeManagedReader;

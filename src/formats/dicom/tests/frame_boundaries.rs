@@ -1,4 +1,6 @@
 use super::fixtures::*;
+use super::frame_io::explicit_le_file_meta;
+use super::frame_lifecycle::HTJ2K_FRAME;
 use super::runtime::test_dicom_image_with_transfer_syntax;
 use super::*;
 
@@ -370,53 +372,71 @@ fn grouped_frame_reads_reject_invalid_spans_and_fragment_windows() {
     );
 }
 
+/// One frame and several frames take different index-mapping branches.
 #[test]
 fn token_fallback_indexes_implicit_vr_encapsulated_frames() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("implicit-vr-encapsulated.dcm");
-    let mut options = TestDicomOptions::native(Vec::new());
-    options.transfer_syntax = uids::IMPLICIT_VR_LITTLE_ENDIAN;
-    options.number_of_frames = 2;
-    options.total_pixel_matrix_columns = 4;
-    options.pixel_data =
-        TestPixelData::EncapsulatedFrames(vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]);
-    write_test_dicom(&path, options);
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&events);
-    let control = crate::ReadControl::default().with_diagnostic_sink(Arc::new(
-        move |event: crate::DicomIndexDiagnostic| captured.lock().unwrap().push(event),
-    ));
+    for (number_of_frames, pixel_data, frame_ranges) in [
+        (
+            1,
+            TestPixelData::Encapsulated(HTJ2K_FRAME.to_vec()),
+            std::iter::once(0..1).collect(),
+        ),
+        (
+            2,
+            TestPixelData::EncapsulatedFrames(vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]),
+            vec![0..1, 1..2],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("implicit-vr-encapsulated.dcm");
+        write_test_dicom(
+            &path,
+            TestDicomOptions {
+                transfer_syntax: uids::IMPLICIT_VR_LITTLE_ENDIAN,
+                number_of_frames,
+                total_pixel_matrix_columns: 2 * number_of_frames,
+                pixel_data,
+                ..TestDicomOptions::native(Vec::new())
+            },
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let control = crate::ReadControl::default().with_diagnostic_sink(Arc::new(
+            move |event: crate::DicomIndexDiagnostic| captured.lock().unwrap().push(event),
+        ));
 
-    let frames = scan_encapsulated_frames_controlled(
-        &path,
-        uids::IMPLICIT_VR_LITTLE_ENDIAN,
-        2,
-        Some(&control),
-    )
-    .expect("token fallback should index implicit-VR encapsulated frames");
+        let frames = scan_encapsulated_frames_controlled(
+            &mut File::open(&path).unwrap(),
+            &path,
+            uids::IMPLICIT_VR_LITTLE_ENDIAN,
+            number_of_frames,
+            Some(&control),
+        )
+        .expect("token fallback should index implicit-VR encapsulated frames");
 
-    assert_eq!(frames.frame_ranges, vec![0..1, 1..2]);
-    let outcomes = events
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|event| event.outcome)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        outcomes,
-        vec![
-            crate::DicomIndexOutcome::FastPathFallback,
-            crate::DicomIndexOutcome::TokenFallback,
-        ]
-    );
+        assert_eq!(frames.frame_ranges, frame_ranges, "{number_of_frames}");
+        let outcomes = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.outcome)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcomes,
+            vec![
+                crate::DicomIndexOutcome::FastPathFallback,
+                crate::DicomIndexOutcome::TokenFallback,
+            ],
+            "{number_of_frames}"
+        );
+    }
 }
 
 #[test]
 fn raw_layout_scan_skips_nested_undefined_length_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested-undefined-metadata.dcm");
-    let mut bytes = vec![0; 132];
-    bytes[128..132].copy_from_slice(b"DICM");
+    let mut bytes = explicit_le_file_meta();
 
     bytes.extend_from_slice(&[0x08, 0x00, 0x11, 0x11]);
     bytes.extend_from_slice(b"SQ");

@@ -127,12 +127,18 @@ impl CudaDeviceTile {
         surface: j2k_cuda::Surface,
         expected_width: u32,
         expected_height: u32,
-    ) -> Result<Option<Self>, WsiError> {
-        if surface.backend_kind() != BackendKind::Cuda
-            || surface.residency() != j2k_cuda::SurfaceResidency::CudaResidentDecode
+    ) -> Result<Self, WsiError> {
+        if surface.backend_kind() != BackendKind::Cuda {
+            return Err(WsiError::Unsupported {
+                reason: "strict JP2K CUDA decode returned a host surface".into(),
+            });
+        }
+        if surface.residency() != j2k_cuda::SurfaceResidency::CudaResidentDecode
             || surface.cuda_surface().is_none()
         {
-            return Ok(None);
+            return Err(WsiError::Unsupported {
+                reason: "strict JP2K CUDA decode did not return a resident CUDA surface".into(),
+            });
         }
 
         let dimensions = surface.dimensions();
@@ -156,7 +162,7 @@ impl CudaDeviceTile {
         }
         let pitch_bytes = surface.pitch_bytes();
         let format = PixelFormat::try_from(surface.pixel_format())?;
-        Ok(Some(Self {
+        Ok(Self {
             width,
             height,
             pitch_bytes,
@@ -164,7 +170,7 @@ impl CudaDeviceTile {
             storage: CudaDeviceStorage {
                 surface: Arc::new(surface),
             },
-        }))
+        })
     }
 }
 
@@ -174,7 +180,6 @@ fn try_download_buffer(byte_len: usize) -> Result<Vec<u8>, WsiError> {
     Ok(bytes)
 }
 
-/// The whole `surface` as `byte_len` tightly packed bytes, `row_bytes` a row.
 fn download_surface(
     surface: &j2k_cuda::Surface,
     row_bytes: usize,

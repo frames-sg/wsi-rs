@@ -4,6 +4,28 @@
 
 ## Unreleased
 
+### Fixed
+
+- For 8-bit tiles, coverage-preserving subpixel reads convert YCbCr to RGBA and
+  leave gaps and empty regions transparent.
+- DICOM tiles past the 32-bit frame range return an error. BigTIFF levels whose
+  summed byte counts overflow 64 bits get no quickhash.
+- Hamamatsu VMS tile offsets count against `SlideLimits::tile_index_bytes`
+  across all JPEG files. A later tile row whose optimisation offset is the scan
+  start no longer repeats the first row.
+- A merge that adds no tiles leaves a complete, fresh `.svcache` file unchanged.
+- Raw TIFF JPEG reads match the photometric interpretation of `tile_location`
+  for Adobe markers stored only in `JPEGTables` and for Adobe-marked grayscale
+  Philips tiles.
+- Raw whole-plane ZVI JPEG reads report samples, bit depth, photometric
+  interpretation and size from the JPEG header. A JPEG smaller than its plane
+  is an error. Mosaics always take their tile advance from the topmost row with
+  a column step.
+- NDPI levels generated from an image without restart markers use the whole
+  image, even if another focal plane has them.
+
+## [0.9.3] - 2026-12-24
+
 ### Added
 
 - DICOM frames in the JPEG-LS Lossless and JPEG-LS Near-Lossless transfer
@@ -14,12 +36,8 @@
 
 ### Changed
 
-- J2K and JXR come from crates.io, J2K 0.15 and JXR 0.5.3, instead of
-  following their `main` branches. Every build uses the committed
-  `Cargo.lock`: the `cargo latest` alias and the CI step that ran it are
-  removed. cargo-vet exempts the locked J2K and JXR versions, which are
-  reviewed in their own repositories. JXR 0.5.3 is built on `j2k-core`
-  0.14, so a build compiles that crate twice until JXR moves to J2K 0.15.
+- JPEG 2000 and JPEG XR decoding use J2K 0.15.1 and JXR 0.6.0 from
+  crates.io. Both codecs now share one version of `j2k-core`.
 - A raw read cut from a single-component JPEG whose frame header declares
   sampling factors other than 1x1 now returns a lossless crop, as it does
   for one declaring 1x1, instead of the whole stored JPEG. J2K 0.15 reads a
@@ -32,6 +50,9 @@
   logged as a warning and later ones at debug level. J2K 0.15's strict
   decoding refuses these. Truncated or corrupt entropy data and malformed
   headers or tables remain errors, and lossless raw crops stay strict.
+- NDPI tile reads use the original TIFF restart offsets, even when the high
+  and low words occupy separate tags. The reader caches the offset base
+  and combines only the entries needed to locate each tile.
 - DICOM RLE Lossless frames are decoded by `j2k-tilecodec` and read as
   pydicom reads them. A segment that runs on past its rows or a nonzero
   unused header offset is accepted and the extra data discarded, with a
@@ -641,6 +662,7 @@ Speed and memory:
 
 - First public release.
 
+[0.9.3]: https://github.com/frames-sg/wsi-rs/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/frames-sg/wsi-rs/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/frames-sg/wsi-rs/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/frames-sg/wsi-rs/compare/v0.8.0...v0.9.0

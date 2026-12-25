@@ -200,7 +200,7 @@ fn expected_synthetic_ndpi_region(
     {
         image
     } else {
-        let mut base = reader
+        let base = reader
             .read_tile_cpu(&TileRequest {
                 scene: 0usize.into(),
                 series: 0usize.into(),
@@ -210,13 +210,7 @@ fn expected_synthetic_ndpi_region(
                 row: 0,
             })
             .unwrap();
-        if base.layout != CpuTileLayout::Interleaved
-            || base.channels != 3
-            || base.color_space != ColorSpace::Rgb
-            || base.data.as_u8().is_none()
-        {
-            base = rgba_image_to_sample_buffer(base.to_rgba().unwrap());
-        }
+        let base = ensure_interleaved_rgb_u8(base).unwrap();
         let target = &reader.layout.dataset.scenes[0].series[0].levels[1];
         fit_synthetic_rgb_tile_to_dimensions(
             downsample_rgb_pow2_box(&base, factor).unwrap(),
@@ -240,12 +234,7 @@ fn assert_tile_eq(actual: &CpuTile, expected: &CpuTile) {
 }
 
 fn read_synthetic_ndpi_region(reader: &TiffPixelReader, x: i64, y: i64, w: u32, h: u32) -> CpuTile {
-    let req = region_request(0, 0, 1, PlaneSelection::default(), x, y, w, h);
-    let mut ctx = crate::core::registry::SlideReadContext::new(None, 256 * 1024 * 1024);
-    reader
-        .read_region_fastpath(&mut ctx, &req)
-        .expect("synthetic level should have a region fast path")
-        .expect("synthetic region fast path should produce pixels")
+    read_synthetic_ndpi_region_at(reader, 1, x, y, w, h, None)
 }
 
 fn build_synthetic_ndpi_reader(
@@ -408,8 +397,7 @@ fn synthetic_ndpi_display_tile_materializes_cacheable_level_for_reuse() {
 #[test]
 fn synthetic_ndpi_display_tile_left_of_the_level_is_zero_filled_at_any_distance() {
     let reader = build_synthetic_ndpi_reader(8, 8, &[(4, 4, 2)]);
-    // One tile left of the level, one whose origin is exactly 2^32 pixels
-    // from the level's right edge, and the lowest column.
+    // The middle column puts the origin exactly 2^32 pixels from the level's right edge.
     for col in [-1, 2 - (1i64 << 31), i64::MIN] {
         let tile = reader
             .read_display_tile(&TileViewRequest {
@@ -429,6 +417,71 @@ fn synthetic_ndpi_display_tile_left_of_the_level_is_zero_filled_at_any_distance(
             "column {col}"
         );
     }
+}
+
+#[test]
+fn synthetic_ndpi_display_tile_rejects_origins_past_the_right_and_bottom_edges() {
+    let reader = build_synthetic_ndpi_reader(8, 8, &[(4, 4, 2)]);
+    for (col, row) in [(2, 0), (0, 2), (i64::MAX, 0), (0, i64::MAX)] {
+        let error = reader
+            .read_display_tile(&TileViewRequest::new(0, 0, 1, col, row, 2, 2))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("origin out of bounds"),
+            "({col}, {row}): {error}"
+        );
+    }
+}
+
+#[test]
+fn full_ndpi_display_tile_is_clipped_at_the_level_corner() {
+    let reader = build_synthetic_ndpi_reader(8, 8, &[]);
+    let full = reader
+        .read_tile_cpu(&TileRequest::new(0, 0, 0, 0, 0))
+        .unwrap();
+
+    let tile = reader
+        .read_display_tile(&TileViewRequest::new(0, 0, 0, 1, 1, 5, 6))
+        .unwrap();
+    assert_tile_eq(
+        &tile,
+        &crop_rgb_interleaved_u8_buffer(&full, 5, 6, 3, 2).unwrap(),
+    );
+
+    for (col, row) in [(-1, 0), (0, -1), (2, 0), (i64::MIN, 0), (0, i64::MAX)] {
+        let error = reader
+            .read_display_tile(&TileViewRequest::new(0, 0, 0, col, row, 5, 6))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("origin out of bounds"),
+            "({col}, {row}): {error}"
+        );
+    }
+}
+
+#[test]
+fn full_ndpi_display_tile_clips_before_narrowing_in_a_level_wider_than_u32() {
+    let full = build_synthetic_ndpi_reader(8, 8, &[])
+        .read_tile_cpu(&TileRequest::new(0, 0, 0, 0, 0))
+        .unwrap();
+    let mut reader = build_synthetic_ndpi_reader(8, 8, &[]);
+    reader.layout.dataset.scenes[0].series[0].levels[0]
+        .dimensions
+        .0 = (1 << 32) + 2;
+
+    let tile = reader
+        .read_display_tile(&TileViewRequest::new(0, 0, 0, 1, 0, 4, 4))
+        .unwrap();
+    assert_tile_eq(
+        &tile,
+        &crop_rgb_interleaved_u8_buffer(&full, 4, 0, 4, 4).unwrap(),
+    );
+
+    // Truncating this origin to `u32` would return the first column.
+    let error = reader
+        .read_display_tile(&TileViewRequest::new(0, 0, 0, 1 << 30, 0, 4, 4))
+        .unwrap_err();
+    assert!(error.to_string().contains("exceeds u32"), "{error}");
 }
 
 #[test]
@@ -540,7 +593,7 @@ fn synthetic_ndpi_tile_path_uses_j2k_downscale_when_dimensions_match() {
 }
 
 #[test]
-fn synthetic_ndpi_region_fastpath_falls_back_when_j2k_scaled_dims_do_not_match() {
+fn synthetic_ndpi_level_falls_back_to_full_image_when_j2k_scaled_dims_do_not_match() {
     let reader = build_synthetic_ndpi_reader(5, 5, &[(2, 2, 2)]);
     let direct_req = TileRequest {
         scene: 0usize.into(),
@@ -558,14 +611,22 @@ fn synthetic_ndpi_region_fastpath_falls_back_when_j2k_scaled_dims_do_not_match()
         "odd source dimensions should reject j2k result with mismatched target dimensions"
     );
 
-    let req = region_request(0, 0, 1, PlaneSelection::default(), 0, 0, 2, 2);
-    let mut ctx = crate::core::registry::SlideReadContext::new(None, 256 * 1024 * 1024);
-    let tile = reader
-        .read_region_fastpath(&mut ctx, &req)
-        .expect("synthetic fast path should handle whole-level region")
-        .expect("odd-dimension j2k downscale mismatch should fall back");
+    let expected = expected_synthetic_ndpi_region(&reader, 2, 0, 0, 2, 2);
+    // A focal plane without restart markers shares the strip grid of one that has them,
+    // so its virtual tiles can be smaller than the image.
+    for base_virtual_tile in [(5, 5), (2, 2)] {
+        let mut reader = build_synthetic_ndpi_reader(5, 5, &[(2, 2, 2)]);
+        reader.layout.dataset.scenes[0].series[0].levels[0] =
+            whole_level((5, 5), 1.0, base_virtual_tile);
 
-    assert_eq!((tile.width, tile.height), (2, 2));
+        let region = read_synthetic_ndpi_region(&reader, 0, 0, 2, 2);
+        assert_tile_eq(&region, &expected);
+
+        let native = reader
+            .read_tile_cpu(&TileRequest::new(0, 0, 1, 0, 0))
+            .unwrap();
+        assert_tile_eq(&native, &expected);
+    }
 }
 
 #[test]
@@ -603,7 +664,6 @@ fn build_restart_based_synthetic_ndpi_reader() -> (TiffPixelReader, Vec<u8>) {
     build_restart_based_synthetic_ndpi_reader_with_height(32)
 }
 
-/// [`build_restart_based_synthetic_ndpi_reader`] with `height / 8` strip rows.
 /// `height` must be a multiple of 32 so both synthetic levels divide evenly.
 fn build_restart_based_synthetic_ndpi_reader_with_height(
     height: u32,
@@ -648,7 +708,6 @@ fn build_restart_based_synthetic_ndpi_reader_with_height(
                 TileSource::NdpiJpeg {
                     ifd_id,
                     jpeg_header,
-                    mcu_starts_tag: 65426,
                     tiles_across: 2,
                     tiles_down: strip_rows,
                     restart_interval: 8,
@@ -685,9 +744,8 @@ fn j2k_scaled_rgb(jpeg: &[u8], scale: J2kDownscale) -> Vec<u8> {
 
 #[test]
 fn synthetic_ndpi_levels_over_restart_base_match_dct_scaled_decode() {
-    // OpenSlide derives these levels by decoding each restart interval with
-    // libjpeg scale_denom. For 4:4:4 that equals a DCT-scaled decode of the whole
-    // image, which box-filtering full-resolution pixels does not reproduce.
+    // For 4:4:4, OpenSlide's `scale_denom` decode of each restart interval equals a
+    // DCT-scaled decode of the whole image.
     let (reader, jpeg) = build_restart_based_synthetic_ndpi_reader();
     let (full, _) = J2kJpegDecoder::new(&jpeg)
         .unwrap()
@@ -717,7 +775,8 @@ fn synthetic_ndpi_levels_over_restart_base_match_dct_scaled_decode() {
 
         // Offset region crossing strip boundaries: the region fast path.
         let (x, y, w, h) = (3, 1, level_w - 5, level_h - 2);
-        let region = read_synthetic_ndpi_region_at(&reader, level, x, y, w, h, None);
+        let region =
+            read_synthetic_ndpi_region_at(&reader, level, i64::from(x), i64::from(y), w, h, None);
         let expected_region = crop_rgb_interleaved_u8_buffer(&expected, x, y, w, h).unwrap();
         assert_tile_eq(&region, &expected_region);
     }
@@ -827,22 +886,13 @@ fn concurrent_synthetic_ndpi_level_reads_in_one_rayon_pool_do_not_deadlock() {
 fn read_synthetic_ndpi_region_at(
     reader: &TiffPixelReader,
     level: u32,
-    x: u32,
-    y: u32,
+    x: i64,
+    y: i64,
     w: u32,
     h: u32,
     cache: Option<&crate::core::cache::TileCache>,
 ) -> CpuTile {
-    let req = region_request(
-        0,
-        0,
-        level,
-        PlaneSelection::default(),
-        i64::from(x),
-        i64::from(y),
-        w,
-        h,
-    );
+    let req = region_request(0, 0, level, PlaneSelection::default(), x, y, w, h);
     let mut ctx = crate::core::registry::SlideReadContext::new(cache, 256 * 1024 * 1024);
     reader
         .read_region_fastpath(&mut ctx, &req)

@@ -1,8 +1,6 @@
-//! DICOM-specific parity harness.
-
 mod support;
 
-use support::corpus::{load_public, resolve_present};
+use support::corpus::{load_public, resolve_present, selected_aliases};
 use support::oracles::{read_probe, top_left_probe, J2kOracle, Oracle};
 
 #[test]
@@ -44,15 +42,21 @@ fn public_dicom_frames_match_independent_decoder_pixels() {
 fn dicom_public_corpus_decodes_with_wsi_rs() {
     let manifest = load_public()
         .unwrap_or_else(|err| panic!("[dicom-parity] public manifest unavailable: {err}"));
+    let entries = manifest
+        .slides
+        .iter()
+        .filter(|entry| entry.format == "dicom")
+        .collect::<Vec<_>>();
+    // Aliases that match no public slide at all still fail below.
+    if entries.is_empty() && !manifest.slides.is_empty() && selected_aliases().is_some() {
+        eprintln!("[dicom-parity] the selected aliases include no DICOM slides");
+        return;
+    }
 
     let mut checked = 0u32;
     let mut missing_slides = 0u32;
     let mut failures = Vec::new();
-    for entry in manifest
-        .slides
-        .iter()
-        .filter(|entry| entry.format == "dicom")
-    {
+    for entry in entries {
         let Some(path) = resolve_present(entry, &mut failures) else {
             missing_slides += 1;
             continue;

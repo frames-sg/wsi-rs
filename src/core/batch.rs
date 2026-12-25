@@ -26,8 +26,7 @@ pub(crate) fn exactly_one<T>(values: Vec<T>, context: &'static str) -> Result<T,
     Ok(values.pop().expect("length checked above"))
 }
 
-/// Pairs per-tile decode results with their requests in order, naming the
-/// request of the first failing tile.
+/// Names the request of the first failing tile.
 pub(crate) fn map_tile_results<T>(
     results: Vec<Result<T, WsiError>>,
     reqs: &[TileRequest],
@@ -41,8 +40,7 @@ pub(crate) fn map_tile_results<T>(
         .collect()
 }
 
-/// Counts the threads running [`share_cpu_work`], callers and committed
-/// helpers alike, against the cores they may occupy.
+/// Counts [`share_cpu_work`] callers and committed helpers against available cores.
 struct CoreLedger {
     cores: OnceLock<usize>,
     active: AtomicUsize,
@@ -72,7 +70,6 @@ impl CoreLedger {
         ActiveWorker(self)
     }
 
-    /// Commits up to `wanted` idle cores to helpers that have not started.
     fn reserve_idle(&self, wanted: usize) -> usize {
         let mut active = self.active.load(Ordering::Relaxed);
         loop {
@@ -99,9 +96,8 @@ pub(crate) fn cpu_core_count() -> usize {
     PROCESS_CORES.cores()
 }
 
-/// Cores that no [`share_cpu_work`] caller or helper is using right now.
-/// Other work on the shared codec pool, such as CPU decode or region
-/// composition, is not counted, so the pool may still be busy.
+/// Cores unused by [`share_cpu_work`]. The shared codec pool may still be busy with work not
+/// counted here, such as CPU decode or region composition.
 pub(crate) fn idle_cores() -> usize {
     if let Some(cores) = crate::core::test_hooks::idle_cores_override() {
         return cores;
@@ -109,7 +105,6 @@ pub(crate) fn idle_cores() -> usize {
     PROCESS_CORES.idle()
 }
 
-/// Counts one thread in its [`CoreLedger`] until dropped.
 struct ActiveWorker(&'static CoreLedger);
 
 impl Drop for ActiveWorker {
@@ -118,13 +113,11 @@ impl Drop for ActiveWorker {
     }
 }
 
-/// Runs CPU codec work on the process-wide WSI pool.
-///
-/// An invoking Rayon worker is reused instead of entering another registry;
-/// calls from ordinary threads share the one process-wide pool.
+/// Runs CPU codec work on the process-wide WSI pool, or on the invoking Rayon worker when
+/// [`run_codec_work_on_caller`] allows it.
 pub(crate) fn install_codec_cpu<R: Send>(operation: impl FnOnce() -> R + Send) -> R {
     if rayon::current_thread_index().is_some() {
-        run_codec_work_on_worker(operation)
+        run_codec_work_on_caller(operation)
     } else if let Some(pool) = process_codec_cpu_pool() {
         crate::core::execution_telemetry::record(
             crate::core::execution_telemetry::Event::CpuPoolDispatches,
@@ -136,7 +129,6 @@ pub(crate) fn install_codec_cpu<R: Send>(operation: impl FnOnce() -> R + Send) -
     }
 }
 
-/// Worker count available to CPU codec work started from the calling thread.
 pub(crate) fn cpu_worker_count() -> usize {
     if rayon::current_thread_index().is_some() {
         rayon::current_num_threads()
@@ -145,7 +137,9 @@ pub(crate) fn cpu_worker_count() -> usize {
     }
 }
 
-/// Run CPU codec work invoked on a Rayon worker.
+/// Run CPU codec work on the invoking thread where that is safe.
+///
+/// An ordinary thread runs the work inline without starting the WSI pool.
 ///
 /// The work stays on the invoking worker unless that worker belongs to another
 /// pool and holds slide admission. There, idle workers of that pool can steal
@@ -155,7 +149,10 @@ pub(crate) fn cpu_worker_count() -> usize {
 /// WSI pool, whose workers never wait for admission. A scoped thread hands it
 /// over, because `install` from a foreign worker steals from the caller's pool
 /// while it waits, and a joined thread does not.
-pub(crate) fn run_codec_work_on_worker<R: Send>(operation: impl FnOnce() -> R + Send) -> R {
+pub(crate) fn run_codec_work_on_caller<R: Send>(operation: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_none() {
+        return operation();
+    }
     match process_codec_cpu_pool() {
         Some(pool)
             if pool.current_thread_index().is_none()
@@ -179,8 +176,7 @@ pub(crate) fn run_codec_work_on_worker<R: Send>(operation: impl FnOnce() -> R + 
 pub(crate) fn process_codec_cpu_pool() -> Option<&'static ThreadPool> {
     static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        // Rayon's default sizing honors RAYON_NUM_THREADS; leaving it unset
-        // also avoids a second wsi-rs-specific concurrency control.
+        // No explicit thread count, so RAYON_NUM_THREADS stays the only concurrency control.
         rayon::ThreadPoolBuilder::new()
             .thread_name(|index| format!("wsi-rs-jp2k-cpu-{index}"))
             .build()
@@ -196,15 +192,12 @@ pub(crate) fn process_codec_cpu_pool() -> Option<&'static ThreadPool> {
     .as_ref()
 }
 
-/// Runs `jobs` on the calling thread in order while otherwise idle cores help.
+/// Runs `jobs` on the calling thread while otherwise idle cores help.
 ///
-/// Helpers go to the process worker pool only for cores that no other shared
-/// work is using. The caller checks for idle cores before each of its jobs, so
-/// cores that other reads release mid-batch join it too. Every thread claims
-/// the next unstarted job, so the caller never waits for a helper that has not
-/// started: it waits only for jobs a running helper already claimed. Results
-/// keep job order, and a panic in any job resumes on the caller. Helpers retire
-/// between jobs when new callers occupy their previously idle cores.
+/// The caller recruits before each of its jobs, so cores released mid-batch join too. Helpers
+/// retire between jobs when new callers occupy their cores. The caller waits only for jobs a
+/// running helper already claimed, never for a helper that has not started. Results keep job
+/// order, and a panic in any job resumes on the caller.
 pub(crate) fn share_cpu_work<J, R>(jobs: Vec<J>, work: fn(&J) -> R) -> Vec<R>
 where
     J: Send + Sync + 'static,
@@ -257,7 +250,6 @@ struct SharedWork<J, R> {
     jobs: Box<[Mutex<Option<J>>]>,
     work: fn(&J) -> R,
     next: AtomicUsize,
-    /// Helpers committed to this work that have not finished.
     helpers: AtomicUsize,
     results: Mutex<Vec<Option<std::thread::Result<R>>>>,
     completed: Condvar,
@@ -268,8 +260,7 @@ where
     J: Send + Sync + 'static,
     R: Send + 'static,
 {
-    /// Spawns a helper for each idle core while unstarted jobs, beyond the one
-    /// the caller claims next, outnumber the helpers already committed.
+    /// Leaves one unstarted job for the caller, which claims it next.
     fn recruit(self: &Arc<Self>, ledger: &'static CoreLedger, pool: &ThreadPool) {
         let unstarted = self
             .jobs
@@ -300,7 +291,6 @@ where
 }
 
 impl<J, R> SharedWork<J, R> {
-    /// Runs the next unstarted job, or returns `false` once all are claimed.
     fn run_next(&self) -> bool {
         let index = self.next.fetch_add(1, Ordering::Relaxed);
         let Some(slot) = self.jobs.get(index) else {
@@ -318,7 +308,6 @@ impl<J, R> SharedWork<J, R> {
         true
     }
 
-    /// Waits for jobs that running helpers claimed, then returns every result.
     fn finish(&self) -> Vec<R> {
         let mut results = self.results.lock().unwrap_or_else(|e| e.into_inner());
         while results.iter().any(Option::is_none) {

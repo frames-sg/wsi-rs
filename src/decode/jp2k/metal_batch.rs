@@ -1,4 +1,3 @@
-//! Operation-local native Metal grouping and ordered WSI materialization.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -15,8 +14,7 @@ use crate::WsiError;
 
 type TileResult = Result<MetalDeviceTile, WsiError>;
 
-/// A prepared job with the index of its request, which is also its place in
-/// the output.
+/// Request index, which is also the output slot, and its prepared job.
 type Slot<'a> = (usize, PreparedJp2kJob<'a>);
 
 pub(super) fn decode_jobs_bounded(
@@ -32,8 +30,7 @@ pub(super) fn decode_jobs_bounded(
     )
 }
 
-/// Decodes prepared jobs in device windows of at most `output_target` decoded
-/// bytes, keeping job order.
+/// Results keep job order across device windows.
 pub(super) fn decode_prepared_bounded(
     jobs: Vec<Result<PreparedJp2kJob<'_>, WsiError>>,
     source: Option<(&j2k::PreparedImage, &[(j2k_core::Rect, u8)])>,
@@ -115,8 +112,7 @@ enum MetalInputs<'a> {
     Regions(Vec<j2k::PreparedImageOperation<'a>>),
 }
 
-/// Decodes one window, `inputs[i]` being the input of `window[i]`, and writes
-/// each tile's result to its slot of `output`.
+/// `inputs[i]` must correspond to `window[i]`.
 fn decode_groups(
     inputs: MetalInputs<'_>,
     window: &[Slot<'_>],
@@ -198,7 +194,6 @@ fn decode_groups(
     Ok(())
 }
 
-/// The end of the device window that starts at `prepared[start]`.
 fn bounded_end(prepared: &[Slot<'_>], start: usize, output_target: u64) -> usize {
     let mut window = DeviceWindow::new(output_target);
     let admitted = prepared[start..]
@@ -221,8 +216,7 @@ fn apply_indexed_errors(
                 error.source,
                 BatchItemError::NonRepresentableBatchOutput { .. }
             ) {
-                // Only representability rejection may use the strict single-image
-                // Metal path. Parse/decode failures retain their per-input error.
+                // Parse and decode failures keep their per-input error rather than retrying.
                 strict_single_without_conversion(job, sessions)
             } else {
                 Err(codec_error(error))

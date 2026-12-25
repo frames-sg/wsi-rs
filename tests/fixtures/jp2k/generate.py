@@ -81,8 +81,7 @@ def read_ppm_pixels(path: Path) -> tuple[int, int, bytes]:
     if maxval != 255:
         raise ValueError(f"unsupported maxval in {path}: {maxval}")
 
-    # Exactly one whitespace byte separates maxval from samples; a sample byte
-    # may itself be a whitespace value.
+    # Exactly one whitespace byte precedes the samples. A sample byte may be whitespace.
     return width, height, data[cursor + 1 :]
 
 

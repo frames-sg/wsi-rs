@@ -1,11 +1,9 @@
 use super::*;
-use std::collections::HashMap;
 use wsi_rs::{
-    AxesShape, CpuTile, Dataset, DatasetId, SampleType, Scene, Series, SlideReader, TileEntry,
-    TileLayout, TileRequest,
+    AxesShape, ColorSpace, CpuTile, Dataset, DatasetId, SampleType, Scene, Series, SlideReader,
+    TileEntry, TileLayout, TileRequest,
 };
 
-/// A 128x128-tile RGB source whose blue channel is `blue(x, y)` within a tile.
 struct Pattern {
     dataset: Dataset,
     blue: fn(i64, i64) -> i64,
@@ -40,7 +38,7 @@ fn regular_grid() -> TileLayout {
     }
 }
 
-/// A 4x8 irregular grid with tile (1, 3) missing.
+/// Tile (1, 3) is missing.
 fn irregular_grid(
     tile_advance: (f64, f64),
     extra_tiles: (u32, u32, u32, u32),
@@ -79,6 +77,26 @@ fn pattern_slide(
     Slide::from_source_with_cache_bytes(Box::new(Pattern { dataset, blue }), cache_bytes)
 }
 
+/// The region from one core read, which banded and cached reads must reproduce.
+fn composed_argb(
+    slide: &Slide,
+    level: &Level,
+    request: &RegionRequest,
+    offset: (f64, f64),
+) -> Vec<u32> {
+    let tile = slide.read_region_subpixel(request, offset).unwrap();
+    let mut pixels = crate::pixels::tile_to_premultiplied_argb(tile).unwrap();
+    if !matches!(level.tile_layout, TileLayout::Irregular { .. }) {
+        clear_outside_level(
+            level.dimensions,
+            request.origin_px,
+            request.size_px,
+            &mut pixels,
+        );
+    }
+    pixels
+}
+
 #[test]
 fn banded_reads_preserve_fractional_pixels_gaps_and_edges() {
     let layouts = [
@@ -91,22 +109,12 @@ fn banded_reads_preserve_fractional_pixels_gaps_and_edges() {
     for layout in layouts {
         let slide = pattern_slide((530, 1030), layout, |x, y| x + y, 0);
         let level = &slide.dataset().scenes[0].series[0].levels[0];
-        let request = RegionRequest::new(0, 0, 0, (-13, -7), (541, 1047));
+        // The last irregular band lies wholly past the tiles.
+        let request = RegionRequest::new(0, 0, 0, (-13, -7), (541, 1107));
         for offset in [(0.0, 0.0), (0.25, 0.5)] {
-            let tile = slide.read_region_subpixel(&request, offset).unwrap();
-            let opaque = !matches!(tile.color_space(), ColorSpace::Rgba);
-            let mut expected = crate::pixels::tile_to_premultiplied_argb(tile).unwrap();
-            clear_uncovered_pixels(
-                level,
-                request.origin_px,
-                offset,
-                request.size_px,
-                &mut expected,
-                opaque,
-            )
-            .unwrap();
-            // Concurrent banded reads through one handle must produce the
-            // same pixels as the single unbanded read.
+            let expected = composed_argb(&slide, level, &request, offset);
+            let past_level = &expected[(1030 + 7) * 541..];
+            assert!(past_level.iter().all(|&pixel| pixel == 0));
             std::thread::scope(|scope| {
                 for _ in 0..4 {
                     scope.spawn(|| {
@@ -152,19 +160,8 @@ fn cached_dense_reads_match_the_composed_path() {
             (&gap, (0.0, 0.0), false),
             (&dense, (0.25, 0.5), false),
         ] {
-            let tile = reference.read_region_subpixel(request, offset).unwrap();
-            let opaque = !matches!(tile.color_space(), ColorSpace::Rgba);
-            let mut expected = crate::pixels::tile_to_premultiplied_argb(tile).unwrap();
-            clear_uncovered_pixels(
-                level,
-                request.origin_px,
-                offset,
-                request.size_px,
-                &mut expected,
-                opaque,
-            )
-            .unwrap();
-            // The first read decodes and caches; the second reuses cached tiles.
+            let expected = composed_argb(&reference, level, request, offset);
+            // The second read reuses cached tiles.
             for _ in 0..2 {
                 let mut actual = vec![u32::MAX; expected.len()];
                 read_region_into(&cached, level, request, offset, &mut actual).unwrap();
@@ -214,100 +211,10 @@ fn banding_does_not_bypass_complete_region_limits() {
 }
 
 #[test]
-fn opaque_irregular_gaps_are_canonical_transparent_argb() {
-    let level = Level::new(
-        (3, 1),
-        1.0,
-        TileLayout::Irregular {
-            tile_advance: (2.0, 1.0),
-            extra_tiles: (0, 0, 0, 0),
-            tiles: HashMap::from([((0, 0), TileEntry::new((0.0, 0.0), (1, 1)))]),
-        },
-    );
-    let mut pixels = [0xff11_2233; 3];
-
-    clear_uncovered_pixels(&level, (0, 0), (0.0, 0.0), (3, 1), &mut pixels, true)
-        .expect("mark irregular coverage");
-
-    assert_eq!(pixels, [0xff11_2233, 0, 0]);
-}
-
-#[test]
-fn opaque_irregular_coverage_follows_the_subpixel_origin() {
-    // The tile starts at level x 1.5; read from origin 0.75 it covers output
-    // pixels 0 and 1, not the pixels 1 and 2 its whole-pixel placement implies.
-    let level = Level::new(
-        (4, 1),
-        1.0,
-        TileLayout::Irregular {
-            tile_advance: (4.0, 1.0),
-            extra_tiles: (0, 0, 0, 0),
-            tiles: HashMap::from([((0, 0), TileEntry::new((1.5, 0.0), (1, 1)))]),
-        },
-    );
-    let mut pixels = [0xff11_2233; 3];
-
-    clear_uncovered_pixels(&level, (0, 0), (0.75, 0.0), (3, 1), &mut pixels, true)
-        .expect("mark irregular coverage");
-
-    assert_eq!(pixels, [0xff11_2233, 0xff11_2233, 0]);
-}
-
-#[test]
-fn irregular_alpha_output_keeps_the_composed_coverage() {
-    let level = Level::new(
-        (3, 1),
-        1.0,
-        TileLayout::Irregular {
-            tile_advance: (2.0, 1.0),
-            extra_tiles: (0, 0, 0, 0),
-            tiles: HashMap::from([((0, 0), TileEntry::new((0.25, 0.0), (1, 1)))]),
-        },
-    );
-    // Partial edge coverage from the tile, then an untouched transparent gap.
-    let mut pixels = [0xbf11_2233, 0x3f04_0809, 0];
-
-    clear_uncovered_pixels(&level, (0, 0), (0.5, 0.0), (3, 1), &mut pixels, false)
-        .expect("alpha output needs no coverage pass");
-
-    assert_eq!(pixels, [0xbf11_2233, 0x3f04_0809, 0]);
-}
-
-#[test]
 fn regular_regions_clear_pixels_outside_level_extent() {
-    let level = Level::new(
-        (1, 1),
-        1.0,
-        TileLayout::WholeLevel {
-            width: 1,
-            height: 1,
-            virtual_tile_width: 1,
-            virtual_tile_height: 1,
-        },
-    );
     let mut pixels = [0xff01_0203; 3];
 
-    clear_uncovered_pixels(&level, (-1, 0), (0.0, 0.0), (3, 1), &mut pixels, true)
-        .expect("clip regular coverage");
+    clear_outside_level((1, 1), (-1, 0), (3, 1), &mut pixels);
 
     assert_eq!(pixels, [0, 0xff01_0203, 0]);
-}
-
-#[test]
-fn coverage_rejects_a_destination_with_the_wrong_length() {
-    let level = Level::new(
-        (1, 1),
-        1.0,
-        TileLayout::WholeLevel {
-            width: 1,
-            height: 1,
-            virtual_tile_width: 1,
-            virtual_tile_height: 1,
-        },
-    );
-
-    let error = clear_uncovered_pixels(&level, (0, 0), (0.0, 0.0), (1, 1), &mut [], true)
-        .expect_err("coverage destination length must be exact");
-
-    assert!(error.to_string().contains("has 0 pixels, expected 1"));
 }

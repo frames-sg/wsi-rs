@@ -28,18 +28,14 @@ pub(super) struct CompressedTile {
 }
 
 impl CompressedTile {
-    pub(super) fn new(
-        tile: &RawCompressedTile,
-        coords: (i64, i64),
-        data: Py<PyBytes>,
-    ) -> PyResult<Self> {
+    pub(super) fn new(tile: &RawCompressedTile, coords: (i64, i64), data: Py<PyBytes>) -> Self {
         let color_transform = match (tile.compression(), tile.photometric_interpretation()) {
             (Compression::Jpeg, Photometric::Rgb) => "none",
             (Compression::Jpeg, Photometric::YbrFull422) => "ycbcr",
             _ => "auto",
         };
         let region = tile.tile_region();
-        Ok(Self {
+        Self {
             data,
             coords,
             width: tile.width(),
@@ -51,13 +47,12 @@ impl CompressedTile {
             photometric_interpretation: photometric_name(tile.photometric_interpretation()),
             color_transform,
             tile_region: (region.x, region.y, region.width, region.height),
-        })
+        }
     }
 }
 
-/// One Python byte owner retained for the batch's first Rust payload. Raw
-/// JPEG 2000 windows all share that source allocation; ordinary format tiles
-/// have distinct addresses and retain their established independent objects.
+/// Shares Python bytes among tiles that use the batch's first Rust payload, as
+/// raw JPEG 2000 windows do. Other tiles get separate objects.
 #[derive(Default)]
 pub(super) struct SharedPayloadCache {
     first: Option<((usize, usize), Py<PyBytes>)>,
@@ -77,7 +72,6 @@ impl SharedPayloadCache {
     }
 }
 
-/// Lower-case codec name shared by compressed tiles and tile locations.
 pub(super) fn codec_name(compression: Compression) -> String {
     match compression {
         Compression::Jpeg => "jpeg".into(),

@@ -1,13 +1,24 @@
 use crate::core::types::ycbcr::ycbcr_to_rgb_u8;
 use crate::core::types::CpuTile;
 use crate::decode::jp2k::Jp2kColorSpace;
-use crate::decode::jp2k_backend::DecodedInterleavedImage;
 use crate::error::WsiError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecodedInterleavedImage {
+    pub width: u32,
+    pub height: u32,
+    pub colorspace: Jp2kColorSpace,
+    pub pixels: Vec<u8>,
+}
 
 pub(crate) fn interleaved_image_to_sample_buffer(
     image: DecodedInterleavedImage,
 ) -> Result<CpuTile, WsiError> {
     validate_image_len(&image)?;
+    Ok(convert_validated_image(image))
+}
+
+fn convert_validated_image(image: DecodedInterleavedImage) -> CpuTile {
     let mut pixels = image.pixels;
     if image.colorspace == Jp2kColorSpace::YCbCr {
         for pixel in pixels.as_chunks_mut::<3>().0 {
@@ -16,17 +27,12 @@ pub(crate) fn interleaved_image_to_sample_buffer(
         }
     }
 
-    Ok(CpuTile::rgb_u8(
-        image.width as u32,
-        image.height as u32,
-        pixels,
-    ))
+    CpuTile::rgb_u8(image.width, image.height, pixels)
 }
 
 fn validate_image_len(image: &DecodedInterleavedImage) -> Result<(), WsiError> {
-    let expected_len = image
-        .width
-        .checked_mul(image.height)
+    let expected_len = (image.width as usize)
+        .checked_mul(image.height as usize)
         .and_then(|pixels| pixels.checked_mul(3))
         .ok_or_else(|| WsiError::Jp2k("decoded JP2K image size overflow".into()))?;
     if image.pixels.len() != expected_len {
@@ -51,21 +57,21 @@ pub(crate) fn interleaved_image_to_cropped_sample_buffer(
             "cropped JP2K dimensions must be non-zero".into(),
         ));
     }
-    if width as usize > image.width || height as usize > image.height {
+    if width > image.width || height > image.height {
         return Err(WsiError::Jp2k(format!(
             "decoded JP2K buffer too small to crop: decoded {}x{}, requested {}x{}",
             image.width, image.height, width, height,
         )));
     }
-    if (width as usize, height as usize) == (image.width, image.height) {
-        return interleaved_image_to_sample_buffer(image);
+    if (width, height) == (image.width, image.height) {
+        return Ok(convert_validated_image(image));
     }
     // The validated source dimensions bound the logical output and every row.
     let row_bytes = width as usize * 3;
     let mut pixels = Vec::with_capacity(row_bytes * height as usize);
     for row in image
         .pixels
-        .chunks_exact(image.width * 3)
+        .chunks_exact(image.width as usize * 3)
         .take(height as usize)
     {
         if image.colorspace == Jp2kColorSpace::YCbCr {

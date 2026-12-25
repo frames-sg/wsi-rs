@@ -25,8 +25,12 @@ pub(super) fn test_dicom_image_with_transfer_syntax(
         objective_lens_power: None,
         icc_profile: Vec::new(),
         frame_store: DicomFrameStore {
-            path: PathBuf::from(format!("{sop_instance_uid}.dcm")),
-            source_path: Arc::from(Path::new(&format!("{sop_instance_uid}.dcm"))),
+            path: Arc::from(Path::new(&format!("{sop_instance_uid}.dcm"))),
+            // Any existing file: tests that read or locate frames set their own source.
+            source_identity: FileIdentity::from_path(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+            )
+            .expect("crate manifest identity"),
             source_len: 0,
             location_file: std::sync::OnceLock::new(),
             encoded_unit_bytes: crate::SlideLimits::default().encoded_unit_bytes(),
@@ -45,7 +49,6 @@ fn test_private_cache<K: std::hash::Hash + Eq, V>() -> PrivateCache<K, V> {
     PrivateCache::new(budget.allocate_share())
 }
 
-/// Whether `image`'s lazy encapsulated frame index has been published.
 pub(super) fn frame_index_built(image: &DicomImage) -> bool {
     image
         .frame_store
@@ -84,6 +87,68 @@ pub(super) fn dataset_for_levels(levels: &[DicomLevel]) -> Dataset {
             )],
         )],
     )
+}
+
+pub(super) fn reader_for_levels(levels: Vec<DicomLevel>) -> DicomReader {
+    DicomReader {
+        slide: Arc::new(DicomSlide {
+            encoded_unit_bytes: SlideLimits::default().encoded_unit_bytes(),
+            dataset: dataset_for_levels(&levels),
+            levels,
+            associated: HashMap::new(),
+        }),
+    }
+}
+
+/// Counts reads, and can cancel a token once data at an offset has been read.
+pub(super) struct ObservedCursor {
+    inner: std::io::Cursor<Vec<u8>>,
+    pub(super) read_calls: usize,
+    pub(super) bytes_read: usize,
+    cancel: Option<(u64, crate::ReadCancellationToken)>,
+}
+
+impl ObservedCursor {
+    pub(super) fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            inner: std::io::Cursor::new(bytes),
+            read_calls: 0,
+            bytes_read: 0,
+            cancel: None,
+        }
+    }
+
+    /// Cancels `token` after a nonempty read that starts at or past `offset`.
+    pub(super) fn cancelling_from(
+        bytes: Vec<u8>,
+        offset: u64,
+        token: crate::ReadCancellationToken,
+    ) -> Self {
+        Self {
+            cancel: Some((offset, token)),
+            ..Self::new(bytes)
+        }
+    }
+}
+
+impl Read for ObservedCursor {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.read_calls += 1;
+        let start = self.inner.position();
+        let read = self.inner.read(buffer)?;
+        self.bytes_read += read;
+        match &self.cancel {
+            Some((offset, token)) if read > 0 && start >= *offset => token.cancel(),
+            _ => {}
+        }
+        Ok(read)
+    }
+}
+
+impl Seek for ObservedCursor {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(position)
+    }
 }
 
 pub(super) fn tile_request(col: i64, row: i64) -> TileRequest {

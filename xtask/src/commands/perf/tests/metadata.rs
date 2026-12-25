@@ -115,7 +115,7 @@ fn capture_summary_records_environment_metadata_and_raw_samples() {
     let workloads = ["single_tile_l0".to_string()];
     let summary = capture_summary(
         "baseline-public",
-        CaptureSubject::Current(Engine::WsiRs),
+        CaptureEngine::WsiRs,
         &plan(&slides, &matrix, &workloads),
         vec![run],
     )
@@ -134,9 +134,13 @@ fn capture_summary_records_environment_metadata_and_raw_samples() {
         .expect("Rust codec dependency versions");
     assert!(codec_versions.contains_key("j2k"));
     assert!(codec_versions.contains_key("jpeg-decoder"));
+    assert!(codec_versions.contains_key("jxr"));
     assert!(codec_versions.contains_key("image"));
     assert!(codec_versions.contains_key("png"));
     assert!(codec_versions.contains_key("dicom-transfer-syntax-registry"));
+    assert!(summary["metadata"]["environment"]
+        .get("WSI_RS_BENCH_PREVIOUS_LIBRARY")
+        .is_some());
     assert_eq!(summary["metadata"]["build"]["features"], json!([]));
     assert_eq!(
         summary["metadata"]["benchmark"]["corpus_tier"],
@@ -180,7 +184,7 @@ fn capture_summary_marks_missing_decode_controls_as_not_equalized() {
     let workloads = ["single_tile_l0".to_string()];
     let summary = capture_summary(
         "incomplete",
-        CaptureSubject::Current(Engine::WsiRs),
+        CaptureEngine::WsiRs,
         &plan(&slides, &matrix, &workloads),
         vec![json!({"workloads": []})],
     )
@@ -224,7 +228,7 @@ fn openslide_capture_summary_records_competitor_library() {
     let workloads = ["region_2k".to_string()];
     let summary = capture_summary(
         "openslide-baseline",
-        CaptureSubject::Current(Engine::OpenSlide),
+        CaptureEngine::OpenSlide,
         &plan(&slides, &matrix, &workloads),
         vec![run],
     )
@@ -255,7 +259,7 @@ fn previous_release_summary_records_the_shim_instead_of_the_workspace() {
 
     let summary = capture_summary(
         "rc-previous",
-        CaptureSubject::PreviousRelease,
+        CaptureEngine::PreviousRelease,
         &plan(&slides, &matrix, &workloads),
         vec![run(&"a".repeat(64)), run(&"a".repeat(64))],
     )
@@ -277,7 +281,7 @@ fn previous_release_summary_records_the_shim_instead_of_the_workspace() {
 
     let error = capture_summary(
         "rc-previous",
-        CaptureSubject::PreviousRelease,
+        CaptureEngine::PreviousRelease,
         &plan(&slides, &matrix, &workloads),
         vec![run(&"a".repeat(64)), run(&"b".repeat(64))],
     )

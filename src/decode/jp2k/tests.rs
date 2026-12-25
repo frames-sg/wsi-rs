@@ -8,11 +8,9 @@ use crate::core::types::CpuTile;
 use crate::core::types::PixelFormat;
 use crate::decode::jp2k_codestream::parse_codestream_header;
 use crate::error::WsiError;
-use crate::test_support::assert_cpu_tile_matches_rgb_fixture_with_tolerance;
-use image::{DynamicImage, ImageFormat};
+use crate::test_support::{assert_cpu_tile_matches_rgb_fixture_with_tolerance, load_fixture_rgb};
 #[cfg(feature = "cuda")]
 use j2k::CpuDecodeParallelism;
-use std::io::Cursor;
 
 pub(super) fn try_decode_batch_jp2k_with_j2k(jobs: &[Jp2kDecodeJob<'_>]) -> Option<Vec<CpuTile>> {
     let prepared = jobs
@@ -46,7 +44,6 @@ pub(super) fn decode_one_jp2k_cuda(
     super::cuda::decode_prepared_jp2k_cuda(&prepared, sessions)
 }
 
-/// A whole-image job for the `rgb_nomct` fixture.
 fn rgb_job(backend: J2kBackendRequest) -> Jp2kDecodeJob<'static> {
     let codestream = include_bytes!("../../../tests/fixtures/jp2k/rgb_nomct.j2k");
     let header = parse_codestream_header(codestream).expect("fixture header");
@@ -56,13 +53,6 @@ fn rgb_job(backend: J2kBackendRequest) -> Jp2kDecodeJob<'static> {
         expected_height: header.image_height,
         rgb_color_space: true,
         backend,
-    }
-}
-
-fn load_fixture_rgb(ppm_bytes: &[u8]) -> image::RgbImage {
-    match image::load(Cursor::new(ppm_bytes), ImageFormat::Pnm).unwrap() {
-        DynamicImage::ImageRgb8(image) => image,
-        other => other.to_rgb8(),
     }
 }
 
@@ -86,7 +76,7 @@ mod batch;
 mod cooperative;
 #[path = "tests/cpu.rs"]
 mod cpu;
-#[cfg(any(feature = "metal", feature = "cuda", feature = "parity-metal"))]
+#[cfg(any(feature = "metal", feature = "cuda"))]
 #[path = "tests/device.rs"]
 mod device;
 #[path = "tests/errors.rs"]

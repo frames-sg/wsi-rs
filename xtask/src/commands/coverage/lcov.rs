@@ -134,9 +134,8 @@ fn record_function_coverage(
             )
         })?;
         let hit = functions.entry(*line).or_default();
-        // LLVM emits separate symbols for the same source function when a workspace
-        // compiles it in multiple crates, test harnesses, or monomorphizations. The
-        // symbol hashes are unstable, but the defining source line is stable.
+        // LLVM emits unstable symbols per crate, test harness and monomorphization for one
+        // source function, so merge hits by its stable defining line.
         *hit |= *count > 0;
     }
     Ok(functions)

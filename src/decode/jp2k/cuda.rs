@@ -1,4 +1,4 @@
-use j2k_core::{DeviceSurface as J2kDeviceSurface, PixelFormat as J2kPixelFormat};
+use j2k_core::PixelFormat as J2kPixelFormat;
 
 use super::device::{DeviceWindow, DEVICE_WINDOW_TARGET_BYTES};
 use super::prepare::PreparedJp2kJob;
@@ -13,7 +13,10 @@ pub(super) fn decode_prepared_jobs(
 ) -> Vec<TileResult> {
     crate::core::execution_telemetry::record(
         crate::core::execution_telemetry::Event::CudaDecodeJobs,
-        jobs.iter().filter(|job| job.is_ok()).count(),
+        jobs.iter()
+            .flatten()
+            .filter(|job| job.output_colorspace == Jp2kColorSpace::Rgb)
+            .count(),
     );
     let mut output = Vec::with_capacity(jobs.len());
     let mut jobs = jobs.into_iter().peekable();
@@ -29,8 +32,8 @@ pub(super) fn decode_prepared_jobs(
             output.push(decode_prepared_jp2k_cuda(&first, sessions));
             continue;
         }
-        // Use the same window as Metal while j2k 0.12 plans encoded inputs in
-        // parallel and reuses pinned uploads and output pools.
+        // Use the same window as Metal. The codec plans encoded inputs in parallel and
+        // reuses pinned uploads and output pools.
         let mut window = DeviceWindow::new(DEVICE_WINDOW_TARGET_BYTES);
         window.admit(first.decoded_width, first.decoded_height);
         let mut group = vec![first];
@@ -69,19 +72,17 @@ fn decode_group(
                 .into_iter()
                 .zip(jobs)
                 .map(|(surface, job)| {
-                    cuda_tile_from_jp2k_surface(
+                    crate::output::cuda::CudaDeviceTile::from_j2k(
                         surface,
                         job.expected_width,
                         job.expected_height,
-                        job.output_colorspace,
                     )
                 })
                 .collect();
         }
         Ok(Ok(_)) => "CUDA batch did not return every requested image".to_owned(),
         Ok(Err(error)) if !error.session_is_unusable() => {
-            // A malformed or unsupported tile must not suppress neighboring
-            // results. Retry only recoverable groups through strict CUDA decode.
+            // Retry tiles individually so one bad tile does not suppress its neighbors.
             return jobs
                 .iter()
                 .map(|job| decode_prepared_jp2k_cuda(job, sessions))
@@ -103,47 +104,19 @@ pub(super) fn decode_prepared_jp2k_cuda(
     job: &PreparedJp2kJob<'_>,
     sessions: &crate::output::cuda::CudaBackendSessions,
 ) -> Result<crate::output::cuda::CudaDeviceTile, WsiError> {
+    // No CUDA color conversion exists, so reject before spending a GPU decode.
+    if job.output_colorspace == Jp2kColorSpace::YCbCr {
+        return Err(WsiError::Unsupported {
+            reason: "strict JP2K CUDA YCbCr output requires a resident CUDA RGB conversion".into(),
+        });
+    }
     let surface = sessions.with_j2k(|session| {
         let mut decoder = j2k_cuda::J2kDecoder::new(job.input).map_err(codec_error)?;
         decoder
             .decode_to_device_with_session(J2kPixelFormat::Rgb8, session)
             .map_err(cuda_jp2k_decode_error)
     })?;
-    cuda_tile_from_jp2k_surface(
-        surface,
-        job.expected_width,
-        job.expected_height,
-        job.output_colorspace,
-    )
-}
-
-fn cuda_tile_from_jp2k_surface(
-    surface: j2k_cuda::Surface,
-    expected_width: u32,
-    expected_height: u32,
-    colorspace: Jp2kColorSpace,
-) -> Result<crate::output::cuda::CudaDeviceTile, WsiError> {
-    if surface.backend_kind() != j2k_core::BackendKind::Cuda {
-        return Err(WsiError::Unsupported {
-            reason: "strict JP2K CUDA decode returned a host surface".into(),
-        });
-    }
-    if surface.residency() != j2k_cuda::SurfaceResidency::CudaResidentDecode
-        || surface.cuda_surface().is_none()
-    {
-        return Err(WsiError::Unsupported {
-            reason: "strict JP2K CUDA decode did not return a resident CUDA surface".into(),
-        });
-    }
-    if colorspace == Jp2kColorSpace::YCbCr {
-        return Err(WsiError::Unsupported {
-            reason: "strict JP2K CUDA YCbCr output requires a resident CUDA RGB conversion".into(),
-        });
-    }
-    crate::output::cuda::CudaDeviceTile::from_j2k(surface, expected_width, expected_height)?
-        .ok_or_else(|| WsiError::Unsupported {
-            reason: "strict JP2K CUDA decode did not produce a public resident tile".into(),
-        })
+    crate::output::cuda::CudaDeviceTile::from_j2k(surface, job.expected_width, job.expected_height)
 }
 
 fn cuda_jp2k_decode_error(err: j2k_cuda::Error) -> WsiError {

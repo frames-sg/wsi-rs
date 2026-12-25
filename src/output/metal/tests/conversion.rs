@@ -13,7 +13,7 @@ fn non_neutral_ycbcr_matches_cpu_rounding_and_clipping() {
     let sessions = MetalBackendSessions::new(device.clone());
     let pixels = vec![128, 128, 130, 0, 0, 255, 255, 255, 0, 17, 129, 127];
     let expected = crate::decode::jp2k_raster::interleaved_image_to_sample_buffer(
-        crate::decode::jp2k_backend::DecodedInterleavedImage {
+        crate::decode::jp2k_raster::DecodedInterleavedImage {
             width: 4,
             height: 1,
             colorspace: crate::decode::jp2k::Jp2kColorSpace::YCbCr,
@@ -49,7 +49,7 @@ fn all_ycbcr8_values_match_cpu_on_both_addressing_kernels() {
     ))
     .unwrap();
     let expected = crate::decode::jp2k_raster::interleaved_image_to_sample_buffer(
-        crate::decode::jp2k_backend::DecodedInterleavedImage {
+        crate::decode::jp2k_raster::DecodedInterleavedImage {
             width: 4096,
             height: 4096,
             colorspace: crate::decode::jp2k::Jp2kColorSpace::YCbCr,
@@ -104,7 +104,7 @@ fn backend_sessions_keep_converter_debug_opaque() {
 }
 
 #[test]
-fn ycbcr_to_rgb8_tiles_converts_batch_with_one_cached_converter() {
+fn ycbcr_to_rgb8_tiles_converts_batch_in_order() {
     let Some(device) = test_device() else {
         eprintln!("skipping Metal batch conversion test: no Metal device");
         return;
@@ -132,13 +132,6 @@ fn ycbcr_to_rgb8_tiles_converts_batch_with_one_cached_converter() {
         assert_eq!(image.byte_len(), 6);
         assert_eq!(resident_bytes(image), expected);
     }
-    let first = sessions
-        .ycbcr_to_rgb8_converter()
-        .expect("cached converter after batch");
-    let second = sessions
-        .ycbcr_to_rgb8_converter()
-        .expect("cached converter after batch");
-    assert!(Arc::ptr_eq(&first, &second));
 }
 
 #[test]

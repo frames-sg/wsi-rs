@@ -177,8 +177,7 @@ mod tests {
         let only = compare_read_plan(&plan, Some("pan_trace_l0"), |_, actual, expected| {
             *actual = vec![0xff00_0000; 8];
             *expected = actual.clone();
-            // A mismatch in the first region must not be hidden by the
-            // remaining matching regions in the selected workload.
+            // Later matching regions must not hide the first mismatch.
             if first {
                 actual[0] ^= 0x0100_0001;
                 first = false;

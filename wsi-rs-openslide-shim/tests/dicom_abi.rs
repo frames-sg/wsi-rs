@@ -32,9 +32,7 @@ fn eight_bit_dicom_still_detects_and_opens() {
 
 #[test]
 fn twelve_bit_dicom_keeps_openslide_rejection() {
-    // OpenSlide's DICOM driver requires BitsAllocated 8, BitsStored 8 and
-    // HighBit 7. The native wsi-rs API decodes these files to U16, but the
-    // shim keeps the exact rejection it reported before 12-bit support.
+    // The Rust API decodes these files to U16.
     for name in TWELVE_BIT_FIXTURES {
         let cpath = public_fixture(&format!("dicom_12bit/{name}.dcm"));
         let path = cpath.to_string_lossy();

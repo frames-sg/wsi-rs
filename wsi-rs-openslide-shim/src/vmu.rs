@@ -90,7 +90,7 @@ impl SlideReader for VmuDisplay {
                 "VMU display requires interleaved RGB16".into(),
             ));
         }
-        // Match OpenSlide: truncate four low bits, then convert to an 8-bit word.
+        // Matches OpenSlide's 12-bit to 8-bit truncation.
         let bytes = values.iter().map(|value| (value >> 4) as u8).collect();
         CpuTile::from_u8_interleaved(tile.width(), tile.height(), 3, ColorSpace::Rgb, bytes)
     }

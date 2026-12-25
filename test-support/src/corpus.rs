@@ -126,9 +126,7 @@ impl CorpusEntry {
             return Err(format!("{}: slide has no levels", self.alias));
         }
 
-        // Every release sample exercises the base, a representative reduced
-        // level, and the highest level. For one- and two-level slides these
-        // naturally collapse to the available distinct indices.
+        // Every release sample exercises the base, middle and highest levels.
         let mut required = BTreeSet::from([0, level_count - 1]);
         if level_count > 2 {
             required.insert((level_count - 1) / 2);
@@ -198,10 +196,7 @@ fn numbered_level(requirement: &str) -> Option<u32> {
 }
 
 fn is_level_requirement(value: &str) -> bool {
-    matches!(value, "base" | "reduced" | "highest")
-        || value.strip_prefix("level").is_some_and(|number| {
-            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    matches!(value, "base" | "reduced" | "highest") || numbered_level(value).is_some()
 }
 
 fn default_true() -> bool {
@@ -351,6 +346,21 @@ pub fn load_manifest(path: &Path) -> Result<CorpusManifest, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("failed to read manifest {}: {error}", path.display()))?;
     parse_manifest(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The tracked public parity-corpus manifest.
+pub fn public_manifest_path() -> PathBuf {
+    workspace_root().join("tests/fixtures/parity_corpus.public.toml")
+}
+
+/// The public manifest's entry for `alias`, whether or not
+/// `WSI_RS_PARITY_ALIASES` selects it.
+pub fn public_entry(alias: &str) -> Result<CorpusEntry, String> {
+    load_manifest(&public_manifest_path())?
+        .slides
+        .into_iter()
+        .find(|entry| entry.alias == alias)
+        .ok_or_else(|| format!("{alias} is not in the public parity manifest"))
 }
 
 pub fn corpus_cache_dir() -> PathBuf {
@@ -705,13 +715,25 @@ mod tests {
     #[test]
     fn must_decode_level_matches_base_and_numbered_levels() {
         let mut entry = sample_entry();
-        entry.must_decode = vec!["base".into(), "level1".into(), "level12".into()];
+        entry.must_decode = vec![
+            "base".into(),
+            "level1".into(),
+            "level12".into(),
+            "level+3".into(),
+            "level4294967296".into(),
+        ];
 
         assert!(entry.must_decode_level(0));
         assert!(entry.must_decode_level(1));
+        assert!(entry.must_decode_level(3));
         assert!(entry.must_decode_level(12));
         assert!(!entry.must_decode_level(2));
         assert!(!entry.must_decode_level(10));
+        // A number no level can have is not dropped; it stays an unmet requirement.
+        assert_eq!(
+            entry.required_associated_images().collect::<Vec<_>>(),
+            ["level4294967296"]
+        );
     }
 
     #[test]
@@ -873,6 +895,9 @@ mod tests {
         ))
         .unwrap();
         validate_release_coverage(&manifest).unwrap();
+        assert!(public_entry("no-such-alias")
+            .unwrap_err()
+            .contains("no-such-alias is not in the public parity manifest"));
     }
 
     #[test]

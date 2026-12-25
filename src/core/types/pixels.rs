@@ -5,8 +5,6 @@ pub(crate) mod ycbcr;
 
 pub use display::DisplayWindow;
 
-// ── Sample types ───────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum SampleType {
@@ -17,10 +15,14 @@ pub enum SampleType {
 
 impl SampleType {
     pub fn byte_size(&self) -> usize {
+        self.size_in_bytes()
+    }
+
+    const fn size_in_bytes(self) -> usize {
         match self {
-            SampleType::Uint8 => 1,
-            SampleType::Uint16 => 2,
-            SampleType::Float32 => 4,
+            Self::Uint8 => 1,
+            Self::Uint16 => 2,
+            Self::Float32 => 4,
         }
     }
 }
@@ -62,11 +64,7 @@ impl PixelFormat {
     }
 
     pub const fn bytes_per_sample(self) -> usize {
-        match self.sample_type() {
-            SampleType::Uint8 => 1,
-            SampleType::Uint16 => 2,
-            SampleType::Float32 => 4,
-        }
+        self.sample_type().size_in_bytes()
     }
 
     pub const fn bytes_per_pixel(self) -> usize {
@@ -296,9 +294,8 @@ impl CpuTile {
         )
     }
 
-    /// An interleaved 8-bit RGB tile holding `pixels`, which the caller has
-    /// sized to `width * height * 3`. Nothing here checks that length; use
-    /// [`CpuTile::from_u8_interleaved`] for pixels not known to fit.
+    /// `pixels` must hold `width * height * 3` samples, which is not checked. Use
+    /// [`CpuTile::from_u8_interleaved`] for unverified input.
     pub(crate) fn rgb_u8(width: u32, height: u32, pixels: Vec<u8>) -> Self {
         Self {
             width,

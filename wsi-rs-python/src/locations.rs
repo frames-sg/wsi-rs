@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Where tiles' encoded bytes are stored, for byte-range references.
-
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,

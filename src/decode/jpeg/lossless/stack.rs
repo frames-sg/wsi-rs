@@ -1,6 +1,3 @@
-//! Stacked lossless-crop sources: per-part header validation, coefficient
-//! budgeting from j2k-jpeg's estimates, and part-by-part windowed extraction.
-
 use j2k_jpeg::transcode::{
     estimate_dct_windows, extract_dct_windows, DctExtractOptions, JpegDctImage, McuRect,
 };
@@ -11,7 +8,6 @@ use super::source::SourceFrame;
 use super::{CropFailure, WINDOW_BLOCK_BYTES};
 use crate::error::WsiError;
 
-/// The cropped window's quantized blocks, gathered from the stack.
 pub(super) struct WindowBlocks {
     /// The first touched part's coding profile, without its coefficients.
     pub(super) profile: JpegDctImage,
@@ -26,18 +22,14 @@ pub(super) struct StackPart<'a> {
     pub(super) y: u32,
 }
 
-/// A part the crop window touches.
 pub(super) struct TouchedPart {
-    /// Position of the part in the stack.
     pub(super) index: usize,
     /// The crop window's MCUs inside the part.
     pub(super) window: McuRect,
-    /// j2k-jpeg's peak working set for extracting `window`, estimated from
-    /// the part's headers.
+    /// j2k-jpeg's estimate for extracting `window`.
     pub(super) peak_bytes: u64,
 }
 
-/// Validated headers of the stacked parts.
 pub(super) struct SourceStack<'a> {
     pub(super) parts: Vec<StackPart<'a>>,
     pub(super) width: u32,
@@ -91,7 +83,6 @@ impl<'a> SourceStack<'a> {
         Ok(stack)
     }
 
-    /// A codec error about part `idx`, sorted as the crop sorts it.
     fn part_error(&self, idx: usize, err: JpegError) -> WsiError {
         in_part(
             CropFailure::from_decode(err).into_error(),
@@ -100,8 +91,7 @@ impl<'a> SourceStack<'a> {
         )
     }
 
-    /// The parts `window` touches, each with its MCU window and j2k-jpeg's
-    /// estimate of extracting it. Only headers are read.
+    /// Reads headers only, without entropy decoding.
     pub(super) fn touched_parts(&self, window: &CropWindow) -> Result<Vec<TouchedPart>, WsiError> {
         let mut touched = Vec::new();
         for (index, part) in self.parts.iter().enumerate() {
@@ -129,7 +119,6 @@ impl<'a> SourceStack<'a> {
         Ok(touched)
     }
 
-    /// Blocks of each component in the crop window.
     fn window_block_counts<'s>(&'s self, window: &CropWindow) -> impl Iterator<Item = usize> + 's {
         let mcus = window.mcu_cols as usize * window.mcu_rows as usize;
         self.parts[0]
@@ -138,17 +127,14 @@ impl<'a> SourceStack<'a> {
             .map(move |blocks| mcus * blocks)
     }
 
-    /// Coefficient bytes held at peak: the cropped window's quantized blocks
-    /// plus the largest working set of extracting one touched part.
+    /// Peak bytes. Parts are extracted one at a time, so only the largest counts.
     pub(super) fn coefficient_bytes(&self, window: &CropWindow, touched: &[TouchedPart]) -> u64 {
         let largest_part = touched.iter().map(|part| part.peak_bytes).max();
         let window_blocks: usize = self.window_block_counts(window).sum();
         (window_blocks as u64 * WINDOW_BLOCK_BYTES).saturating_add(largest_part.unwrap_or(0))
     }
 
-    /// Entropy-decode the window of each touched part, one part at a time,
-    /// and collect the crop window's quantized blocks per component. Parts
-    /// must share the first touched part's coding profile.
+    /// Extracts one part at a time. Touched parts must share a coding profile.
     pub(super) fn window_blocks(
         &self,
         window: &CropWindow,
@@ -201,7 +187,6 @@ fn profile_mismatch(idx: usize, first: usize, mismatch: DctProfileMismatch) -> W
     }
 }
 
-/// Prefix a part's error with its stack position.
 fn in_part(err: WsiError, idx: usize, count: usize) -> WsiError {
     if count <= 1 {
         return err;
@@ -215,8 +200,7 @@ fn in_part(err: WsiError, idx: usize, count: usize) -> WsiError {
     }
 }
 
-/// Refuses a part whose header cannot share a frame with part 0's. Quant
-/// tables are matched when parts are extracted.
+/// Quant tables are matched later, when parts are extracted.
 fn validate_part_matches(
     idx: usize,
     frame: &SourceFrame,
@@ -254,7 +238,6 @@ fn validate_part_matches(
     })
 }
 
-/// The cropped image in source coordinates and its MCU window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CropWindow {
     pub(super) width: u32,
@@ -294,8 +277,7 @@ impl CropWindow {
         })
     }
 
-    /// The window's MCU rows inside `part`, as (first row within the part,
-    /// row count); `None` when the window does not touch the part.
+    /// Returns (first row within the part, row count), or `None` if the window misses it.
     fn part_mcu_rows(&self, part: &StackPart<'_>, mcu_height: u32) -> Option<(u32, u32)> {
         let part_first = part.y / mcu_height;
         let part_end = part_first + part.frame.height().div_ceil(mcu_height);

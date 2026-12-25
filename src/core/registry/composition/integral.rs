@@ -26,9 +26,8 @@ pub(super) fn blit_integral_samples<T: Copy>(
     }
 }
 
-/// A tile placed at integral output coordinates, clipped to the output: it
-/// covers output pixels `x0..x1` by `y0..y1`, starting from tile pixel
-/// (`source_x`, `source_y`).
+/// Output pixels `x0..x1` by `y0..y1` covered by an integrally placed tile,
+/// starting at tile pixel (`source_x`, `source_y`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct IntegralClip {
     pub(super) x0: usize,
@@ -40,9 +39,8 @@ pub(super) struct IntegralClip {
 }
 
 impl IntegralClip {
-    /// Clips a `size` tile at `dest` to an `output` image, or `None` when
-    /// they do not overlap. A placement beyond the `i64` range clips like any
-    /// other off-output placement.
+    /// Returns `None` when the tile misses the output. A far edge past the `i64`
+    /// range saturates and clips like any other placement.
     pub(super) fn new(dest: (i64, i64), size: (u32, u32), output: (usize, usize)) -> Option<Self> {
         let x0 = dest.0.max(0);
         let y0 = dest.1.max(0);
@@ -106,25 +104,11 @@ pub(super) fn blit_integral_rgb_into_rgba(
     }
 }
 
-pub(super) fn mark_integral_tile_opaque(
-    alpha: &mut [f32],
-    tile: &CpuTile,
-    hit: &TileHit,
-    shape: CompositionShape,
-) {
-    let Some(clip) = IntegralClip::of_hit(tile, hit, shape) else {
-        return;
-    };
-    for y in clip.y0..clip.y1 {
-        let dest_offset = y * shape.width + clip.x0;
-        alpha[dest_offset..dest_offset + clip.width()].fill(1.0);
-    }
-}
-
+/// Whether the hit comes from a whole-pixel grid request. Fractional and
+/// irregular hits always carry a Pixman destination, and a plan never mixes
+/// the two kinds.
 pub(super) fn is_integral_hit(hit: &TileHit) -> bool {
     hit.cairo_fixed_dest.is_none()
-        && (hit.dest_x_f64 - hit.dest_x as f64).abs() <= 1e-6
-        && (hit.dest_y_f64 - hit.dest_y as f64).abs() <= 1e-6
 }
 
 /// Whether the hit lands on whole pixels, including Pixman-placed hits whose
@@ -175,14 +159,8 @@ pub(super) fn try_compose_dense_integral_u8_region(
         .checked_mul(shape.height)
         .and_then(|pixels| pixels.checked_mul(shape.channels))
         .ok_or_else(|| WsiError::DisplayConversion("region output size overflow".into()))?;
-    let Some(dense_hits) = collect_dense_integral_u8_hits(
-        hits,
-        hit_tiles,
-        channels,
-        color_space,
-        layout,
-        shape.channels,
-    )?
+    let Some(dense_hits) =
+        collect_dense_integral_u8_hits(hits, hit_tiles, channels, color_space, layout)?
     else {
         return Ok(None);
     };
@@ -206,7 +184,6 @@ fn collect_dense_integral_u8_hits<'a>(
     channels: u16,
     color_space: &ColorSpace,
     layout: CpuTileLayout,
-    channel_count: usize,
 ) -> Result<Option<Vec<DenseIntegralU8Hit<'a>>>, WsiError> {
     let mut dense_hits = Vec::with_capacity(hits.len());
     for (hit, tile) in hits.iter().zip(hit_tiles) {
@@ -222,7 +199,7 @@ fn collect_dense_integral_u8_hits<'a>(
             return Ok(None);
         };
         let row_stride = (tile.width as usize)
-            .checked_mul(channel_count)
+            .checked_mul(usize::from(channels))
             .ok_or_else(|| WsiError::DisplayConversion("tile row stride overflow".into()))?;
         dense_hits.push(DenseIntegralU8Hit {
             hit,
@@ -260,12 +237,10 @@ pub(super) fn compose_dense_integral_u8_rows(
     Ok(Some(out))
 }
 
-/// One integral tile's clipped rectangle in a dense composition.
 struct DenseSpan<'a> {
     data: &'a [u8],
     top: usize,
     bottom: usize,
-    /// Tile row drawn at output row `top`.
     source_y: usize,
     start: usize,
     end: usize,
@@ -280,7 +255,6 @@ impl<'a> DenseSpan<'a> {
         (self.top..self.bottom).contains(&y)
     }
 
-    /// Source samples this span contributes to output row `y`.
     fn source_row(&self, y: usize) -> Result<&'a [u8], WsiError> {
         // A covered row lies within the u32-sized tile, so the row index fits.
         let start = (self.source_y + (y - self.top))
@@ -375,7 +349,6 @@ pub(super) fn compose_dense_integral_rgb_argb32(
         3,
         &ColorSpace::Rgb,
         CpuTileLayout::Interleaved,
-        3,
     )?
     else {
         return Ok(false);
@@ -383,8 +356,7 @@ pub(super) fn compose_dense_integral_rgb_argb32(
     let Some(spans) = dense_row_spans(&dense_hits, shape)? else {
         return Ok(false);
     };
-    // A region without width has no rows to write, like one without height,
-    // and no row length to split the destination by.
+    // `chunks_exact_mut` panics on a zero-width row.
     if destination.is_empty() {
         return Ok(true);
     }
@@ -396,9 +368,9 @@ pub(super) fn compose_dense_integral_rgb_argb32(
     Ok(true)
 }
 
-/// SATURATE-paints an opaque interleaved RGB8 tile at integral position `dest`
-/// into premultiplied RGBA output of size `output`. Integral opaque SATURATE
-/// needs only one RGBA image: covered pixels keep the first painter's color.
+/// SATURATE-paints an opaque RGB8 tile at integral `dest` into premultiplied
+/// RGBA. Existing output alpha must be 0 or 255, so covered pixels keep the
+/// first painter's color.
 pub(super) fn blit_integral_rgb_saturating_rgba(
     out: &mut [u8],
     output: (u32, u32),
@@ -420,8 +392,7 @@ pub(super) fn blit_integral_rgb_saturating_rgba(
         let row = &mut out[target..target + count * 4];
         let source = source[start..start + count * 3].as_chunks::<3>().0;
         if row.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
-            // Most tile rows have no overlap. Keep the RGB-to-RGBA loop free
-            // of per-pixel branches.
+            // Keep the common non-overlapping row free of per-pixel branches.
             for (target, &[r, g, b]) in row.as_chunks_mut::<4>().0.iter_mut().zip(source) {
                 *target = [r, g, b, 255];
             }

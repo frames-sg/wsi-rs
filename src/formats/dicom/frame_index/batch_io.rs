@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{Read, Seek};
 use std::ops::Range;
 use std::path::Path;
@@ -19,6 +18,29 @@ pub(in super::super) struct DicomFrameReadSpan {
     pub(in super::super) frame_range: Range<usize>,
     pub(in super::super) start: u64,
     pub(in super::super) end: u64,
+}
+
+impl DicomFrameReadSpan {
+    /// Spans the first Item header through the last payload byte. `None` when
+    /// `fragments` is empty or a payload end overflows.
+    pub(in super::super) fn covering(
+        frame_index: u32,
+        frame_range: Range<usize>,
+        fragments: &[DicomFragmentRef],
+    ) -> Option<Self> {
+        let mut start = fragments.first()?.item_offset;
+        let mut end = 0;
+        for fragment in fragments {
+            start = start.min(fragment.item_offset);
+            end = end.max(fragment.payload_end()?);
+        }
+        Some(Self {
+            frame_index,
+            frame_range,
+            start,
+            end,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -55,8 +77,6 @@ pub(in super::super) fn group_frame_read_spans(
     groups
 }
 
-/// An empty buffer with room for `len` compressed bytes. A failed allocation
-/// is reported against `resource`.
 fn reserve_compressed(len: usize, resource: &'static str) -> Result<Vec<u8>, WsiError> {
     reserved_vec(len, resource, len as u64, MAX_COMPRESSED_INPUT_BYTES)
 }
@@ -89,21 +109,17 @@ pub(in super::super) fn copy_fragments_from_window(
     Ok(data)
 }
 
-pub(in super::super) fn read_encapsulated_fragments(
+pub(in super::super) fn read_encapsulated_frame<R: Read + Seek>(
     path: &Path,
-    fragments: &[DicomFragmentRef],
-) -> Result<Vec<u8>, WsiError> {
-    let mut file = File::open(path).map_err(|source| WsiError::io_with_path(path, source))?;
-    read_encapsulated_fragments_with_file(&mut file, path, fragments)
-}
-
-fn read_encapsulated_fragments_with_file(
-    file: &mut File,
-    path: &Path,
+    file: &mut R,
     fragments: &[DicomFragmentRef],
 ) -> Result<Vec<u8>, WsiError> {
     let total_len = preflight_compressed_frame(path, fragments)?;
-    validate_encapsulated_fragment_headers_with_file(file, path, fragments)?;
+    for fragment in fragments {
+        let mut header = [0u8; 8];
+        read_exact_at(file, path, fragment.item_offset, &mut header)?;
+        validate_encapsulated_fragment_header(path, fragment, header)?;
+    }
     let mut data = reserve_compressed(total_len, "compressed DICOM frame")?;
     for fragment in fragments {
         let start = data.len();
@@ -136,24 +152,8 @@ pub(in super::super) fn frame_read_span(
         .get(frame_range.clone())
         .ok_or_else(|| frame_error("has invalid fragment range"))?;
     preflight_compressed_frame(path, fragments)?;
-    let first = fragments
-        .first()
-        .ok_or_else(|| frame_error("has no fragments"))?;
-    let mut start = first.item_offset;
-    let mut end = 0;
-    for fragment in fragments {
-        start = start.min(fragment.item_offset);
-        let fragment_end = fragment
-            .payload_end()
-            .ok_or_else(|| frame_error("byte span overflow"))?;
-        end = end.max(fragment_end);
-    }
-    Ok(DicomFrameReadSpan {
-        frame_index,
-        frame_range,
-        start,
-        end,
-    })
+    DicomFrameReadSpan::covering(frame_index, frame_range, fragments)
+        .ok_or_else(|| frame_error("has an invalid byte span"))
 }
 
 pub(in super::super) fn read_encapsulated_frame_group<R: Read + Seek>(
@@ -219,19 +219,6 @@ pub(in super::super) fn read_encapsulated_frame_group<R: Read + Seek>(
             Ok((span.frame_index, data))
         })
         .collect()
-}
-
-fn validate_encapsulated_fragment_headers_with_file(
-    file: &mut (impl Read + Seek),
-    path: &Path,
-    fragments: &[DicomFragmentRef],
-) -> Result<(), WsiError> {
-    for fragment in fragments {
-        let mut header = [0u8; 8];
-        read_exact_at(file, path, fragment.item_offset, &mut header)?;
-        validate_encapsulated_fragment_header(path, fragment, header)?;
-    }
-    Ok(())
 }
 
 fn validate_encapsulated_fragment_header(

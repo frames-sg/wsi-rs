@@ -1,4 +1,3 @@
-use super::attachments::guid_bytes;
 use super::*;
 
 pub(super) type CanvasTileSubblockMap = StdHashMap<(i64, i64), Vec<usize>>;
@@ -19,9 +18,8 @@ pub(super) fn build_channels(summary: &MetadataSummary) -> Vec<ChannelInfo> {
         .collect()
 }
 
-/// Parses a channel color written as `RRGGBB` or `AARRGGBB`, ignoring
-/// surrounding whitespace and leading `#`s. The alpha pair is skipped
-/// unchecked.
+/// Accepts `RRGGBB` or `AARRGGBB` with surrounding whitespace and leading `#`s.
+/// The alpha pair is not validated.
 fn parse_channel_color(value: &str) -> Option<[u8; 3]> {
     let trimmed = value.trim().trim_start_matches('#');
     let rgb = if trimmed.len() == 8 {
@@ -62,12 +60,6 @@ pub(super) fn scene_indices(
             )));
         }
         indices.extend(0..count);
-    }
-    if indices.len() > MAX_CZI_SCENES {
-        return Err(WsiError::DisplayConversion(format!(
-            "CZI scene count {} exceeds the {MAX_CZI_SCENES}-scene safety limit",
-            indices.len()
-        )));
     }
     Ok(indices.into_iter().collect())
 }
@@ -123,56 +115,29 @@ pub(super) fn canvas_dimensions(
         return Ok((w, h));
     }
 
-    let mut max_x = i64::MIN;
-    let mut max_y = i64::MIN;
-    let mut min_x = i64::MAX;
-    let mut min_y = i64::MAX;
-    for bounding_boxes in statistics.scene_bounding_boxes.values() {
-        let rect = if bounding_boxes.layer0.is_valid() {
-            bounding_boxes.layer0
-        } else {
-            bounding_boxes.all
-        };
-        if rect.is_valid() {
-            min_x = min_x.min(i64::from(rect.x));
-            min_y = min_y.min(i64::from(rect.y));
-            max_x = max_x.max(i64::from(rect.x) + i64::from(rect.w));
-            max_y = max_y.max(i64::from(rect.y) + i64::from(rect.h));
-        }
+    match canvas_bounds(statistics) {
+        Some(bounds) if bounds.w > 0 && bounds.h > 0 => Ok((bounds.w as u64, bounds.h as u64)),
+        _ => Err(WsiError::invalid_slide(
+            path,
+            "missing Zeiss canvas dimensions",
+        )),
     }
-
-    if max_x > min_x && max_y > min_y {
-        return Ok(((max_x - min_x) as u64, (max_y - min_y) as u64));
-    }
-
-    Err(WsiError::invalid_slide(
-        path,
-        "missing Zeiss canvas dimensions",
-    ))
 }
 
 pub(super) fn canvas_origin(statistics: &SubBlockStatistics) -> (i32, i32) {
-    let mut min_x = 0i32;
-    let mut min_y = 0i32;
-    let mut seen = false;
-    for bounding_boxes in statistics.scene_bounding_boxes.values() {
-        let rect = if bounding_boxes.layer0.is_valid() {
-            bounding_boxes.layer0
-        } else {
-            bounding_boxes.all
-        };
-        if rect.is_valid() {
-            if !seen {
-                min_x = rect.x;
-                min_y = rect.y;
-                seen = true;
-            } else {
-                min_x = min_x.min(rect.x);
-                min_y = min_y.min(rect.y);
-            }
-        }
-    }
-    (min_x, min_y)
+    canvas_bounds(statistics).map_or((0, 0), |bounds| (bounds.x, bounds.y))
+}
+
+/// The union of all valid scene boxes. The parser already rejects a combined
+/// subblock extent that overflows, so the union of its parts cannot.
+fn canvas_bounds(statistics: &SubBlockStatistics) -> Option<IntRect> {
+    let mut scenes = statistics
+        .scene_bounding_boxes
+        .values()
+        .map(|boxes| boxes.preferred())
+        .filter(|rect| rect.is_valid());
+    let first = scenes.next()?;
+    scenes.try_fold(first, IntRect::checked_union)
 }
 
 pub(super) fn subblock_origin(subblocks: &[DirectorySubBlockInfo]) -> (i32, i32) {
@@ -243,14 +208,14 @@ pub(super) fn build_canvas_level_tile_subblocks_with_budget(
         else {
             continue;
         };
-        let level_ratio = level.downsample.round().max(1.0) as i64;
+        let ratio = level_ratio(level);
         let tile_w = i64::from(tile_width);
         let tile_h = i64::from(tile_height);
         for &index in indices {
             let Some(info) = subblocks.get(index) else {
                 continue;
             };
-            let (x, y) = info.level_origin(subblock_origin, level_ratio);
+            let (x, y) = info.level_origin(subblock_origin, ratio);
             let w = i64::from(info.stored_size.w);
             let h = i64::from(info.stored_size.h);
             if w <= 0 || h <= 0 {
@@ -295,6 +260,11 @@ pub(super) fn build_canvas_level_tile_subblocks_with_budget(
     Ok(out)
 }
 
+/// The whole-number downsample that places subblocks on `level`.
+pub(super) fn level_ratio(level: &Level) -> i64 {
+    level.downsample.round().max(1.0) as i64
+}
+
 pub(super) fn subblock_ratio(subblock: &DirectorySubBlockInfo) -> Option<u32> {
     if subblock.rect.w <= 0
         || subblock.rect.h <= 0
@@ -335,8 +305,8 @@ pub(super) fn build_levels((width, height): (u64, u64), ratios: &[u32]) -> Vec<L
 
 pub(super) fn quickhash_for_zeiss(header: &FileHeaderInfo, xml: &str) -> Result<String, WsiError> {
     let mut quickhash = Quickhash1::new();
-    quickhash.update(&guid_bytes(&header.primary_file_guid)?);
-    quickhash.update(&guid_bytes(&header.file_guid)?);
+    quickhash.update(&header.primary_file_guid);
+    quickhash.update(&header.file_guid);
     quickhash.hash_string(xml);
     quickhash
         .finish()

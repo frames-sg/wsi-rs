@@ -7,8 +7,6 @@ use support::{fixture_path, fnv1a_argb};
 /// `(x, y, level, width, height)` in `openslide_read_region` argument order.
 type Region = (i64, i64, i32, i64, i64);
 
-/// Reads each `(region, checksum)` case through the OpenSlide ABI and checks
-/// the fully opaque ARGB output.
 fn assert_opaque_region_checksums(path: &std::ffi::CStr, cases: &[(Region, u64)]) {
     // SAFETY: `path` and `pixels` remain live for their calls, and the opened
     // handle is closed exactly once.

@@ -8,17 +8,12 @@ use crate::formats::zeiss::raster::{
     RgbSample,
 };
 use crate::formats::zeiss::slide::ZeissSlide;
-use crate::formats::zeiss::subblock::bitmap_from_raw_uncompressed_subblock;
-use crate::{Compression, TileLayout, TileRequest};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use crate::formats::zeiss::subblock::bitmap_from_raw_subblock;
+use crate::{Compression, SlideLimits, TileLayout, TileRequest};
 
 #[cfg(unix)]
 fn replace_path_and_truncate_open_fixture(fixture: &tempfile::NamedTempFile) -> std::path::PathBuf {
-    let source_path = fixture.path();
-    let replacement = std::fs::read(source_path).expect("read replacement CZI bytes");
-    let open_inode_path = source_path.with_extension("open-inode.czi");
-    std::fs::rename(source_path, &open_inode_path).expect("detach open CZI inode from source path");
-    std::fs::write(source_path, replacement).expect("replace path with valid CZI bytes");
+    let open_inode_path = crate::test_support::replace_file_with_copy(fixture.path());
     fixture
         .as_file()
         .set_len(0)
@@ -46,7 +41,6 @@ fn raw(
                 h: size.1,
             },
             m_index: None,
-            pyramid_type: None,
         },
         data,
     }
@@ -72,15 +66,16 @@ fn bitmap_conversion_normalizes_bgr_bgra_and_u16_channels() {
 }
 
 #[test]
-fn raw_uncompressed_bitmap_rejects_short_and_long_payloads() {
+fn raw_bitmap_rejects_short_long_and_unsupported_payloads() {
     let short = raw(
         PixelType::Bgr24,
         CompressionMode::UnCompressed,
         (2, 1),
         vec![1, 2, 3],
     );
-    let error = bitmap_from_raw_uncompressed_subblock(&short).expect_err("short payload");
-    assert!(error.to_string().contains("payload length"));
+    let error =
+        bitmap_from_raw_subblock(&short, SlideLimits::default()).expect_err("short payload");
+    assert!(error.to_string().contains("byte count mismatch"));
 
     let long = raw(
         PixelType::Bgr24,
@@ -88,8 +83,8 @@ fn raw_uncompressed_bitmap_rejects_short_and_long_payloads() {
         (1, 1),
         vec![1, 2, 3, 4, 5, 6],
     );
-    let error = bitmap_from_raw_uncompressed_subblock(&long).expect_err("long payload");
-    assert!(error.to_string().contains("payload length"));
+    let error = bitmap_from_raw_subblock(&long, SlideLimits::default()).expect_err("long payload");
+    assert!(error.to_string().contains("byte count mismatch"));
 
     let compressed = raw(
         PixelType::Bgr24,
@@ -97,8 +92,8 @@ fn raw_uncompressed_bitmap_rejects_short_and_long_payloads() {
         (1, 1),
         vec![1, 2, 3],
     );
-    let error = bitmap_from_raw_uncompressed_subblock(&compressed)
-        .expect_err("compressed payload must not use raw path");
+    let error = bitmap_from_raw_subblock(&compressed, SlideLimits::default())
+        .expect_err("Zstandard payload must not be decoded");
     assert!(error.to_string().contains("unsupported Zeiss compression"));
 }
 
@@ -313,19 +308,26 @@ fn missing_reduced_subblocks_are_reported_without_synthesizing_pixels() {
     let error = slide
         .scene_level_image(0, 1)
         .expect_err("missing reduced source must fail");
-    assert!(error.to_string().contains("direct subblock composition"));
+    assert!(error.to_string().contains("no source subblocks"));
 }
 
 #[test]
-fn compressed_level_zero_declines_unsafe_fallback_without_decoding() {
+fn unsupported_subblock_compression_is_rejected_without_decoding() {
     let mut compressed = SubblockSpec::bgr24(0, 0, 1, 1, Vec::new());
     compressed.compression = 5;
     let fixture = write_fixture(&[compressed], &[], &metadata_xml(1, 1));
     let slide = ZeissSlide::parse(fixture.path()).expect("parse compressed CZI");
     let error = slide
         .read_tile(0, 0, 0, 0, 0)
-        .expect_err("compressed level zero cannot use direct composition");
-    assert!(error.to_string().contains("direct subblock composition"));
+        .expect_err("Zstandard subblocks cannot be composed");
+    assert!(
+        matches!(
+            &error,
+            crate::WsiError::UnsupportedFormat(reason) if reason.contains("compression")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(slide.probe.decodes(), 0);
 }
 
 #[test]
@@ -385,31 +387,6 @@ fn multi_subblock_jpeg_level_keeps_sampled_encoding_metadata() {
 }
 
 #[test]
-fn non_rgb8_subblocks_use_typed_level_composition_and_reject_local_rgb_path() {
-    let mut bgr48 = SubblockSpec::bgr24(0, 0, 1, 1, vec![1, 0, 2, 0, 3, 0]);
-    bgr48.pixel_type = 4;
-    let fixture = write_fixture(&[bgr48], &[], &metadata_xml(1, 1));
-    let slide = ZeissSlide::parse(fixture.path()).expect("parse BGR48 CZI");
-    let level = slide
-        .scene_level_image(0, 0)
-        .expect("compose typed BGR48 level");
-    assert_eq!(level.data.as_u16(), Some([3, 2, 1].as_slice()));
-    let error = slide
-        .read_tile(0, 0, 0, 0, 0)
-        .expect_err("local tile path requires u8 RGB");
-    assert!(error.to_string().contains("8-bit RGB-compatible"));
-
-    let mut gray = SubblockSpec::bgr24(0, 0, 1, 1, vec![9]);
-    gray.pixel_type = 0;
-    let fixture = write_fixture(&[gray], &[], &metadata_xml(1, 1));
-    let slide = ZeissSlide::parse(fixture.path()).expect("parse Gray8 CZI");
-    let error = slide
-        .scene_level_image(0, 0)
-        .expect_err("Gray8 cannot become RGB output");
-    assert!(error.to_string().contains("unsupported Zeiss pixel type"));
-}
-
-#[test]
 fn local_tile_geometry_rejects_origins_outside_the_i32_compositor_space() {
     let fixture = main_fixture();
     let mut slide = ZeissSlide::parse(fixture.path()).expect("parse generated CZI");
@@ -444,25 +421,6 @@ fn local_tile_geometry_rejects_origins_outside_the_i32_compositor_space() {
 }
 
 #[test]
-fn typed_level_composition_recovers_a_poisoned_czi_reader_mutex() {
-    let mut bgr48 = SubblockSpec::bgr24(0, 0, 1, 1, vec![1, 0, 2, 0, 3, 0]);
-    bgr48.pixel_type = 4;
-    let fixture = write_fixture(&[bgr48], &[], &metadata_xml(1, 1));
-    let slide = ZeissSlide::parse(fixture.path()).expect("parse BGR48 CZI");
-
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _guard = slide.czi.lock().expect("unpoisoned CZI reader");
-        panic!("poison synthetic CZI reader mutex");
-    }));
-    assert!(slide.czi.is_poisoned());
-
-    let level = slide
-        .scene_level_image(0, 0)
-        .expect("recover poisoned CZI reader while composing");
-    assert_eq!(level.data.as_u16(), Some([3, 2, 1].as_slice()));
-}
-
-#[test]
 fn bitmap_blit_and_raw_conversion_reject_arithmetic_overflow() {
     let mut destination = Bitmap::zeros(PixelType::Bgr24, 1, 1).expect("destination bitmap");
     let mut source = Bitmap::zeros(PixelType::Bgr24, 1, 3).expect("source bitmap");
@@ -486,23 +444,21 @@ fn bitmap_blit_and_raw_conversion_reject_arithmetic_overflow() {
         (u32::MAX, u32::MAX),
         Vec::new(),
     );
-    let error = bitmap_from_raw_uncompressed_subblock(&oversized)
+    let error = bitmap_from_raw_subblock(&oversized, SlideLimits::default())
         .expect_err("oversized raw bitmap must fail before allocation");
-    assert!(error.to_string().contains("bitmap size overflow"));
+    assert!(error.to_string().contains("overflows"));
 }
 
 #[test]
-fn typed_level_composition_rejects_oversized_destination_before_allocation() {
-    let mut bgr48 = SubblockSpec::bgr24(0, 0, 1, 1, vec![1, 0, 2, 0, 3, 0]);
-    bgr48.pixel_type = 4;
-    let fixture = write_fixture(&[bgr48], &[], &metadata_xml(1, 1));
-    let mut slide = ZeissSlide::parse(fixture.path()).expect("parse BGR48 CZI");
+fn level_composition_rejects_oversized_destination_before_allocation() {
+    let fixture = main_fixture();
+    let mut slide = ZeissSlide::parse(fixture.path()).expect("parse generated CZI");
     slide.dataset.scenes[0].series[0].levels[0].dimensions =
         (u64::from(u32::MAX), u64::from(u32::MAX));
 
     let error = slide
         .scene_level_image(0, 0)
-        .expect_err("oversized typed composition must fail before allocation");
+        .expect_err("oversized composition must fail before allocation");
     assert!(error.to_string().contains("Zeiss composed level"));
 }
 
@@ -524,28 +480,12 @@ fn local_and_level_reads_report_errors_from_the_open_czi_inode() {
     std::fs::remove_file(open_inode).expect("remove detached direct local inode");
     assert_read_error(result, "truncated direct local reader must fail");
 
-    let mut bgr48 = SubblockSpec::bgr24(0, 0, 1, 1, vec![1, 0, 2, 0, 3, 0]);
-    bgr48.pixel_type = 4;
-    let fixture = write_fixture(&[bgr48.clone()], &[], &metadata_xml(1, 1));
-    let slide = ZeissSlide::parse(fixture.path()).expect("parse typed local CZI");
-    let open_inode = replace_path_and_truncate_open_fixture(&fixture);
-    let result = slide.read_tile(0, 0, 0, 0, 0);
-    std::fs::remove_file(open_inode).expect("remove detached typed local inode");
-    assert_read_error(result, "truncated typed local reader must fail");
-
     let fixture = main_fixture();
     let slide = ZeissSlide::parse(fixture.path()).expect("parse direct level CZI");
     let open_inode = replace_path_and_truncate_open_fixture(&fixture);
     let result = slide.scene_level_image(0, 0);
     std::fs::remove_file(open_inode).expect("remove detached direct level inode");
     assert_read_error(result, "truncated direct level reader must fail");
-
-    let fixture = write_fixture(&[bgr48], &[], &metadata_xml(1, 1));
-    let slide = ZeissSlide::parse(fixture.path()).expect("parse typed level CZI");
-    let open_inode = replace_path_and_truncate_open_fixture(&fixture);
-    let result = slide.scene_level_image(0, 0);
-    std::fs::remove_file(open_inode).expect("remove detached typed level inode");
-    assert_read_error(result, "truncated typed level reader must fail");
 }
 
 #[cfg(unix)]

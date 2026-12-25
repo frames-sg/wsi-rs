@@ -10,8 +10,6 @@ use crate::core::read_control::check_cancelled_opt;
 use budget::{checked_rgba_bytes, subpixel_origin, ESTIMATED_OUTPUT};
 use execution::AdmittedReader;
 
-// ── Slide ──────────────────────────────────────────────────
-
 /// Top-level handle. Owns the SlideReader + shared cache.
 pub struct Slide {
     source: Box<dyn ManagedSlideReader>,
@@ -19,7 +17,7 @@ pub struct Slide {
     display_cache: TileCache,
     limits: SlideLimits,
     admission: Arc<SlideAdmission>,
-    decode_runtime: Arc<DecodeRuntime>,
+    decode_execution_options: DecodeExecutionOptions,
 }
 
 impl std::fmt::Debug for Slide {
@@ -31,43 +29,57 @@ impl std::fmt::Debug for Slide {
 }
 
 impl Slide {
-    /// Construct from an already-opened source and cache.
     pub(crate) fn from_source(source: Box<dyn SlideReader>, cache: Arc<TileCache>) -> Self {
-        let decode_runtime = DecodeRuntime::default_arc();
-        let limits = SlideLimits::default();
-        let managed: Box<dyn ManagedSlideReader> = Box::new(ConservativeManagedReader::new(
-            source,
-            limits.encoded_unit_bytes(),
-        ));
-        Self {
-            source: Box::new(DecodeRuntimeReader::new_managed(
-                managed,
-                decode_runtime.clone(),
-            )),
-            cache: RwLock::new(cache),
-            display_cache: TileCache::display_default(),
-            limits,
-            admission: SlideAdmission::new(limits.slide_transient_bytes()),
-            decode_runtime,
-        }
+        let managed =
+            ConservativeManagedReader::new(source, SlideLimits::default().encoded_unit_bytes());
+        Self::from_managed_source(Box::new(managed), cache)
     }
 
-    fn from_managed_source_with_config_and_runtime(
+    /// Keeps the admission bounds and fast paths of a reader opened through
+    /// [`FormatRegistry::open_with_config`]. [`Self::from_source`] cannot see
+    /// them, so it admits every read at the encoded-unit limit.
+    pub(crate) fn from_managed_source(
+        source: Box<dyn ManagedSlideReader>,
+        cache: Arc<TileCache>,
+    ) -> Self {
+        Self::from_parts(
+            source,
+            cache,
+            TileCache::display_default(),
+            SlideLimits::default(),
+            DecodeExecutionOptions::default(),
+        )
+    }
+
+    fn from_managed_source_with_config(
         source: Box<dyn ManagedSlideReader>,
         cache_config: CacheConfig,
         limits: SlideLimits,
-        decode_runtime: Arc<DecodeRuntime>,
+        decode_execution_options: DecodeExecutionOptions,
+    ) -> Self {
+        Self::from_parts(
+            source,
+            Arc::new(TileCache::shared_with_config(cache_config)),
+            TileCache::display_with_config(cache_config),
+            limits,
+            decode_execution_options,
+        )
+    }
+
+    fn from_parts(
+        source: Box<dyn ManagedSlideReader>,
+        cache: Arc<TileCache>,
+        display_cache: TileCache,
+        limits: SlideLimits,
+        decode_execution_options: DecodeExecutionOptions,
     ) -> Self {
         Self {
-            source: Box::new(DecodeRuntimeReader::new_managed(
-                source,
-                decode_runtime.clone(),
-            )),
-            cache: RwLock::new(Arc::new(TileCache::shared_with_config(cache_config))),
-            display_cache: TileCache::display_with_config(cache_config),
+            source: Box::new(DecodeRuntimeReader::new_managed(source)),
+            cache: RwLock::new(cache),
+            display_cache,
             limits,
             admission: SlideAdmission::new(limits.slide_transient_bytes()),
-            decode_runtime,
+            decode_execution_options,
         }
     }
 
@@ -84,17 +96,6 @@ impl Slide {
     pub fn open_with_options(
         path: impl AsRef<Path>,
         options: SlideOpenOptions,
-    ) -> Result<Self, WsiError> {
-        let decode_runtime = DecodeRuntime::arc_for_options(options.decode_execution_options);
-        Self::open_with_options_and_runtime(path, options, decode_runtime)
-    }
-
-    /// Opens `path` like [`Self::open_with_options`] on the given decode
-    /// runtime; tests pass their own so device sessions stay isolated.
-    pub(crate) fn open_with_options_and_runtime(
-        path: impl AsRef<Path>,
-        options: SlideOpenOptions,
-        decode_runtime: Arc<DecodeRuntime>,
     ) -> Result<Self, WsiError> {
         use crate::formats::svcache::SvcachePolicy;
         // A registry without the `.svcache` backend cannot open a redirected
@@ -114,27 +115,12 @@ impl Slide {
             .registry
             .open_with_config(&resolved_path, backend_config)?;
         validate_dataset_limits(source.dataset(), options.limits)?;
-        Ok(Self::from_managed_source_with_config_and_runtime(
+        Ok(Self::from_managed_source_with_config(
             source,
             options.cache_config,
             options.limits,
-            decode_runtime,
+            options.decode_execution_options,
         ))
-    }
-
-    /// Open with the given registry and cache.
-    ///
-    /// Reusing the same [`TileCache`] across multiple handles allows decoded
-    /// tiles from one handle to satisfy later reads from another handle that
-    /// targets the same dataset and plane.
-    pub(crate) fn open_with(
-        path: impl AsRef<Path>,
-        registry: &FormatRegistry,
-        cache: Arc<TileCache>,
-    ) -> Result<Self, WsiError> {
-        let source = registry.open(path.as_ref())?;
-        validate_dataset_limits(source.dataset(), SlideLimits::default())?;
-        Ok(Self::from_source(source, cache))
     }
 
     /// Open with the given registry and an internal cache budget.
@@ -143,7 +129,11 @@ impl Slide {
         registry: &FormatRegistry,
         cache_bytes: u64,
     ) -> Result<Self, WsiError> {
-        Self::open_with(path, registry, Arc::new(TileCache::new(cache_bytes)))
+        let source =
+            registry.open_with_config(path.as_ref(), BackendOpenConfig::deterministic())?;
+        validate_dataset_limits(source.dataset(), SlideLimits::default())?;
+        let cache = Arc::new(TileCache::new(cache_bytes));
+        Ok(Self::from_managed_source(source, cache))
     }
 
     pub fn dataset(&self) -> &Dataset {
@@ -151,7 +141,7 @@ impl Slide {
     }
 
     pub fn decode_execution_options(&self) -> DecodeExecutionOptions {
-        self.decode_runtime.options()
+        self.decode_execution_options
     }
 
     pub fn limits(&self) -> SlideLimits {
@@ -256,7 +246,6 @@ impl Slide {
         })
     }
 
-    /// Runs `read` under a reservation of `bytes` transient work.
     fn with_admission<R>(
         &self,
         bytes: u64,
@@ -374,8 +363,6 @@ impl Slide {
         })
     }
 
-    /// Runs a raw `read` under a reservation of `promised` bytes, the
-    /// reader's bound for it, and holds the result to that bound.
     fn read_raw_admitted(
         &self,
         promised: u64,
@@ -533,10 +520,9 @@ impl Slide {
             source: self.source.as_ref(),
             execution,
         };
-        // For Regular tile layouts, route through the generic composition path
-        // with cache so intermediate tile reads are reused. For WholeLevel and
-        // Irregular layouts, delegate to the source's override which may have
-        // format-specific fast paths (e.g. NDPI MCU-level JPEG access).
+        // Regular layouts compose generically so the display cache can reuse
+        // intermediate tiles. Other layouts use the source's override, which may have
+        // format fast paths such as NDPI MCU-level JPEG access.
         let is_regular = self
             .dataset()
             .find_level(req.scene, req.series, req.level)
@@ -621,14 +607,11 @@ impl Slide {
             let end = start + len;
 
             let chunk = self.with_admission(chunk_bytes, control, |execution| {
-                let chunk = decode(&reqs[start..end], execution)?;
-                if chunk.len() != end - start {
-                    return Err(WsiError::BackendContract {
-                        context,
-                        expected: end - start,
-                        actual: chunk.len(),
-                    });
-                }
+                let chunk = crate::core::batch::expect_exact_count(
+                    decode(&reqs[start..end], execution)?,
+                    len,
+                    context,
+                )?;
                 for tile in &chunk {
                     validate(tile)?;
                 }
@@ -693,11 +676,8 @@ impl Slide {
             .admission
             .reserve(self.ordinary_work_bytes(encoded, output_bytes)?, None)?;
         // Associated strips decode in parallel on the invoking pool.
-        let tile = if rayon::current_thread_index().is_some() {
-            crate::core::batch::run_codec_work_on_worker(|| self.source.read_associated(name))?
-        } else {
-            self.source.read_associated(name)?
-        };
+        let tile =
+            crate::core::batch::run_codec_work_on_caller(|| self.source.read_associated(name))?;
         self.validate_decoded_output(&tile, "decoded associated image")?;
         Ok(tile)
     }

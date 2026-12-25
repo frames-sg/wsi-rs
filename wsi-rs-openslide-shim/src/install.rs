@@ -101,10 +101,14 @@ impl From<String> for InstallError {
 }
 
 pub fn install_destinations(prefix: &Path, platform: PlatformLibraryNames) -> Vec<PathBuf> {
+    library_destinations(&prefix.join("lib"), platform)
+}
+
+fn library_destinations(lib_dir: &Path, platform: PlatformLibraryNames) -> Vec<PathBuf> {
     platform
         .names()
         .iter()
-        .map(|name| prefix.join("lib").join(name))
+        .map(|name| lib_dir.join(name))
         .collect()
 }
 
@@ -135,12 +139,7 @@ pub fn execute_install_detailed(
         .map_err(|err| format!("resolve {}: {err}", lib_dir.display()))?;
     reject_symlink(shim, "shim library")?;
 
-    let destinations = platform
-        .names()
-        .iter()
-        .map(|name| lib_dir.join(name))
-        .collect::<Vec<_>>();
-    let entries = destinations
+    let entries = library_destinations(&lib_dir, platform)
         .into_iter()
         .map(|destination| RestoreEntry {
             backup: destination
@@ -202,12 +201,10 @@ pub fn execute_install_detailed(
             })?;
         }
 
-        // Every supported platform declares at least one loader-compatible
-        // name, so the install plan is nonempty by construction.
+        // Every platform has at least one library name, so `entries` is nonempty.
         let verify_target = entries[0].destination.as_path();
         verify_library_version(verify_target)?;
-        write_manifest(&manifest, &entries, "installed")?;
-        sync_directory(&lib_dir)
+        write_manifest(&manifest, &entries, "installed")
     })();
 
     if let Err(err) = commit_result {
@@ -230,49 +227,53 @@ pub fn execute_restore(prefix: &Path, stamp: u64) -> Result<(), String> {
     let (state, entries) = read_and_validate_manifest(prefix, &manifest)?;
     let mut removed_destinations = Vec::new();
     let mut restored_backups = Vec::new();
-    for entry in &entries {
-        if let Some(backup) = &entry.backup {
-            if !backup.exists() {
-                if state == "installed" {
-                    rollback_restore(&restored_backups, &removed_destinations);
-                    return Err(format!("backup is missing: {}", backup.display()));
+    let restore_result = (|| -> Result<(), String> {
+        for entry in &entries {
+            if let Some(backup) = &entry.backup {
+                if !backup.exists() {
+                    if state == "installed" {
+                        return Err(format!("backup is missing: {}", backup.display()));
+                    }
+                    // A prepared manifest with no backup means this destination
+                    // was never committed, so its original file stays in place.
+                    continue;
                 }
-                // A prepared manifest with no backup means this destination
-                // was never committed, so its original file stays in place.
-                continue;
+            }
+            if entry.destination.exists() {
+                let removed = removed_path(&entry.destination, stamp);
+                if removed.exists() {
+                    return Err(format!(
+                        "restore side path already exists: {}",
+                        removed.display()
+                    ));
+                }
+                fs::rename(&entry.destination, &removed).map_err(|err| {
+                    format!(
+                        "move installed shim {} to {}: {err}",
+                        entry.destination.display(),
+                        removed.display()
+                    )
+                })?;
+                removed_destinations.push((entry.destination.clone(), removed));
+            }
+            if let Some(backup) = &entry.backup {
+                fs::rename(backup, &entry.destination).map_err(|err| {
+                    format!(
+                        "restore {} to {}: {err}",
+                        backup.display(),
+                        entry.destination.display()
+                    )
+                })?;
+                restored_backups.push((entry.destination.clone(), backup.clone()));
             }
         }
-        if entry.destination.exists() {
-            let removed = removed_path(&entry.destination, stamp);
-            if removed.exists() {
-                rollback_restore(&restored_backups, &removed_destinations);
-                return Err(format!(
-                    "restore side path already exists: {}",
-                    removed.display()
-                ));
-            }
-            if let Err(err) = fs::rename(&entry.destination, &removed) {
-                rollback_restore(&restored_backups, &removed_destinations);
-                return Err(format!(
-                    "move installed shim {} to {}: {err}",
-                    entry.destination.display(),
-                    removed.display()
-                ));
-            }
-            removed_destinations.push((entry.destination.clone(), removed));
-        }
-        if let Some(backup) = &entry.backup {
-            if let Err(err) = fs::rename(backup, &entry.destination) {
-                rollback_restore(&restored_backups, &removed_destinations);
-                return Err(format!(
-                    "restore {} to {}: {err}",
-                    backup.display(),
-                    entry.destination.display()
-                ));
-            }
-            restored_backups.push((entry.destination.clone(), backup.clone()));
-        }
+        Ok(())
+    })();
+    if let Err(err) = restore_result {
+        rollback_restore(&restored_backups, &removed_destinations);
+        return Err(err);
     }
+
     for (_, removed) in removed_destinations {
         if removed.exists() {
             fs::remove_file(&removed)
@@ -288,7 +289,6 @@ pub fn manifest_path(prefix: &Path) -> PathBuf {
     prefix.join("lib").join(MANIFEST_FILE_NAME)
 }
 
-/// Where a manifest is written before it is renamed into place.
 fn temporary_manifest_path(manifest: &Path) -> PathBuf {
     manifest.with_extension("tsv.tmp")
 }

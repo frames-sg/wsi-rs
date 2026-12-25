@@ -12,12 +12,9 @@
 [Project website](https://frames-sg.com/whole-slide-imaging-rust/) ·
 [API documentation](https://docs.rs/wsi-rs)
 
-wsi-rs reads whole-slide images: microscope slide scans stored as tiled, multi-resolution pyramids
-in scanner-specific file formats. Ask for a rectangle of pixels at a zoom level, and wsi-rs finds
-the tiles that cover it, decodes them and stitches them together, with the same API for every
-format. It does the job of [OpenSlide](https://openslide.org/), and its
-[OpenSlide-compatible C library](wsi-rs-openslide-shim/README.md) lets OpenSlide programs use it
-without code changes.
+Read any rectangle from a whole-slide image at any pyramid level.
+`wsi-rs` finds, decodes, and stitches the tiles. Existing OpenSlide programs
+can use the [C shim](wsi-rs-openslide-shim/README.md).
 
 ```sh
 cargo add wsi-rs
@@ -60,39 +57,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- `Slide`: opens a file and reads it. `read_region_rgba` returns any rectangle on any level as an
-  `image::RgbaImage`; `read_tile` and `read_tiles` return tiles as the file stores them;
-  `read_display_tile` returns tiles on a regular grid of a size you choose; `read_associated`
-  returns an associated image by name.
-- `Dataset` (`slide.dataset()`): scenes, each with a series whose levels form the pyramid. Level 0
-  is full resolution, and each level's `downsample` says how much smaller it is. Also associated
-  images (`label`, `macro`, `thumbnail`), ICC profiles as stored (wsi-rs does not apply them) and
-  properties. Common properties use OpenSlide's names (`openslide.mpp-x`); vendor values keep a
-  vendor prefix (`aperio.AppMag`).
-- `RegionRequest`, `TileRequest`: what to read, from checked builders.
-- `SlideOpenOptions`: cache sizes (`CacheConfig`), resource limits (`SlideLimits`), decode options
-  and `.svcache` lookup, passed to `Slide::open_with_options`.
-- `read_raw_compressed_tile`, `tile_location`, `level_tile_locations`: a tile's encoded bytes and
-  where they are stored, without decoding. See [Encoded Tiles](#encoded-tiles).
-- `WsiError`: every failure. A read never returns black or partial pixels in place of an error.
+| Task | API |
+| --- | --- |
+| Read a rectangle as `image::RgbaImage` | `read_region_rgba` |
+| Read native tiles or a custom display grid | `read_tile`, `read_tiles`, `read_display_tile` |
+| Read a label, macro image, or thumbnail | `read_associated` |
+| Inspect scenes, series, levels, and metadata | `slide.dataset()` |
+| Locate or extract compressed bytes | [Encoded Tiles](#encoded-tiles) |
+
+Level 0 is full resolution. Each level's `downsample` gives its scale.
+Common properties use OpenSlide names such as `openslide.mpp-x`. Vendor
+properties keep their prefix, such as `aperio.AppMag`. ICC profiles are
+available as stored. The reader does not apply them.
+
+Use the `RegionRequest` and `TileRequest` builders to check requests. Pass
+`SlideOpenOptions` to `Slide::open_with_options` for cache sizes, limits,
+decoding options, and `.svcache` lookup. Failed reads return `WsiError`.
 
 ## Why wsi-rs
 
-- **Memory-safe.** The library denies `unsafe` code except in one module that calls Apple's Metal
-  API. JPEG, JPEG 2000 and JPEG XR are decoded by Rust codecs
-  ([J2K](https://frames-sg.com/j2k/rust-jpeg2000-codec/) and
-  [JXR](https://frames-sg.com/rust-jpeg-xr-codec/)), not libjpeg or OpenJPEG. Deflate and Zstd tiles
-  go through zlib and zstd.
-- **Bounded on bad files.** Every size, count and offset read from a file is checked before use, and
-  memory is capped, so a corrupt or malicious file gets an error rather than a crash or a runaway
-  allocation. The parsers are fuzzed. Report any file that gets past these checks as described in
-  [SECURITY.md](SECURITY.md). JPEG tiles decode as libjpeg-turbo reads them: stray bytes before EOI,
-  an ambiguous Adobe color transform or a progressive file missing its last scans decode, with a
-  logged warning; truncated or corrupt image data is an error.
-- **Checked against OpenSlide.** CI compares pixels with OpenSlide on a public corpus of real
-  slides, and region interpolation uses OpenSlide's arithmetic.
-- **GPU output.** With the `metal` or `cuda` feature, JPEG 2000 and HTJ2K tiles decode straight into
-  GPU memory for renderers, encoders and models that use them there.
+- Region interpolation follows OpenSlide arithmetic. CI compares pixels on
+  a public slide corpus.
+- [J2K](https://frames-sg.com/j2k/rust-jpeg2000-codec/) and
+  [JXR](https://frames-sg.com/rust-jpeg-xr-codec/) decode JPEG, JPEG 2000,
+  and JPEG XR in Rust. Deflate and Zstd use zlib and zstd. The library
+  confines `unsafe` to its Metal interface.
+- Parsers check sizes, counts, and offsets and enforce memory limits.
+  JPEG decoding logs warnings for stray bytes before EOI, ambiguous Adobe
+  color transforms, and missing final progressive scans. Truncated or
+  corrupt image data returns an error.
+- Optional [Metal and CUDA reads](#feature-flags) keep JPEG 2000 and HTJ2K tiles on the GPU.
 
 ## Supported Formats
 
@@ -144,19 +138,17 @@ range, such as `DisplayWindow::new(0.0, 4095.0)?` for 12-bit data.
 
 ## Encoded Tiles
 
-`read_raw_compressed_tile` returns a tile's encoded bytes without decoding its pixels, as a stream a
-standard decoder reads on its own: TIFF `JPEGTables` are merged into each JPEG, and NDPI tiles get a
-JPEG header. A tile cut from a larger stored JPEG is cropped losslessly in the coefficient domain,
-as `jpegtran -crop` does, and `RawCompressedTile::tile_region` locates the tile when the crop starts
-at the previous MCU boundary or when the whole stored image is returned instead. Tiles of lossless
-codecs that cannot be returned as stored come back as exact uncompressed samples.
+`read_raw_compressed_tile` returns a standalone stream. It merges TIFF
+`JPEGTables` into JPEG tiles and supplies an NDPI JPEG header. For a tile
+inside a larger JPEG, it crops coefficients losslessly. Use
+[`RawCompressedTile::tile_region`](https://docs.rs/wsi-rs/latest/wsi_rs/struct.RawCompressedTile.html)
+to locate the tile if the crop starts at the preceding MCU boundary or the
+reader returns the full image. Lossless tiles that cannot be extracted
+as stored return exact uncompressed samples.
 
-`tile_location` and `level_tile_locations` report where each tile's encoded bytes are stored: the
-file, byte ranges, framing and codec parameters, or that the tile is `Absent` or `NotAddressable`.
-`EncodedUnit::assemble` turns the bytes at those ranges into a standalone stream. See the
-[`TileLocation`](https://docs.rs/wsi-rs/latest/wsi_rs/enum.TileLocation.html) and
-[`RawCompressedTile`](https://docs.rs/wsi-rs/latest/wsi_rs/struct.RawCompressedTile.html) docs for
-every case, and run the example that rebuilds tiles from their byte ranges:
+`tile_location` and `level_tile_locations` return the file, byte ranges,
+framing, and codec parameters, or an [`Absent` or `NotAddressable` result](https://docs.rs/wsi-rs/latest/wsi_rs/enum.TileLocation.html).
+Use `EncodedUnit::assemble` to rebuild the stream from those ranges.
 
 ```sh
 cargo run --example tile_locations -- <slide>
@@ -164,12 +156,12 @@ cargo run --example tile_locations -- <slide>
 
 ## Memory
 
-Each slide caches decoded tiles in 128 MiB by default: 64 MiB for decoded tiles, 32 MiB for display
-tiles and 32 MiB for format-specific data. `SlideOpenOptions::with_cache_config` sets the tile and
-display sizes; when the tile size is set, format caches get half of it.
+The default cache budget per slide is 128 MiB. Decoded tiles get 64 MiB,
+display tiles 32 MiB, and format data 32 MiB. Set tile and display budgets
+with `SlideOpenOptions::with_cache_config`. Format caches get half the
+tile budget.
 
-Every slide also has hard limits that protect against bad files. Change them with
-`SlideOpenOptions::with_limits`.
+Use `SlideOpenOptions::with_limits` to change the following hard limits.
 
 | Limit                                     | Default                             |
 | ----------------------------------------- | ----------------------------------- |
@@ -197,29 +189,28 @@ per-operation limit.
 - `route-telemetry`: export decode-route counters for benchmarks.
 - `fuzzing`, `parity-openslide`, `parity-metal`: fuzzing entry points and parity tests.
 
-GPU features add GPU-resident reads; they don't change the normal read methods, which decode on the
-CPU in every build. For slide tiles, the multithreaded CPU decoder is faster than a GPU once the
-GPU's output is copied back ([measurements](docs/architecture.md#gpu-decoding)). GPU reads return an
-error for anything they can't decode, never falling back to the CPU: Metal needs unsigned 8-bit RGB,
-and CUDA rejects YCbCr tiles. `download_cpu()` copies a GPU tile to CPU memory.
+Ordinary reads use the CPU even in GPU builds. `DecodeAcceleration::CpuOnly`
+guarantees that behavior across releases. The default `Auto` policy can
+change as measurements improve.
 
-`DecodeAcceleration::CpuOnly` guarantees CPU decoding for normal reads in later releases too. The
-default, `DecodeAcceleration::Auto`, also decodes on the CPU today, but a later minor release may
-move a codec to the GPU where measurements show a win.
+Explicit GPU reads return an error on unsupported input. Metal requires
+unsigned 8-bit RGB and CUDA rejects YCbCr. `download_cpu()` copies a GPU
+tile to host memory. [CPU and Metal timings](docs/testing.md#gpu-decoding-measurements)
+include that transfer and show how batch size and CPU thread count affect the comparison.
 
 ## Pre-decoded Cache Files
 
-Decoding JPEG and JPEG 2000 is most of the work of reading a slide. A `.svcache` file stores every
-level of every plane of a slide (each Z plane, channel and time point) already decoded and
-compressed with zstd, plus the associated images and their display metadata, so reads skip that
-decoding while retaining ICC profiles and channel wavelengths. Build one next to the slide:
+Build a `.svcache` beside the slide to skip repeated JPEG and JPEG 2000
+decoding. It stores zstd-compressed samples for every level, Z plane,
+channel, and time point, plus associated images, ICC profiles, and
+channel wavelengths.
 
 ```sh
 cargo run --release --bin svcache -- build sample.svs
 ```
 
-This writes `sample.svs.svcache`. Open the slide with `SlideOpenOptions::with_svcache_policy` to use
-it:
+Open `sample.svs` with `SlideOpenOptions::with_svcache_policy` to control
+how the reader uses `sample.svs.svcache`.
 
 | Policy                         | Behavior                                                            |
 | ------------------------------ | ------------------------------------------------------------------- |
@@ -227,12 +218,14 @@ it:
 | `SvcachePolicy::PreferFresh`   | Use a cache file that matches the slide; otherwise read the slide.  |
 | `SvcachePolicy::RequireFresh`  | Use a cache file that matches the slide; otherwise return an error. |
 
-wsi-rs looks for the cache file next to the slide and in `~/.cache/wsi-rs/svcache/`. Checking that a
-cache file matches its slide hashes the entry file and every companion file of a multi-file slide
-with SHA-256, which takes a while for large slides. A single-plane schema 4 cache still opens
-directly as a saved snapshot. Automatic selection also requires evidence that the source is fresh,
-which schema 4 provides only for single-file slides. Schema 5 caches made before display metadata
-was retained are treated as stale when the source has ICC profiles or channel wavelengths.
+The reader searches beside the slide and in `~/.cache/wsi-rs/svcache/`.
+Freshness checks read the entire source and all companion files to compute
+SHA-256 digests. This can take time on large slides.
+
+- Schema 4 single-plane snapshots open directly. Automatic selection
+  requires a single-file source.
+- Schema 5 caches without display metadata are stale if the source has
+  an ICC profile or channel wavelengths.
 
 ## Logging
 

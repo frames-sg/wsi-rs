@@ -9,10 +9,12 @@ use crate::formats::tiff_family::error::{IfdId, TiffParseError};
 use crate::properties::Properties;
 
 use super::common::{
-    add_tiff_resolution_properties, averaged_downsample, checked_tile_grid, tiled_ifd_descriptor,
-    ResolutionStyle, SingleSceneTiffLayout, TiledIfdDescriptor as TiledIfd,
+    add_tiff_resolution_properties, averaged_downsample, checked_tile_grid, ResolutionStyle,
+    SingleSceneTiffLayout, TiledIfdDescriptor as TiledIfd,
 };
-use super::ifd::{insert_stripped_associated, is_tiled, supported_compression};
+use super::ifd::{
+    insert_stripped_associated, is_tiled, supported_compression, tiled_ifd_descriptor,
+};
 use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
 
 const ARGOS_METADATA_TAG: u16 = 65_000;
@@ -79,9 +81,8 @@ impl TiffLayoutInterpreter for ArgosInterpreter {
         }
         validate_stack_geometry(&stacks)?;
 
-        // Public Z=0 and the OpenSlide ABI both select the middle physical
-        // stack, so their shared level layout and occupied bounds must be
-        // derived from that same stack.
+        // Public Z=0 and the OpenSlide ABI both use the middle physical stack, so the
+        // level layout and occupied bounds must come from it.
         let middle_stack = (metadata.z_planes as usize - 1) / 2;
         let representative = &stacks[middle_stack];
         let base_dims = (representative[0].width, representative[0].height);
@@ -125,10 +126,7 @@ impl TiffLayoutInterpreter for ArgosInterpreter {
         }
 
         let (associated_images, associated_sources) = associated_images(container)?;
-        let lowest_ifd = stacks[middle_stack]
-            .last()
-            .ok_or_else(|| TiffParseError::Structure("ARGOS pyramid has no levels".into()))?
-            .ifd_id;
+        let lowest_ifd = representative.last().unwrap().ifd_id;
         let mut properties = metadata.properties;
         add_tiff_resolution_properties(
             container,
@@ -268,14 +266,7 @@ fn group_z_stacks(tiled: &[TiledIfd]) -> Vec<Vec<TiledIfd>> {
 }
 
 fn validate_stack_geometry(stacks: &[Vec<TiledIfd>]) -> Result<(), TiffParseError> {
-    let Some(reference) = stacks.first() else {
-        return Err(TiffParseError::Structure("ARGOS has no Z stacks".into()));
-    };
-    if reference.is_empty() {
-        return Err(TiffParseError::Structure(
-            "ARGOS Z stack has no levels".into(),
-        ));
-    }
+    let reference = &stacks[0];
     for (z, stack) in stacks.iter().enumerate() {
         if stack.len() != reference.len() {
             return Err(TiffParseError::Structure(format!(
@@ -330,20 +321,14 @@ fn sparse_level(
         }
         let row = index as u64 / tiles_across;
         let col = index as u64 % tiles_across;
-        let right = col
-            .checked_add(1)
-            .ok_or_else(|| TiffParseError::Structure("ARGOS occupied tile X overflow".into()))?;
-        let bottom = row
-            .checked_add(1)
-            .ok_or_else(|| TiffParseError::Structure("ARGOS occupied tile Y overflow".into()))?;
         occupied_tile_bounds = Some(match occupied_tile_bounds {
-            Some((left, top, previous_right, previous_bottom)) => (
+            Some((left, top, right, bottom)) => (
                 left.min(col),
                 top.min(row),
-                previous_right.max(right),
-                previous_bottom.max(bottom),
+                right.max(col + 1),
+                bottom.max(row + 1),
             ),
-            None => (col, row, right, bottom),
+            None => (col, row, col + 1, row + 1),
         });
         tiles.insert(
             (col as i64, row as i64),
@@ -356,40 +341,20 @@ fn sparse_level(
         );
     }
 
-    let occupied_bounds = occupied_tile_bounds
-        .map(
-            |(left, top, right, bottom)| -> Result<OccupiedBounds, TiffParseError> {
-                let x = left
-                    .checked_mul(u64::from(ifd.tile_width))
-                    .ok_or_else(|| TiffParseError::Structure("ARGOS occupied X overflow".into()))?;
-                let y = top
-                    .checked_mul(u64::from(ifd.tile_height))
-                    .ok_or_else(|| TiffParseError::Structure("ARGOS occupied Y overflow".into()))?;
-                let right = right
-                    .checked_mul(u64::from(ifd.tile_width))
-                    .ok_or_else(|| {
-                        TiffParseError::Structure("ARGOS occupied width overflow".into())
-                    })?
-                    .min(ifd.width);
-                let bottom = bottom
-                    .checked_mul(u64::from(ifd.tile_height))
-                    .ok_or_else(|| {
-                        TiffParseError::Structure("ARGOS occupied height overflow".into())
-                    })?
-                    .min(ifd.height);
-                Ok(OccupiedBounds {
-                    x,
-                    y,
-                    width: right.checked_sub(x).ok_or_else(|| {
-                        TiffParseError::Structure("ARGOS occupied width underflow".into())
-                    })?,
-                    height: bottom.checked_sub(y).ok_or_else(|| {
-                        TiffParseError::Structure("ARGOS occupied height underflow".into())
-                    })?,
-                })
-            },
-        )
-        .transpose()?;
+    // checked_tile_grid caps the tile count, so these products fit u64 and every
+    // occupied tile starts inside the image.
+    let occupied_bounds = occupied_tile_bounds.map(|(left, top, right, bottom)| {
+        let x = left * u64::from(ifd.tile_width);
+        let y = top * u64::from(ifd.tile_height);
+        let right = (right * u64::from(ifd.tile_width)).min(ifd.width);
+        let bottom = (bottom * u64::from(ifd.tile_height)).min(ifd.height);
+        OccupiedBounds {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        }
+    });
 
     Ok(SparseLevel {
         level: Level {

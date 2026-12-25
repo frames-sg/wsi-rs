@@ -1,5 +1,5 @@
 use super::storage::{
-    cache_planes_are_addressable, dataset_from_metadata, read_svcache_with_budget_and_identity,
+    cache_planes_are_addressable, dataset_from_metadata, read_svcache_with_budget,
 };
 use super::*;
 
@@ -13,7 +13,7 @@ impl FormatProbe for SvcacheBackend {
         if &magic == MAGIC {
             return Ok(ProbeResult::detected("svcache", ProbeConfidence::Definite));
         }
-        // Preserve the existing externally observable negative confidence.
+        // Negative confidence is externally observable, so keep it `Definite`.
         Ok(ProbeResult {
             detected: false,
             vendor: "svcache".into(),
@@ -24,13 +24,6 @@ impl FormatProbe for SvcacheBackend {
 
 impl ConfiguredFormatProbe for SvcacheBackend {}
 
-impl DatasetReader for SvcacheBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
-        Ok(reader)
-    }
-}
-
 impl ConfiguredDatasetReader for SvcacheBackend {
     fn open_with_config(
         &self,
@@ -38,13 +31,15 @@ impl ConfiguredDatasetReader for SvcacheBackend {
         config: BackendOpenConfig,
     ) -> Result<Box<dyn ManagedSlideReader>, WsiError> {
         let budget = OpenBudget::new(config.limits);
-        let (file, payload_start, metadata) = read_svcache_with_budget_and_identity(path, &budget)?;
+        let (file, payload_start, metadata, metadata_bytes) =
+            read_svcache_with_budget(path, &budget)?;
         if !cache_planes_are_addressable(&metadata) {
             return Err(WsiError::UnsupportedFormat(
                 "svcache schema 4 has no plane index for this multi-plane slide".into(),
             ));
         }
-        let dataset = dataset_from_metadata(path, &metadata);
+        let dataset =
+            dataset_from_metadata(path, &metadata, Sha256::digest(&metadata_bytes).into());
         let associated_index_bytes = entry_bytes::<(String, usize)>(metadata.associated.len());
         budget.retain_index(associated_index_bytes)?;
         let mut associated_index = reserved_map(

@@ -9,7 +9,6 @@ pub(in crate::core::registry::composition) fn blit_fractional_saturating_u8(
 ) {
     let tile_width = i64::from(tile.width);
     let tile_height = i64::from(tile.height);
-    let pixman_float_sampling = hit.cairo_fixed_dest.is_some();
     let raster_dest = hit
         .cairo_fixed_dest
         .unwrap_or((hit.dest_x_f64, hit.dest_y_f64));
@@ -26,7 +25,7 @@ pub(in crate::core::registry::composition) fn blit_fractional_saturating_u8(
 
     for out_y in start_y..end_y {
         for out_x in start_x..end_x {
-            let sample = bilinear_sample(out_x, out_y, raster_dest, pixman_float_sampling);
+            let sample = bilinear_sample(out_x, out_y, raster_dest);
             let BilinearSample {
                 x0,
                 x1,
@@ -45,19 +44,15 @@ pub(in crate::core::registry::composition) fn blit_fractional_saturating_u8(
             let a10 = if in_bounds(x1, y0) { a10 } else { 0.0 };
             let a01 = if in_bounds(x0, y1) { a01 } else { 0.0 };
             let a11 = if in_bounds(x1, y1) { a11 } else { 0.0 };
-            let source_alpha = if pixman_float_sampling {
-                pixman_bilinear_interpolate(
-                    [
-                        in_bounds(x0, y0) as u8 as f32,
-                        in_bounds(x1, y0) as u8 as f32,
-                        in_bounds(x0, y1) as u8 as f32,
-                        in_bounds(x1, y1) as u8 as f32,
-                    ],
-                    [a00, a10, a01, a11],
-                )
-            } else {
-                a00 + a10 + a01 + a11
-            };
+            let source_alpha = pixman_bilinear_interpolate(
+                [
+                    in_bounds(x0, y0) as u8 as f32,
+                    in_bounds(x1, y0) as u8 as f32,
+                    in_bounds(x0, y1) as u8 as f32,
+                    in_bounds(x1, y1) as u8 as f32,
+                ],
+                [a00, a10, a01, a11],
+            );
             if source_alpha <= 0.0 {
                 continue;
             }
@@ -74,66 +69,24 @@ pub(in crate::core::registry::composition) fn blit_fractional_saturating_u8(
             if dest_alpha >= 1.0 {
                 continue;
             }
-            // OpenSlide paints irregular tilemaps with Cairo's SATURATE
-            // operator: source coverage may fill only the destination's
-            // remaining alpha instead of replacing pixels already painted by
-            // an earlier tile. Regular/integral blits never enter this path.
             let source_factor = ((1.0 - dest_alpha) / source_alpha).min(1.0);
-            let out_alpha = if pixman_float_sampling {
-                source_alpha.mul_add(source_factor, dest_alpha)
-            } else {
-                source_alpha * source_factor + dest_alpha
-            }
-            .min(1.0);
+            let out_alpha = source_alpha.mul_add(source_factor, dest_alpha).min(1.0);
 
             for channel in 0..shape.channels {
-                let source_premult = if pixman_float_sampling {
-                    let samples = [p00, p10, p01, p11];
-                    pixman_bilinear_interpolate(
-                        samples.map(|index| {
-                            index
-                                .map(|index| unorm8_to_float(tile_data[index + channel], true))
-                                .unwrap_or(0.0)
-                        }),
-                        [a00, a10, a01, a11],
-                    )
-                } else {
-                    p00.map(|index| unorm8_to_float(tile_data[index + channel], false) * a00)
-                        .unwrap_or(0.0)
-                        + p10
-                            .map(|index| unorm8_to_float(tile_data[index + channel], false) * a10)
+                let samples = [p00, p10, p01, p11];
+                let source_premult = pixman_bilinear_interpolate(
+                    samples.map(|index| {
+                        index
+                            .map(|index| unorm8_to_float(tile_data[index + channel]))
                             .unwrap_or(0.0)
-                        + p01
-                            .map(|index| unorm8_to_float(tile_data[index + channel], false) * a01)
-                            .unwrap_or(0.0)
-                        + p11
-                            .map(|index| unorm8_to_float(tile_data[index + channel], false) * a11)
-                            .unwrap_or(0.0)
-                };
-                let dest_premult = if pixman_float_sampling {
-                    unorm8_to_float(out[dest_offset + channel], true)
-                } else {
-                    (out[dest_offset + channel] as f32 / 255.0) * dest_alpha
-                };
-                let out_premult = if pixman_float_sampling {
-                    source_premult.mul_add(source_factor, dest_premult)
-                } else {
-                    source_premult * source_factor + dest_premult
-                };
-                let value = if pixman_float_sampling {
-                    out_premult
-                } else if out_alpha > 0.0 {
-                    out_premult / out_alpha
-                } else {
-                    0.0
-                };
-                out[dest_offset + channel] = contract_pixman_unorm8(value);
+                    }),
+                    [a00, a10, a01, a11],
+                );
+                let dest_premult = unorm8_to_float(out[dest_offset + channel]);
+                let out_premult = source_premult.mul_add(source_factor, dest_premult);
+                out[dest_offset + channel] = contract_pixman_unorm8(out_premult);
             }
-            alpha[alpha_offset] = if pixman_float_sampling {
-                unorm8_to_float(contract_pixman_unorm8(out_alpha), true)
-            } else {
-                out_alpha
-            };
+            alpha[alpha_offset] = unorm8_to_float(contract_pixman_unorm8(out_alpha));
         }
     }
 }
@@ -150,28 +103,15 @@ struct BilinearSample {
     a11: f32,
 }
 
-fn bilinear_sample(
-    out_x: usize,
-    out_y: usize,
-    dest: (f64, f64),
-    pixman_float_sampling: bool,
-) -> BilinearSample {
+fn bilinear_sample(out_x: usize, out_y: usize, dest: (f64, f64)) -> BilinearSample {
     let src_x = out_x as f64 - dest.0;
     let src_y = out_y as f64 - dest.1;
     let x0 = src_x.floor() as i64;
     let y0 = src_y.floor() as i64;
     let wx1 = (src_x - x0 as f64) as f32;
     let wy1 = (src_y - y0 as f64) as f32;
-    let wx0 = if pixman_float_sampling {
-        1.0_f32 - wx1
-    } else {
-        (1.0 - (src_x - x0 as f64)) as f32
-    };
-    let wy0 = if pixman_float_sampling {
-        1.0_f32 - wy1
-    } else {
-        (1.0 - (src_y - y0 as f64)) as f32
-    };
+    let wx0 = 1.0_f32 - wx1;
+    let wy0 = 1.0_f32 - wy1;
     BilinearSample {
         x0,
         x1: x0 + 1,

@@ -1,16 +1,12 @@
 use super::*;
 
-// ── Probe traits ───────────────────────────────────────────────────
-
 /// Detects whether a file is a given format. Fast, no full parse.
 pub trait FormatProbe: Send + Sync {
     fn probe(&self, path: &Path) -> Result<ProbeResult, WsiError>;
 }
 
-/// Internal probe extension for formats whose validation constructs the slide.
-///
-/// It keeps probing and opening on the same caller-supplied cache policy so a
-/// successful probe can be reused without first constructing default caches.
+/// Lets a probe that constructs the slide use the open's configuration, so the
+/// following open can reuse the result.
 pub(crate) trait ConfiguredFormatProbe: FormatProbe {
     fn probe_with_config(
         &self,
@@ -65,15 +61,19 @@ pub trait DatasetReader: Send + Sync {
     fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError>;
 }
 
-pub(crate) trait ConfiguredDatasetReader: DatasetReader {
+pub(crate) trait ConfiguredDatasetReader: Send + Sync {
     fn open_with_config(
         &self,
         path: &Path,
         config: BackendOpenConfig,
     ) -> Result<Box<dyn ManagedSlideReader>, WsiError>;
-}
 
-// ── Read interface ─────────────────────────────────────────────────
+    #[cfg(test)]
+    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
+        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
+        Ok(reader)
+    }
+}
 
 pub struct SlideReadContext<'a> {
     tile_cache: Option<&'a TileCache>,
@@ -300,11 +300,8 @@ pub trait SlideReader: Send + Sync {
     }
 }
 
-/// Internal resource-accounting boundary around public and built-in readers.
-///
-/// Public registry readers cannot provide parse/decode planning metadata, so
-/// they are wrapped by [`ConservativeManagedReader`] and admitted using the
-/// configured encoded-unit ceiling.
+/// Reader with admission bounds. Public registry readers cannot provide bounds,
+/// so [`ConservativeManagedReader`] applies the configured encoded-unit ceiling.
 pub(crate) trait ManagedSlideReader: SlideReader {
     /// Complete already decoded output without entering a decoder worker. A
     /// declined fast path retains ordinary source execution and admission.
@@ -350,10 +347,9 @@ pub(crate) trait ManagedSlideReader: SlideReader {
         }
     }
 
-    /// Loads whatever index lets [`Self::tile_encoded_upper_bound`] report
-    /// the stored size of each of `reqs`, before a region read sizes its
-    /// batches. Requests the read will reject are skipped. Readers whose
-    /// bounds need no index keep the default.
+    /// Loads any index [`Self::tile_encoded_upper_bound`] needs to report stored
+    /// sizes before a region read sizes its batches. Implementations skip requests
+    /// that the read will reject.
     fn prepare_tile_encoded_bounds(
         &self,
         _reqs: &[TileRequest],
@@ -363,10 +359,8 @@ pub(crate) trait ManagedSlideReader: SlideReader {
     }
 
     fn tile_encoded_upper_bound(&self, req: &TileRequest) -> Result<u64, WsiError>;
-    /// Transient bytes a raw compressed read of `req` reserves, and the most
-    /// it may return. Readers whose raw reads crop stored JPEGs losslessly
-    /// raise it to the crop working set for those tiles only; the default
-    /// is the decode bound.
+    /// Bounds both the transient reservation and the returned size of a raw read.
+    /// Lossless JPEG croppers raise it to the crop working set for cropped tiles only.
     fn raw_tile_encoded_upper_bound(&self, req: &TileRequest) -> Result<u64, WsiError> {
         self.tile_encoded_upper_bound(req)
     }
@@ -376,10 +370,8 @@ pub(crate) trait ManagedSlideReader: SlideReader {
     fn region_fastpath_encoded_upper_bound(&self, req: &RegionRequest) -> Result<u64, WsiError>;
 }
 
-/// Expands to the [`SlideReader`] methods a wrapper forwards unchanged to
-/// `self.$inner`. Wrapping readers invoke it inside their `impl SlideReader`
-/// and write only the methods whose behaviour differs, so a new pure
-/// forwarder is added here once rather than to every wrapper.
+/// Forwards unchanged [`SlideReader`] methods to `self.$inner`. Add new pure
+/// forwarders here so every wrapper gets them.
 macro_rules! forward_slide_reader_methods {
     ($inner:ident) => {
         fn dataset(&self) -> &$crate::core::types::Dataset {

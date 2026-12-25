@@ -58,12 +58,6 @@ impl ConfiguredFormatProbe for CacheConfigRecordingBackend {
     }
 }
 
-impl DatasetReader for CacheConfigRecordingBackend {
-    fn open(&self, _path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        Ok(Box::new(MockSource::new()))
-    }
-}
-
 impl ConfiguredDatasetReader for CacheConfigRecordingBackend {
     fn open_with_config(
         &self,
@@ -128,12 +122,6 @@ fn slide_open_options_passes_cache_config_to_the_selected_reader() {
     assert_eq!(observed_metadata_value_bytes.load(Ordering::SeqCst), 1_234);
 }
 
-// Mock SlideReader for testing -- returns solid-color tiles based on (col, row).
-// Grid: 2 cols x 2 rows of 256x256 tiles = 512x512 level.
-//   (0,0) -> red   (255,0,0)
-//   (1,0) -> green (0,255,0)
-//   (0,1) -> blue  (0,0,255)
-//   (1,1) -> white (255,255,255)
 #[test]
 fn format_registry_empty_returns_unsupported() {
     let reg = FormatRegistry::new();
@@ -143,12 +131,29 @@ fn format_registry_empty_returns_unsupported() {
 
 #[test]
 fn probe_confidence_definite_beats_likely() {
-    // Definite should beat Likely, via ProbeConfidence ordering
-    assert!(matches!(
-        ProbeConfidence::Definite,
-        ProbeConfidence::Definite
-    ));
-    assert!(matches!(ProbeConfidence::Likely, ProbeConfidence::Likely));
+    struct VendorProbe {
+        vendor: &'static str,
+        confidence: ProbeConfidence,
+    }
+    impl FormatProbe for VendorProbe {
+        fn probe(&self, _path: &Path) -> Result<ProbeResult, WsiError> {
+            Ok(ProbeResult::detected(self.vendor, self.confidence))
+        }
+    }
+
+    let mut registry = FormatRegistry::new();
+    for (vendor, confidence, expected) in [
+        ("first-likely", ProbeConfidence::Likely, "first-likely"),
+        ("second-likely", ProbeConfidence::Likely, "first-likely"),
+        ("definite", ProbeConfidence::Definite, "definite"),
+    ] {
+        registry.register(VendorProbe { vendor, confidence }, MockReader);
+        let detected = registry
+            .detect_vendor(Path::new("/ranked.slide"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(detected.vendor, expected, "after registering {vendor}");
+    }
 }
 
 #[test]

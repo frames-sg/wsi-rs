@@ -2,6 +2,8 @@
 use std::path::Path;
 use wsi_rs::{CpuTileData, LevelIdx, RegionRequest, SceneId, SeriesId, Slide};
 
+mod support;
+
 fn sample(x: u32, y: u32, c: u32) -> u16 {
     ((x * 251 + y * 37 + c * 997) % 4096) as u16
 }
@@ -104,8 +106,8 @@ fn vmu_matches_openslide_geometry_metadata_and_rgb12_rendering() {
     let reference = wsi_rs_test_support::openslide::OpenSlide::open(&path).unwrap();
     let slide = Slide::open(&path).unwrap();
     let series = &slide.dataset().scenes[0].series[0];
-    assert_eq!(reference.level_count(), 2);
     let reference_levels = reference.levels().unwrap();
+    assert_eq!(reference_levels.len(), 2);
     for (actual, expected) in series.levels.iter().zip(&reference_levels) {
         assert_eq!(actual.downsample, expected.downsample);
     }
@@ -123,9 +125,10 @@ fn vmu_matches_openslide_geometry_metadata_and_rgb12_rendering() {
         );
     }
     for (level, width, height) in [(0, 12, 131), (1, 6, 65)] {
+        let expected = reference_levels[level as usize];
         assert_eq!(
             series.levels[level as usize].dimensions,
-            reference.level_dimensions(level)
+            (expected.width, expected.height)
         );
         let req = RegionRequest::new(
             SceneId::new(0),
@@ -209,6 +212,38 @@ fn vmu_rejects_unsupported_pixel_contracts_and_ambiguous_base_images() {
         };
         std::fs::write(&path, original.replace(key, replacement)).unwrap();
         assert!(Slide::open(&path).is_err(), "{replacement}");
+    }
+}
+
+#[test]
+fn vmu_image_keys_accept_supported_forms_and_report_malformed_coordinates() {
+    let open_with_key = |key: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let ini = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, ini.replace("ImageFile(0,0,0)", key)).unwrap();
+        Slide::open(&path).map(drop)
+    };
+    for key in ["ImageFile", "ImageFile(0,0)", "ImageFile( 0, 0, 0 )"] {
+        open_with_key(key).unwrap_or_else(|error| panic!("{key}: {error}"));
+    }
+    for (key, expected) in [
+        ("ImageFile0,0", "invalid VMU ImageFile coordinates"),
+        (
+            "ImageFile(a,0,0)",
+            "invalid VMU ImageFile coordinate integer",
+        ),
+        (
+            "ImageFile(0)",
+            "VMU ImageFile needs two or three coordinates",
+        ),
+        (
+            "ImageFile(0,0,0,0)",
+            "VMU ImageFile needs two or three coordinates",
+        ),
+    ] {
+        let error = open_with_key(key).unwrap_err().to_string();
+        assert!(error.ends_with(expected), "{key}: {error}");
     }
 }
 
@@ -328,16 +363,6 @@ fn stored_units(
     (stored, units)
 }
 
-fn assembled(unit: &wsi_rs::EncodedUnit) -> Vec<u8> {
-    let file = std::fs::read(unit.path()).unwrap();
-    unit.assemble(
-        unit.segments()
-            .iter()
-            .map(|range| &file[range.offset as usize..range.end().unwrap() as usize]),
-    )
-    .unwrap()
-}
-
 #[test]
 fn vmu_column_tiles_are_single_contiguous_bare_payloads() {
     let dir = tempfile::tempdir().unwrap();
@@ -371,7 +396,7 @@ fn vmu_column_tiles_are_single_contiguous_bare_payloads() {
             let raw = slide.read_raw_compressed_tile(&req).unwrap();
             assert_eq!(raw.compression(), wsi_rs::Compression::None);
             assert_eq!(raw.bits_allocated(), 16);
-            let stored_bytes = assembled(unit);
+            let stored_bytes = support::assemble_from_file(unit);
             let native: Vec<u8> = stored_bytes
                 .as_chunks::<2>()
                 .0
@@ -412,8 +437,7 @@ fn vmu_tiles_crossing_storage_columns_have_one_unit_per_column() {
     );
     assert!(units.iter().all(|unit| unit.segments().len() == 3));
 
-    // Interleave the units' rows to rebuild the tile from stored bytes.
-    let parts: Vec<_> = units.iter().map(assembled).collect();
+    let parts: Vec<_> = units.iter().map(support::assemble_from_file).collect();
     let mut tile = Vec::new();
     for row in 0..3 {
         for (unit, part) in units.iter().zip(&parts) {

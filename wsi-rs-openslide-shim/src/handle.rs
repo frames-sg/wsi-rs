@@ -103,8 +103,7 @@ impl OpenSlideHandle {
         if probe.vendor.is_empty() {
             return std::ptr::null();
         }
-        // The DICOM probe has parsed the series; this registry's open reuses
-        // that parse.
+        // This registry's open reuses the series the DICOM probe parsed.
         if probe.vendor == DICOM_VENDOR
             && !registry
                 .open(&path)
@@ -347,8 +346,7 @@ fn intern_detected_vendor(vendor: &str) -> *const c_char {
 const DICOM_VENDOR: &str = "dicom";
 
 /// OpenSlide's DICOM driver requires BitsAllocated 8, BitsStored 8 and HighBit 7.
-/// wsi-rs decodes 12-bit JPEG DICOM to U16, so any other sample type here is
-/// outside OpenSlide's contract.
+/// The Rust API also accepts wider samples as U16.
 fn has_openslide_dicom_samples(dataset: &Dataset) -> bool {
     dataset
         .scenes
@@ -367,8 +365,7 @@ fn require_openslide_dicom_samples(slide: Slide, path: &Path) -> Result<Slide, W
     {
         return Ok(slide);
     }
-    // Keep the rejection wsi-rs reported before it decoded 12-bit DICOM: only
-    // 12-bit JPEG (BitsAllocated 16) reaches this point.
+    // DICOM samples above 8 bits are stored in 16-bit words.
     Err(WsiError::InvalidSlide {
         path: path.to_path_buf(),
         message: "Attribute BitsAllocated value 16 != 8".into(),
@@ -391,12 +388,6 @@ fn build_properties(slide: &Slide, geometry: &OpenSlideGeometry) -> BTreeMap<Str
         .iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect::<BTreeMap<_, _>>();
-
-    if let Some(vendor) = vendor_for_slide(slide) {
-        properties
-            .entry("openslide.vendor".to_string())
-            .or_insert_with(|| vendor.to_string());
-    }
 
     if geometry.level_count() > 0 {
         properties.insert(
@@ -433,10 +424,8 @@ fn build_properties(slide: &Slide, geometry: &OpenSlideGeometry) -> BTreeMap<Str
         }
     }
 
-    if !dataset.icc_profiles.is_empty() {
-        if let Some(profile) = dataset.icc_profiles.get(&primary_icc_profile_key()) {
-            properties.insert("openslide.icc-size".to_string(), profile.len().to_string());
-        }
+    if let Some(profile) = dataset.icc_profiles.get(&primary_icc_profile_key()) {
+        properties.insert("openslide.icc-size".to_string(), profile.len().to_string());
     }
 
     properties
@@ -445,7 +434,7 @@ fn build_properties(slide: &Slide, geometry: &OpenSlideGeometry) -> BTreeMap<Str
         .collect()
 }
 
-/// The series OpenSlide callers see: the first series of the first scene.
+/// The series OpenSlide callers see.
 pub(crate) fn primary_series(dataset: &Dataset) -> Option<&Series> {
     dataset
         .scenes
@@ -455,17 +444,6 @@ pub(crate) fn primary_series(dataset: &Dataset) -> Option<&Series> {
 
 fn primary_icc_profile_key() -> IccProfileKey {
     IccProfileKey::new(SceneId::new(0), SeriesId::new(0))
-}
-
-fn vendor_for_slide(slide: &Slide) -> Option<&str> {
-    slide.dataset().properties.vendor().or_else(|| {
-        slide
-            .dataset()
-            .scenes
-            .first()
-            .map(|scene| scene.id.as_str())
-            .filter(|id| !id.is_empty())
-    })
 }
 
 fn tile_size(layout: &TileLayout) -> Option<(u32, u32)> {

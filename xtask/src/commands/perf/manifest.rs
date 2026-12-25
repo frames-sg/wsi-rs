@@ -16,7 +16,7 @@ pub(super) struct SlideSpec {
     pub(super) format: String,
     pub(super) benchmark_group: String,
     pub(super) manifest_sha256: Option<String>,
-    /// The corpus entry's parity tolerance; `None` for a slide outside the manifest.
+    /// `None` for a slide outside the manifest.
     pub(super) pixel_tolerance: Option<Tolerance>,
 }
 
@@ -42,13 +42,7 @@ pub(super) fn load_manifest() -> Result<ParityManifest, String> {
     let path = std::env::var_os(MANIFEST_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(default_manifest_path);
-    corpus::load_manifest(&path).map_err(|error| {
-        error.replacen(
-            "failed to read manifest",
-            "failed to read performance manifest",
-            1,
-        )
-    })
+    corpus::load_manifest(&path).map_err(|error| format!("performance manifest: {error}"))
 }
 
 pub(super) fn resolve_manifest_slides(
@@ -151,7 +145,7 @@ fn slide_spec(entry: &ManifestSlide, path: PathBuf) -> Result<SlideSpec, String>
     })
 }
 
-/// Performance manifests may omit a slide's SHA-256; a declared one must match.
+/// Performance manifests may omit a slide's SHA-256.
 fn validate_manifest_sha256(entry: &ManifestSlide, slide_path: &Path) -> Result<(), String> {
     if entry.sha256.is_empty() {
         return Ok(());

@@ -3,7 +3,7 @@ set -euo pipefail
 
 readonly BASELINE_VERSION="0.6.0"
 readonly BASELINE_SHA256="c43019e3c0786c1b9380c604d66155570d78bb9af539de62978ad2c22fe42e75"
-readonly USER_AGENT="wsi-rs-semver-check/0.9.2 (+https://github.com/frames-sg/wsi-rs)"
+readonly USER_AGENT="wsi-rs-semver-check/0.9.3 (+https://github.com/frames-sg/wsi-rs)"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/wsi-rs-semver.XXXXXX")"
@@ -47,22 +47,19 @@ build_rustdoc() {
   local root="$1"
   local profile="$2"
   local output="$3"
+  local rustdoc_args=(--lib --locked)
+
+  if [[ "$root" == "$repo_root" ]]; then
+    rustdoc_args+=(--package wsi-rs)
+  fi
+  if [[ "$profile" != "default" ]]; then
+    rustdoc_args+=(--features "$profile")
+  fi
 
   (
     cd "$root"
-    if [[ "$root" == "$repo_root" && "$profile" == "default" ]]; then
-      RUSTDOCFLAGS="-Z unstable-options --output-format json" \
-        cargo +nightly-2026-08-13 rustdoc --package wsi-rs --lib --locked
-    elif [[ "$root" == "$repo_root" ]]; then
-      RUSTDOCFLAGS="-Z unstable-options --output-format json" \
-        cargo +nightly-2026-08-13 rustdoc --package wsi-rs --lib --features "$profile" --locked
-    elif [[ "$profile" == "default" ]]; then
-      RUSTDOCFLAGS="-Z unstable-options --output-format json" \
-        cargo +nightly-2026-08-13 rustdoc --lib --locked
-    else
-      RUSTDOCFLAGS="-Z unstable-options --output-format json" \
-        cargo +nightly-2026-08-13 rustdoc --lib --features "$profile" --locked
-    fi
+    RUSTDOCFLAGS="-Z unstable-options --output-format json" \
+      cargo +nightly-2026-08-13 rustdoc "${rustdoc_args[@]}"
     cp target/doc/wsi_rs.json "$output"
   )
 }

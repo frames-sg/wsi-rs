@@ -1,7 +1,6 @@
 use crate::core::registry::{ManagedSlideReader, SlideReader};
 use crate::core::types::{CpuTile, TileCodecKind, TileRequest};
 use crate::error::WsiError;
-use std::sync::{Arc, OnceLock};
 
 /// Where reads that return tiles in CPU memory decode.
 ///
@@ -47,49 +46,10 @@ impl Default for DecodeExecutionOptions {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct DecodeRuntime {
-    options: DecodeExecutionOptions,
-}
-
-impl DecodeRuntime {
-    /// The process-wide runtime for `options`, one per acceleration policy.
-    pub(crate) fn arc_for_options(options: DecodeExecutionOptions) -> Arc<Self> {
-        static AUTO_RUNTIME: OnceLock<Arc<DecodeRuntime>> = OnceLock::new();
-        static CPU_ONLY_RUNTIME: OnceLock<Arc<DecodeRuntime>> = OnceLock::new();
-        let runtime = match options.acceleration {
-            DecodeAcceleration::Auto => &AUTO_RUNTIME,
-            DecodeAcceleration::CpuOnly => &CPU_ONLY_RUNTIME,
-        };
-        Arc::clone(runtime.get_or_init(|| Arc::new(Self::build(options))))
-    }
-
-    fn build(options: DecodeExecutionOptions) -> Self {
-        Self { options }
-    }
-
-    pub(crate) fn default_arc() -> Arc<Self> {
-        Self::arc_for_options(DecodeExecutionOptions::default())
-    }
-
-    pub(crate) fn install_codec_cpu<R: Send>(&self, operation: impl FnOnce() -> R + Send) -> R {
-        crate::core::batch::install_codec_cpu(operation)
-    }
-
-    pub(crate) fn cpu_worker_count(&self) -> usize {
-        crate::core::batch::cpu_worker_count()
-    }
-
-    pub(crate) fn options(&self) -> DecodeExecutionOptions {
-        self.options
-    }
-}
-
 /// Decodes CPU-returning tile reads on the CPU, running JPEG 2000 batches on
 /// the codec pool. Every [`DecodeAcceleration`] currently routes here.
 pub(crate) struct DecodeRuntimeReader {
     inner: Box<dyn ManagedSlideReader>,
-    runtime: Arc<DecodeRuntime>,
 }
 
 /// Serialize cumulative process-wide decode path counters.

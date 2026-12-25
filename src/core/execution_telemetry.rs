@@ -1,8 +1,6 @@
-//! Path counters for native benchmarks, scheduling regressions and tests.
-//!
-//! Production code records events unconditionally. Ordinary builds compile
-//! the calls away; `route-telemetry` exports process-wide totals, and test
-//! builds keep per-thread totals readable through [`test_count`].
+//! Path counters for benchmarks and tests. Ordinary builds compile recording away.
+//! `route-telemetry` exports process-wide totals, and test builds keep per-thread totals readable
+//! through [`test_count`].
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -38,7 +36,6 @@ pub(crate) enum Event {
     NdpiStripDecodes = 16,
     ZeissEmbeddedComposedPixels = 17,
     ZeissLocalTileHits = 18,
-    ZeissDirectLevelComposes = 19,
     ZeissDirectUncompressedBlits = 20,
     MiraxAssociatedCacheHits = 21,
     #[cfg(feature = "metal")]
@@ -100,6 +97,7 @@ pub(crate) fn snapshot() -> serde_json::Value {
         "ndpi_strip_decodes",
         "zeiss_embedded_composed_pixels",
         "zeiss_local_tile_hits",
+        // No event records slot 19. The key stays in the export and reads 0.
         "zeiss_direct_level_composes",
         "zeiss_direct_uncompressed_blits",
         "mirax_associated_cache_hits",

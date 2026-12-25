@@ -1,22 +1,15 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct CaptureDocument {
     pub(super) schema_version: u32,
-    pub(super) kind: String,
-    pub(super) label: String,
     pub(super) repeat_count: u64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) slides: Vec<String>,
     pub(super) slide_manifest: Vec<SlideDeclaration>,
     pub(super) metadata: CaptureMetadata,
     pub(super) runs: Vec<CaptureRun>,
-    /// Whether the parsed JSON had a `runs` array. An absent one reads as
-    /// no runs.
+    /// Distinguishes a missing `runs` array from an empty one.
     #[serde(skip)]
     has_runs: bool,
 }
@@ -29,12 +22,10 @@ impl CaptureDocument {
         Ok(capture)
     }
 
-    /// The engine the capture measured, as its benchmark metadata names it.
     pub(super) fn library(&self) -> &str {
         &self.metadata.benchmark.library
     }
 
-    /// Fails for a capture whose JSON had no `runs` array.
     pub(super) fn require_runs(&self) -> Result<(), String> {
         if self.has_runs {
             Ok(())
@@ -44,43 +35,32 @@ impl CaptureDocument {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct SlideDeclaration {
-    pub(super) path: String,
     pub(super) alias: String,
-    pub(super) format: String,
     pub(super) benchmark_group: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) manifest_sha256: Option<String>,
-    /// The corpus entry's parity tolerance at capture time. Captures written
-    /// before it was recorded, and slides outside the manifest, have none.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `None` in older captures and for slides outside the manifest.
     pub(super) pixel_tolerance: Option<wsi_rs_test_support::corpus::Tolerance>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct CaptureMetadata {
     pub(super) host: Value,
     pub(super) build: Value,
     pub(super) benchmark: BenchmarkMetadata,
-    #[serde(flatten)]
-    pub(super) extra: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct BenchmarkMetadata {
     pub(super) library: String,
     pub(super) cache_bytes: u64,
     pub(super) planned_workloads: Vec<String>,
-    pub(super) workloads: Vec<String>,
     pub(super) client_worker_matrix: Vec<u64>,
     pub(super) physical_core_count: u64,
     pub(super) internal_codec_thread_budget: Value,
-    #[serde(flatten)]
-    pub(super) extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -105,7 +85,7 @@ pub(super) struct CaptureRun {
     pub(super) level0_bounds: Option<wsi_rs_perf::Level0Bounds>,
     pub(super) levels: Vec<wsi_rs_perf::LevelInfo>,
     pub(super) workloads: Vec<CaptureWorkload>,
-    /// Untimed numerical comparison, attached once per slide after the paired runs.
+    /// Set on only one run per slide.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pixel_comparison: Option<wsi_rs_perf::PixelComparison>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,8 +114,6 @@ pub(super) struct CaptureRun {
     pub(super) cpu_time_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cpu_time_method: Option<String>,
-    #[serde(flatten)]
-    pub(super) extra: BTreeMap<String, Value>,
 }
 
 impl CaptureRun {
@@ -210,8 +188,6 @@ pub(super) struct CaptureWorkload {
     pub(super) checksum_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) diagnostics: Option<Value>,
-    #[serde(flatten)]
-    pub(super) extra: BTreeMap<String, Value>,
 }
 
 impl CaptureWorkload {
@@ -250,7 +226,6 @@ impl From<wsi_rs_perf::WorkloadResult> for CaptureWorkload {
             throughput_bytes_per_second: Some(workload.throughput_bytes_per_second),
             checksum_sha256: Some(workload.checksum_sha256),
             diagnostics: workload.diagnostics,
-            ..Self::default()
         }
     }
 }

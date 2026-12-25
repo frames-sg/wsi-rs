@@ -2,16 +2,16 @@ use super::*;
 use crate::formats::tiff_family::container::TiffContainer;
 use crate::formats::tiff_family::layout::DatasetLayout;
 use crate::properties::Properties;
-use crate::test_support::{assert_cpu_tile_matches_rgb_fixture_with_tolerance, region_request};
+use crate::test_support::{
+    assert_cpu_tile_matches_rgb_fixture_with_tolerance, load_fixture_rgb, region_request,
+};
 use flate2::write::ZlibEncoder;
 use flate2::Compression as DeflateCompression;
-use image::{DynamicImage, ImageFormat};
 
 use jpeg_encoder::{
     ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor as JpegSamplingFactor,
 };
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::io::Write;
 use tempfile::NamedTempFile;
 

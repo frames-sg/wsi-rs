@@ -16,7 +16,6 @@ where
     I: IntoIterator,
     I::Item: Borrow<IfdId>,
 {
-    // The first profile found and the IFD that holds it.
     let mut found: Option<(IfdId, SourceIccProfile)> = None;
 
     for ifd in ifds {

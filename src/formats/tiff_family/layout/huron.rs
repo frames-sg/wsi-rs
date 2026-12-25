@@ -1,5 +1,3 @@
-//! Huron TIFF layout interpretation.
-
 use std::collections::HashMap;
 
 use crate::core::types::*;
@@ -7,10 +5,11 @@ use crate::formats::tiff_family::container::{tags, TiffContainer};
 use crate::formats::tiff_family::error::TiffParseError;
 use crate::properties::Properties;
 
-use super::common::{
-    add_tiff_resolution_properties, tiled_ifd_descriptor, ResolutionStyle, SingleSceneTiffLayout,
+use super::common::{add_tiff_resolution_properties, ResolutionStyle, SingleSceneTiffLayout};
+use super::ifd::{
+    insert_stripped_associated, is_tiled, regular_pyramid, supported_compression,
+    tiled_ifd_descriptor,
 };
-use super::ifd::{insert_stripped_associated, is_tiled, regular_pyramid, supported_compression};
 use super::metadata::key_value_entries;
 use super::{DatasetLayout, TiffLayoutInterpreter};
 

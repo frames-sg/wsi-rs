@@ -7,6 +7,7 @@ use std::{os::fd::OwnedFd, os::unix::net::UnixStream};
 use super::*;
 use crate::core::limits::MAX_COMPRESSED_INPUT_BYTES;
 use crate::formats::hamamatsu_vms::tests::fixtures::{write_jpeg_header, write_restart_jpeg};
+use crate::test_support::expect_error;
 
 fn sof_payload(width: u16, height: u16, precision: u8, sampling: u8) -> Vec<u8> {
     let mut payload = vec![precision];
@@ -21,13 +22,6 @@ fn parse_header_segments(segments: &[(u8, &[u8])]) -> Result<VmsJpegHeader, WsiE
     let path = temp.path().join("header.jpg");
     write_jpeg_header(&path, segments);
     read_vms_jpeg_header(&path)
-}
-
-fn expect_error<T>(result: Result<T, WsiError>, context: &str) -> WsiError {
-    match result {
-        Ok(_) => panic!("{context}"),
-        Err(error) => error,
-    }
 }
 
 fn scan_one_restart_offset(
@@ -67,18 +61,19 @@ fn entropy_budget_includes_the_reconstructed_header() {
 #[test]
 fn tile_index_budget_counts_both_dense_offset_vectors() {
     let path = Path::new("huge-vms.jpg");
-    let entries_at_limit =
-        MAX_VMS_TILE_INDEX_BYTES / (2 * std::mem::size_of::<Option<u64>>() as u64);
-    assert_eq!(
-        checked_vms_tile_count(path, entries_at_limit as u32, 1).unwrap(),
-        entries_at_limit as usize
-    );
+    let budget = OpenBudget::new(crate::SlideLimits::default());
+    let index_bytes = budget.limits().tile_index_bytes();
+    let entries_at_limit = index_bytes / (2 * std::mem::size_of::<Option<u64>>() as u64);
     assert!(matches!(
-        checked_vms_tile_count(path, entries_at_limit as u32 + 1, 1),
+        retain_vms_tile_index(path, entries_at_limit as u32 + 1, 1, &budget),
         Err(WsiError::ResourceLimit { .. })
     ));
+    assert_eq!(
+        retain_vms_tile_index(path, entries_at_limit as u32, 1, &budget).unwrap(),
+        (entries_at_limit as usize, index_bytes)
+    );
     assert!(matches!(
-        checked_vms_tile_count(path, u32::MAX, u32::MAX),
+        retain_vms_tile_index(path, u32::MAX, u32::MAX, &budget),
         Err(WsiError::InvalidSlide { message, .. }) if message.contains("index size overflow")
     ));
 }
@@ -169,11 +164,12 @@ fn jpeg_header_requires_compatible_restart_geometry() {
     assert!(error.to_string().contains("missing SOF before SOS"));
 
     let sof = sof_payload(128, 16, 8, 0x11);
-    let error = expect_error(
-        parse_header_segments(&[(0xC0, &sof), (0xDA, &sos)]),
-        "SOS without DRI must fail",
-    );
-    assert!(error.to_string().contains("missing restart interval"));
+    let absent = parse_header_segments(&[(0xC0, &sof), (0xDA, &sos)]);
+    let zero = parse_header_segments(&[(0xC0, &sof), (0xDD, &[0, 0]), (0xDA, &sos)]);
+    for result in [absent, zero] {
+        let error = expect_error(result, "missing restart interval must fail");
+        assert!(error.to_string().contains("missing restart interval"));
+    }
 
     let narrow = sof_payload(32, 16, 8, 0x11);
     let dri_five = 5u16.to_be_bytes();
@@ -193,11 +189,23 @@ fn jpeg_header_requires_compatible_restart_geometry() {
 }
 
 #[test]
+fn jpeg_header_derives_tile_geometry_from_dri_after_sof() {
+    // 32x8 with 4:2:0 sampling, so the frame is shorter than one 16x16 MCU.
+    let sof = [8, 0, 8, 0, 32, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0];
+    let dri = 2u16.to_be_bytes();
+    let sos = [3, 1, 0, 2, 0x11, 3, 0x11, 0, 0x3F, 0];
+    let header = parse_header_segments(&[(0xC0, &sof), (0xDD, &dri), (0xDA, &sos)]).unwrap();
+
+    let geometry = header.geometry;
+    assert_eq!((geometry.width, geometry.height), (32, 8));
+    assert_eq!((geometry.tile_width, geometry.tile_height), (32, 16));
+}
+
+#[test]
 fn jpeg_header_tiles_a_lone_component_on_the_decoders_mcu_grid() {
     let dri = 8u16.to_be_bytes();
     let sos: [u8; 0] = [];
-    // j2k-jpeg decodes a lone component in 8x8 MCUs whatever it declares, so
-    // eight restart MCUs span 64 columns of one 8-row tile.
+    // j2k-jpeg decodes a lone component in 8x8 MCUs whatever sampling it declares.
     let mut gray = sof_payload(128, 16, 8, 0x22);
     gray.truncate(9);
     gray[5] = 1;
@@ -208,7 +216,6 @@ fn jpeg_header_tiles_a_lone_component_on_the_decoders_mcu_grid() {
         (64, 8)
     );
 
-    // Three components sampled 2x2 keep 16x16 MCUs.
     let color = sof_payload(256, 16, 8, 0x22);
     let header = parse_header_segments(&[(0xC0, &color), (0xDD, &dri), (0xDA, &sos)]).unwrap();
     assert_eq!(
@@ -312,8 +319,7 @@ fn restart_prefetch_is_bounded_and_preserves_the_requested_marker() {
     );
     assert_eq!(offsets, [Some(2), Some(5), None, None]);
 
-    // An invalid marker beyond the requested boundary must not make the
-    // already discovered tile fail merely because it shares a read chunk.
+    // An invalid marker after the requested one must not fail the found tile.
     fs::write(&path, [0xFF, 0xD0, 0, 0xFF, 0xE1]).unwrap();
     let mut file = File::open(&path).unwrap();
     let mut offsets = [None; 2];
@@ -334,7 +340,7 @@ fn vms_jpeg_reports_invalid_scale_index_and_corrupt_entropy() {
     assert!(jpeg.decode_tile(0, 3).is_err());
     assert!(jpeg.decode_tile(4, 1).is_err());
     assert!(!jpeg.valid_recorded_restart_offset(0).unwrap());
-    assert!(jpeg
+    assert!(!jpeg
         .valid_recorded_restart_offset(jpeg.header.len() as u64)
         .unwrap());
     assert!(!jpeg
@@ -402,7 +408,7 @@ fn tile_read_reports_file_read_and_entropy_marker_failures() {
     read_failure.payload_file = crate::core::positioned_file::PositionedFile::new(write_only);
     assert!(matches!(
         read_failure.decode_tile(0, 1),
-        Err(WsiError::IoWithPath { .. })
+        Err(WsiError::IoWithPath { path: error_path, .. }) if error_path == path
     ));
 
     write_restart_jpeg(&path, 128, 16);
@@ -438,7 +444,7 @@ fn parse_wraps_header_failures_with_slide_path_context() {
 }
 
 #[test]
-fn single_tile_reads_report_bounds_and_file_handle_failures_at_the_tile_boundary() {
+fn single_tile_read_rejects_backwards_entropy_bounds() {
     let temp = tempfile::tempdir().expect("temporary single-tile JPEG directory");
     let path = temp.path().join("single.jpg");
     write_restart_jpeg(&path, 64, 8);
@@ -451,41 +457,14 @@ fn single_tile_reads_report_bounds_and_file_handle_failures_at_the_tile_boundary
     assert!(error
         .to_string()
         .contains("invalid VMS JPEG entropy bounds"));
-
-    let mut read_failure = VmsJpeg::parse(&path, Vec::new()).expect("parse readable JPEG");
-    let write_only = OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .expect("open write-only JPEG");
-    read_failure.payload_file = crate::core::positioned_file::PositionedFile::new(write_only);
-    assert!(matches!(
-        read_failure.tile_jpeg_bytes(0, 64, 8),
-        Err(WsiError::IoWithPath { path: error_path, .. }) if error_path == path
-    ));
-
-    #[cfg(unix)]
-    {
-        let mut seek_failure = VmsJpeg::parse(&path, Vec::new()).expect("parse seek fixture");
-        let directory = File::open(temp.path()).expect("open directory handle");
-        seek_failure.payload_file = crate::core::positioned_file::PositionedFile::new(directory);
-        assert!(matches!(
-            seek_failure.tile_jpeg_bytes(0, 64, 8),
-            Err(WsiError::IoWithPath { path: error_path, .. }) if error_path == path
-        ));
-    }
 }
 
 #[test]
-fn mcu_index_recovery_handles_uninitialized_and_poisoned_state() {
+fn mcu_index_recovers_from_poisoned_mutexes() {
     let temp = tempfile::tempdir().expect("temporary MCU recovery directory");
     let path = temp.path().join("tiles.jpg");
     write_restart_jpeg(&path, 128, 16);
     let jpeg = VmsJpeg::parse(&path, Vec::new()).expect("parse restart JPEG");
-
-    let mut uninitialized = vec![None; jpeg.mcu_starts.lock().unwrap().len()];
-    jpeg.ensure_mcu_start(&mut uninitialized, 0)
-        .expect("initialize first MCU offset");
-    assert_eq!(uninitialized[0], Some(jpeg.header.len() as u64));
 
     let (_, restart_offset) = jpeg
         .tile_entropy_bounds(0)
@@ -545,13 +524,6 @@ fn nonseekable_and_write_only_handles_preserve_vms_io_context() {
     let temp = tempfile::tempdir().expect("temporary nonseekable JPEG directory");
     let path = temp.path().join("tiles.jpg");
     write_restart_jpeg(&path, 128, 16);
-
-    let mut jpeg = VmsJpeg::parse(&path, Vec::new()).expect("parse restart JPEG");
-    jpeg.payload_file = crate::core::positioned_file::PositionedFile::new(socket_file());
-    assert!(matches!(
-        jpeg.tile_jpeg_bytes(0, 64, 8),
-        Err(WsiError::IoWithPath { path: error_path, .. }) if error_path == path
-    ));
 
     let jpeg = VmsJpeg::parse(&path, Vec::new()).expect("parse MCU seek fixture");
     *jpeg.file.lock().unwrap() = socket_file();

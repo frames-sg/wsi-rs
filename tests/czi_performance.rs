@@ -1,5 +1,4 @@
 //! Native CZI reader benchmark, separate from the OpenSlide compatibility shim.
-//! Run in release mode with WSI_RS_CZI_JXR_PATH and WSI_RS_CZI_PERF_OUTPUT set.
 use std::{path::Path, time::Instant};
 
 use serde_json::json;

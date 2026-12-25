@@ -2,8 +2,6 @@ use std::{error::Error, fmt};
 
 use super::*;
 
-// ── Dataset hierarchy ──────────────────────────────────────────────
-
 /// A whole-slide image file (or set of files for DICOM).
 #[derive(Debug)]
 #[non_exhaustive]
@@ -61,20 +59,27 @@ impl Dataset {
         Ok((scene_ref, series_ref, level_ref))
     }
 
-    /// The level that `scene`, `series` and `level` name, or `None` where
-    /// [`Self::level`] would fail.
+    pub(crate) fn level_at_plane(
+        &self,
+        scene: SceneId,
+        series: SeriesId,
+        level: LevelIdx,
+        plane: PlaneIdx,
+    ) -> Result<(&Series, &Level), WsiError> {
+        let (_, series, level) = self.level(scene, series, level)?;
+        series.axes.validate_plane(plane.get())?;
+        Ok((series, level))
+    }
+
     pub(crate) fn find_level(
         &self,
         scene: SceneId,
         series: SeriesId,
         level: LevelIdx,
     ) -> Option<&Level> {
-        self.scenes
-            .get(scene.get())?
-            .series
-            .get(series.get())?
-            .levels
-            .get(level.get() as usize)
+        self.level(scene, series, level)
+            .ok()
+            .map(|(_, _, level)| level)
     }
 
     pub fn with_associated_images(
@@ -388,9 +393,7 @@ impl Level {
         }
     }
 
-    /// Tile (`req.col`, `req.row`) of this level's regular grid, or `None`
-    /// when the level has another layout. A tile outside the grid is a
-    /// `TileRead` error.
+    /// `None` for non-regular layouts. A tile outside the grid is a `TileRead` error.
     pub(crate) fn regular_tile(&self, req: &TileRequest) -> Result<Option<RegularTile>, WsiError> {
         let TileLayout::Regular {
             tile_width,
@@ -420,13 +423,9 @@ impl Level {
             y,
             width,
             height,
-            tile_width,
-            tile_height,
         }))
     }
 
-    /// The native tile that display request `req` names when its tile size
-    /// and position match one tile of this level's regular grid exactly.
     pub(crate) fn native_display_tile(
         &self,
         req: &TileViewRequest,
@@ -457,28 +456,20 @@ impl Level {
 /// Why a display request is not exactly one native tile of its level.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum NativeDisplayMismatch {
-    /// The level has no regular native grid.
     NotRegular,
-    /// The display tile size differs from the native tile size.
     TileSize { native: (u32, u32) },
-    /// The tile lies outside the native grid.
     OutsideGrid,
 }
 
-/// One tile of a regular grid in level pixels; `width` and `height` are
-/// clipped to the level edge.
+/// Level-pixel tile bounds. `width` and `height` are clipped to the level edge.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) struct RegularTile {
     pub(crate) x: u64,
     pub(crate) y: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) tile_width: u32,
-    pub(crate) tile_height: u32,
 }
 
-/// The column and row of `req` when they lie in a `tiles_across` by
-/// `tiles_down` grid, otherwise a `TileRead` error.
 pub(crate) fn checked_grid_tile(
     req: &TileRequest,
     tiles_across: u64,
@@ -505,7 +496,6 @@ pub enum LevelSourceKind {
     /// The level is synthesized by downsampling another level.
     SyntheticDownsample,
 }
-// ── Channel / Associated image metadata ────────────────────────────
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -594,8 +584,6 @@ impl AssociatedImage {
             .checked_mul(self.sample_type.byte_size() as u64)
     }
 }
-
-// ── Identity / Compression ─────────────────────────────────────────
 
 /// Unique identity for cache keying. 128-bit to avoid truncation collisions.
 #[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
@@ -914,8 +902,7 @@ impl RawCompressedTile {
 }
 
 impl RawCompressedTile {
-    /// `tile`'s exact samples as an uncompressed raw tile, when they are
-    /// interleaved 8-bit RGB; otherwise `Unsupported` with `reason`.
+    /// Fails with `reason` unless `tile` holds interleaved 8-bit RGB.
     pub(crate) fn from_rgb8_samples(
         tile: CpuTile,
         reason: &str,
@@ -989,12 +976,22 @@ impl RawCompressedTileBuilder {
         self
     }
 
+    /// [`Self::tile_region`], left unset when `region` is the whole image. Call
+    /// it after [`Self::dimensions`].
+    pub(crate) fn tile_region_unless_whole(self, region: PixelRect) -> Self {
+        let whole = self.dimensions.map(|(w, h)| PixelRect::new(0, 0, w, h));
+        if whole == Some(region) {
+            self
+        } else {
+            self.tile_region(region)
+        }
+    }
+
     pub fn data(mut self, data: Vec<u8>) -> Self {
         self.data = Some(RawCompressedTileData::Owned(data));
         self
     }
 
-    /// Uses immutable encoded bytes already shared by the source reader.
     pub(crate) fn shared_data(mut self, data: Arc<[u8]>) -> Self {
         self.data = Some(RawCompressedTileData::Shared(data));
         self

@@ -29,7 +29,7 @@ impl XmlBudget {
         Ok(())
     }
 
-    /// Counts one attribute; `node_from_start` enforces the per-node cap.
+    /// `node_from_start` enforces the per-node cap.
     fn add_attribute(&mut self) -> Result<(), WsiError> {
         // The aggregate budget stops the count at 500,001, so this cannot
         // overflow.
@@ -59,23 +59,19 @@ pub(crate) struct XmlNode {
 }
 
 impl XmlNode {
-    /// Find the first direct child with the given tag name.
     pub(crate) fn find(&self, tag: &str) -> Option<&XmlNode> {
         self.children.iter().find(|c| c.tag == tag)
     }
 
-    /// Find all direct children with the given tag name.
     pub(crate) fn find_all(&self, tag: &str) -> Vec<&XmlNode> {
         self.children.iter().filter(|c| c.tag == tag).collect()
     }
 
-    /// Get the value of an attribute by name.
     pub(crate) fn attr(&self, name: &str) -> Option<&str> {
         self.attributes.get(name).map(|s| s.as_str())
     }
 }
 
-/// Parse an XML string into a tree of `XmlNode`.
 pub(crate) fn parse_xml(xml: &str) -> Result<XmlNode, WsiError> {
     if xml.len() > MAX_XML_INPUT_BYTES {
         return Err(WsiError::Xml(format!(
@@ -86,7 +82,6 @@ pub(crate) fn parse_xml(xml: &str) -> Result<XmlNode, WsiError> {
     let mut buf = Vec::new();
     let mut budget = XmlBudget::default();
 
-    // Find the root element
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {

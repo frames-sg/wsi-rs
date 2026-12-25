@@ -60,15 +60,14 @@ pub struct WorkloadResult {
     pub diagnostics: Option<Value>,
 }
 
-/// Execution counters that count GPU decodes. Ordinary reads leave them
-/// unchanged; only the GPU-resident read methods decode on a device.
+/// Only the GPU-resident read methods change these counters.
 const DEVICE_DECODE_COUNTERS: [&str; 3] = [
     "metal_batch_submissions",
     "metal_single_decodes",
     "cuda_decode_jobs",
 ];
 
-/// The wsi-rs decode telemetry property: cumulative process-wide counters.
+/// Cumulative process-wide counters.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 struct RouteTelemetrySnapshot {
     execution: std::collections::BTreeMap<String, u64>,
@@ -81,7 +80,9 @@ pub fn run(config: &WorkerConfig) -> Result<WorkerResult, String> {
     let slide_sha256 = sha256_file(&slide_path)?;
     let api = OpenSlideApi::load(&library_path)?;
     let library_version = api.version()?;
-    validate_version(&library_version, config.required_version_prefix.as_deref())?;
+    if let Some(prefix) = &config.required_version_prefix {
+        api.ensure_version(prefix)?;
+    }
     let cache = api.create_cache(config.cache_bytes)?;
     let slide = api.open_with_cache(&slide_path, &cache)?;
     let (levels, level0_bounds) = slide_geometry(&slide)?;
@@ -150,17 +151,6 @@ pub fn canonical_file(path: &Path, description: &str) -> Result<std::path::PathB
     }
     path.canonicalize()
         .map_err(|err| format!("failed to canonicalize {}: {err}", path.display()))
-}
-
-fn validate_version(actual: &str, required_prefix: Option<&str>) -> Result<(), String> {
-    if let Some(required) = required_prefix {
-        if !actual.starts_with(required) {
-            return Err(format!(
-                "OpenSlide version mismatch: required prefix {required:?}, loaded {actual:?}"
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn run_open_latency(
@@ -270,8 +260,7 @@ fn run_read_workload(
         .fold(0u64, |total, sample| {
             total.saturating_add(sample.bytes_read)
         });
-    let mut timing_diagnostics = None;
-    append_reader_timing(&mut timing_diagnostics, &worker_results, total_bytes);
+    let timing = reader_timing(&worker_results, total_bytes);
     let mut read_samples = worker_results
         .into_iter()
         .flat_map(|worker| worker.samples)
@@ -283,10 +272,8 @@ fn run_read_workload(
         .map(|sample| sample.elapsed_us)
         .collect::<Vec<_>>();
     let mut checksum = Sha256::new();
-    let mut bytes_read = 0u64;
     for sample in read_samples {
         checksum.update(sample.digest);
-        bytes_read = bytes_read.saturating_add(sample.bytes_read);
     }
     let route_after = diagnostics_slide
         .map(read_route_telemetry)
@@ -294,12 +281,11 @@ fn run_read_workload(
         .flatten();
     let mut diagnostics =
         route_diagnostics(route_before, route_after)?.unwrap_or_else(|| json!({}));
-    diagnostics["reader_timing"] =
-        timing_diagnostics.expect("reader timing is always populated")["reader_timing"].take();
+    diagnostics["reader_timing"] = timing;
     finish_workload(
         workload.name,
         samples,
-        bytes_read,
+        total_bytes,
         worker_count,
         effective_elapsed_us,
         checksum,
@@ -307,7 +293,7 @@ fn run_read_workload(
     )
 }
 
-fn append_reader_timing(diagnostics: &mut Option<Value>, workers: &[WorkerReads], bytes: u64) {
+fn reader_timing(workers: &[WorkerReads], bytes: u64) -> Value {
     let active = workers
         .iter()
         .map(|worker| worker.reader_active_us)
@@ -324,18 +310,20 @@ fn append_reader_timing(diagnostics: &mut Option<Value>, workers: &[WorkerReads]
                 .saturating_sub(worker.verification_us),
         )
     });
-    let rate = if active == 0 {
-        0
-    } else {
-        u64::try_from(u128::from(bytes) * 1_000_000 / u128::from(active)).unwrap_or(u64::MAX)
-    };
     // This measures active service time, not elapsed concurrent workload throughput.
-    diagnostics.get_or_insert_with(|| json!({}))["reader_timing"] = json!({
+    json!({
         "active_elapsed_us": active,
-        "active_bytes_per_second": rate,
+        "active_bytes_per_second": bytes_per_second(bytes, active),
         "summed_verification_us": verification,
         "summed_other_us": other,
-    });
+    })
+}
+
+/// Zero when no time was measured.
+fn bytes_per_second(bytes: u64, micros: u64) -> u64 {
+    (u128::from(bytes) * 1_000_000)
+        .checked_div(u128::from(micros))
+        .map_or(0, |rate| u64::try_from(rate).unwrap_or(u64::MAX))
 }
 
 fn run_read_worker(
@@ -411,7 +399,7 @@ fn prepare_buffer(spec: ReadSpec, buffer: &mut Vec<u32>) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads `spec` from `slide` into `buffer` as premultiplied ARGB pixels.
+/// Pixels are premultiplied ARGB.
 fn read_region(slide: &OpenSlide, spec: ReadSpec, buffer: &mut Vec<u32>) -> Result<(), String> {
     slide.read_region_argb_into(spec.x, spec.y, spec.level, spec.width, spec.height, buffer)
 }
@@ -427,15 +415,6 @@ fn finish_workload(
 ) -> Result<WorkloadResult, String> {
     let summary = summarize_samples(&samples_us)
         .ok_or_else(|| format!("workload {name} produced no samples"))?;
-    let throughput = if effective_elapsed_us == 0 {
-        0
-    } else {
-        u128::from(bytes_read)
-            .saturating_mul(1_000_000)
-            .checked_div(u128::from(effective_elapsed_us))
-            .and_then(|value| u64::try_from(value).ok())
-            .unwrap_or(u64::MAX)
-    };
     Ok(WorkloadResult {
         name: name.into(),
         n: samples_us.len(),
@@ -447,7 +426,7 @@ fn finish_workload(
         bytes_read,
         workers,
         effective_elapsed_us,
-        throughput_bytes_per_second: throughput,
+        throughput_bytes_per_second: bytes_per_second(bytes_read, effective_elapsed_us),
         checksum_sha256: format!("{:x}", checksum.finalize()),
         diagnostics,
     })
@@ -462,8 +441,7 @@ fn read_route_telemetry(slide: &OpenSlide) -> Result<Option<RouteTelemetrySnapsh
         .map_err(|error| format!("invalid wsi-rs route telemetry property: {error}"))
 }
 
-/// GPU decodes the workload made, per counter. Present whenever the slide
-/// exposes wsi-rs telemetry, so a capture can prove the count was zero.
+/// Reports zero counts too, so a capture can prove that no GPU decode happened.
 fn route_diagnostics(
     before: Option<RouteTelemetrySnapshot>,
     after: Option<RouteTelemetrySnapshot>,
@@ -503,8 +481,6 @@ fn hash_bounds(checksum: &mut Sha256, bounds: Level0Bounds) {
     checksum.update(bounds.height.to_le_bytes());
 }
 
-/// A slide's levels and its level-0 tissue bounds, which default to the whole
-/// of level 0 when the slide declares none.
 fn slide_geometry(slide: &OpenSlide) -> Result<(Vec<LevelInfo>, Level0Bounds), String> {
     let levels = slide
         .levels()?
@@ -536,8 +512,7 @@ fn hash_read(checksum: &mut Sha256, spec: ReadSpec, pixels: &[u32]) {
     checksum.update(spec.level.to_le_bytes());
     checksum.update(spec.width.to_le_bytes());
     checksum.update(spec.height.to_le_bytes());
-    // Preserve the little-endian byte stream while keeping verification from
-    // dominating CPU use and contending with other benchmark readers.
+    // Chunking hashes the same little-endian bytes while leaving CPU for other benchmark readers.
     let (chunks, remainder) = pixels.as_chunks::<1024>();
     for chunk in chunks {
         let bytes = chunk.map(u32::to_le_bytes);

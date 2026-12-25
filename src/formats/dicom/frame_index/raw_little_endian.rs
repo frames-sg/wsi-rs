@@ -10,7 +10,8 @@ use super::model::{
     DicomEncapsulatedFrames, DicomExtendedOffsetTables, DicomFragmentRef, FastDicomFrameIndex,
 };
 use super::offset_tables::{
-    checked_padded_fragment_len, read_basic_offset_table_at, read_extended_offset_tables_le,
+    checked_padded_fragment_len, read_basic_offset_table_at,
+    read_extended_offset_tables_with_reader,
 };
 use super::{
     explicit_vr_uses_u32_length, item_tag_and_length, DICOM_ITEM_TAG_LE,
@@ -25,14 +26,14 @@ struct DicomEncapsulatedLayout {
     extended_lengths_value: Option<u64>,
 }
 
-pub(in super::super) fn scan_encapsulated_frames_raw_little_endian_controlled(
+pub(in super::super) fn scan_encapsulated_frames(
+    file: &mut File,
     path: &Path,
     transfer_syntax_uid: &str,
     number_of_frames: u32,
     control: Option<&crate::ReadControl>,
 ) -> Result<Option<FastDicomFrameIndex>, WsiError> {
     check_cancelled_opt(control)?;
-    let mut file = File::open(path).map_err(|source| WsiError::io_with_path(path, source))?;
     let file_len = file
         .metadata()
         .map_err(|source| WsiError::io_with_path(path, source))?
@@ -42,25 +43,31 @@ pub(in super::super) fn scan_encapsulated_frames_raw_little_endian_controlled(
         .and_then(|length| u32::try_from(length).ok())
         .ok_or_else(|| WsiError::invalid_slide(path, "DICOM extended offset table is too large"))?;
     let Some(layout) =
-        find_encapsulated_layout_le(&mut file, path, file_len, expected_table_len, control)?
+        find_encapsulated_layout_le(file, path, file_len, expected_table_len, control)?
     else {
         return Ok(None);
     };
     let pixel_data_offset = layout.pixel_data_offset;
 
-    let extended_offset_tables = read_extended_offset_tables_le(
-        &mut file,
-        path,
-        layout.extended_offsets_value,
-        layout.extended_lengths_value,
-        expected_table_len,
-        file_len,
-        control,
-    )?;
+    let extended_offset_tables = layout
+        .extended_offsets_value
+        .zip(layout.extended_lengths_value)
+        .map(|(offsets_value, lengths_value)| {
+            read_extended_offset_tables_with_reader(
+                file,
+                path,
+                offsets_value,
+                lengths_value,
+                expected_table_len,
+                file_len,
+                control,
+            )
+        })
+        .transpose()?;
     check_cancelled_opt(control)?;
     if let Some(tables) = extended_offset_tables.as_ref() {
         match build_single_fragment_index_from_extended_offsets(
-            &file,
+            file,
             path,
             file_len,
             pixel_data_offset,
@@ -86,7 +93,7 @@ pub(in super::super) fn scan_encapsulated_frames_raw_little_endian_controlled(
 
     check_cancelled_opt(control)?;
     let (fragments, offset_table) = scan_raw_encapsulated_pixel_sequence_with_reader_controlled(
-        &mut file,
+        file,
         path,
         pixel_data_offset,
         file_len,
@@ -95,7 +102,7 @@ pub(in super::super) fn scan_encapsulated_frames_raw_little_endian_controlled(
     )?;
     if offset_table.is_empty() && extended_offset_tables.is_none() {
         if let Some(frame_ranges) = super::j2k_frames::ranges(
-            &file,
+            file,
             path,
             transfer_syntax_uid,
             &fragments,
@@ -263,7 +270,7 @@ fn find_encapsulated_layout_le(
     control: Option<&crate::ReadControl>,
 ) -> Result<Option<DicomEncapsulatedLayout>, WsiError> {
     check_cancelled_opt(control)?;
-    position_at_explicit_little_endian_dataset(file, path)?;
+    preflight_file_meta(file, path)?;
     let mut cursor = file
         .stream_position()
         .map_err(|source| WsiError::io_with_path(path, source))?;
@@ -273,7 +280,7 @@ fn find_encapsulated_layout_le(
 
     while cursor < file_len {
         check_cancelled_opt(control)?;
-        let header = read_explicit_le_element_header(&mut reader, path, cursor, file_len)?;
+        let header = read_explicit_le_element_header(&mut reader, path, cursor)?;
         if header.tag == PIXEL_DATA_TAG_LE {
             if header.length != u32::MAX || !matches!(&header.vr, b"OB" | b"OW" | b"UN") {
                 return Err(WsiError::invalid_slide(
@@ -372,17 +379,10 @@ fn read_explicit_le_element_header(
     reader: &mut HeaderWindowReader<'_>,
     path: &Path,
     offset: u64,
-    file_len: u64,
 ) -> Result<ExplicitLeElementHeader, WsiError> {
     let header_end = offset
         .checked_add(8)
         .ok_or_else(|| WsiError::invalid_slide(path, "DICOM element header offset overflow"))?;
-    if header_end > file_len {
-        return Err(WsiError::invalid_slide(
-            path,
-            "DICOM element header extends beyond the source file",
-        ));
-    }
     let mut prefix = [0u8; 8];
     reader.read_exact_at(offset, &mut prefix)?;
     let tag: [u8; 4] = prefix[0..4]
@@ -407,12 +407,6 @@ fn read_explicit_le_element_header(
         let value_offset = offset
             .checked_add(EXPLICIT_VR_LONG_HEADER_LEN as u64)
             .ok_or_else(|| WsiError::invalid_slide(path, "DICOM value offset overflow"))?;
-        if value_offset > file_len {
-            return Err(WsiError::invalid_slide(
-                path,
-                "DICOM long element header exceeds the source file",
-            ));
-        }
         let mut length = [0u8; 4];
         reader.read_exact_at(header_end, &mut length)?;
         (u32::from_le_bytes(length), value_offset)
@@ -462,7 +456,7 @@ fn skip_undefined_explicit_le_sequence(
 ) -> Result<u64, WsiError> {
     loop {
         check_cancelled_opt(control)?;
-        let (tag, length, value_offset) = read_item_header(reader, path, cursor, file_len)?;
+        let (tag, length, value_offset) = read_item_header(reader, path, cursor)?;
         if tag == DICOM_SEQUENCE_DELIMITER_TAG_LE {
             if length != 0 {
                 return Err(WsiError::invalid_slide(
@@ -498,11 +492,9 @@ fn skip_undefined_explicit_le_item(
 ) -> Result<u64, WsiError> {
     loop {
         check_cancelled_opt(control)?;
-        let mut tag_bytes = [0u8; 4];
-        reader.read_exact_at(cursor, &mut tag_bytes)?;
-        if tag_bytes == [0xFE, 0xFF, 0x0D, 0xE0] {
-            let (tag, length, value_offset) = read_item_header(reader, path, cursor, file_len)?;
-            debug_assert_eq!(tag, [0xFE, 0xFF, 0x0D, 0xE0]);
+        // An item delimiter has no VR. Anything else is an element header at this offset.
+        let (tag, length, value_offset) = read_item_header(reader, path, cursor)?;
+        if tag == [0xFE, 0xFF, 0x0D, 0xE0] {
             if length != 0 {
                 return Err(WsiError::invalid_slide(
                     path,
@@ -511,7 +503,7 @@ fn skip_undefined_explicit_le_item(
             }
             return Ok(value_offset);
         }
-        let header = read_explicit_le_element_header(reader, path, cursor, file_len)?;
+        let header = read_explicit_le_element_header(reader, path, cursor)?;
         cursor = skip_explicit_le_value(reader, path, &header, file_len, control)?;
     }
 }
@@ -520,17 +512,10 @@ fn read_item_header(
     reader: &mut HeaderWindowReader<'_>,
     path: &Path,
     offset: u64,
-    file_len: u64,
 ) -> Result<([u8; 4], u32, u64), WsiError> {
     let value_offset = offset
         .checked_add(8)
         .ok_or_else(|| WsiError::invalid_slide(path, "DICOM item header offset overflow"))?;
-    if value_offset > file_len {
-        return Err(WsiError::invalid_slide(
-            path,
-            "DICOM item header extends beyond the source file",
-        ));
-    }
     let mut header = [0u8; 8];
     reader.read_exact_at(offset, &mut header)?;
     let (tag, length) = item_tag_and_length(header);
@@ -553,29 +538,6 @@ fn checked_value_end(
         ));
     }
     Ok(end)
-}
-
-fn position_at_explicit_little_endian_dataset(
-    file: &mut File,
-    path: &Path,
-) -> Result<(), WsiError> {
-    if preflight_file_meta(file, path).is_ok() {
-        return Ok(());
-    }
-
-    // The raw scanner is also exercised against header-only synthetic inputs
-    // which intentionally omit a complete File Meta Information group. Keep
-    // that low-level compatibility path bounded by positioning directly after
-    // a valid preamble instead of invoking the allocating metadata parser.
-    file.seek(SeekFrom::Start(128))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)
-        .map_err(|source| WsiError::io_with_path(path, source))?;
-    let dataset_offset = if &magic == b"DICM" { 132 } else { 0 };
-    file.seek(SeekFrom::Start(dataset_offset))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
-    Ok(())
 }
 
 pub(in super::super) fn scan_raw_encapsulated_pixel_sequence_with_reader_controlled<
@@ -674,8 +636,7 @@ pub(in super::super) fn read_exact_at(
         .map_err(|source| WsiError::io_with_path(path, source))
 }
 
-/// A positioned read with cancellation checked before and after it. Callers
-/// read at most one 64 KiB header window at a time.
+/// Callers read at most one 64 KiB header window between cancellation checks.
 fn read_exact_file_at_controlled(
     file: &File,
     path: &Path,

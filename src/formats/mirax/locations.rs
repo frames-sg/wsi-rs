@@ -1,13 +1,9 @@
-//! Where MIRAX tiles are stored, and raw tiles cut from the stored records.
-//!
 //! Each index record is one complete image file (JPEG, PNG or BMP) inside a
 //! data file. A logical tile is either that whole image, an integer-offset
 //! crop of it, or a fractional subtile that wsi-rs resamples.
 
 use super::*;
-use crate::decode::jpeg::lossless::{
-    lossless_crop_coefficient_bound, lossless_crop_output_bound, lossless_crop_raw_tile,
-};
+use crate::decode::jpeg::lossless::{lossless_crop_raw_tile, lossless_crop_reservation};
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PNG_IHDR_END: usize = 8 + 8 + 13;
@@ -23,9 +19,8 @@ impl MiraxImageFormat {
         }
     }
 
-    /// Decoder parameters of one stored record, as the slide declares them:
-    /// MIRAX stores 8-bit color images, and its JPEGs follow the JFIF
-    /// convention, so a standard decoder applies the YCbCr transform.
+    /// MIRAX stores 8-bit color images. Its JPEGs follow the JFIF convention, so
+    /// a standard decoder applies the YCbCr transform.
     fn encoded_codec(self) -> EncodedCodec {
         match self {
             Self::Jpeg => EncodedCodec::new(
@@ -45,8 +40,6 @@ impl MiraxImageFormat {
 }
 
 impl MiraxSlide {
-    /// The stored record that holds `tile`, with the `width` x `height`
-    /// logical tile located inside it.
     fn encoded_unit(
         &self,
         tile: &MiraxTile,
@@ -141,8 +134,6 @@ impl MiraxReader {
         Ok(raw)
     }
 
-    /// A tile cut from a stored JPEG at a whole-pixel offset; see
-    /// [`lossless_crop_raw_tile`].
     fn raw_jpeg_crop(
         &self,
         tile: &MiraxTile,
@@ -155,8 +146,7 @@ impl MiraxReader {
         lossless_crop_raw_tile(data, rect, working_set, self.slide.encoded_unit_bytes)
     }
 
-    /// A PNG or BMP record returned as stored, once its header confirms the
-    /// 8-bit RGB image that [`Self::location`] reports.
+    /// The header must confirm the 8-bit RGB image [`Self::location`] reports.
     fn raw_whole_raster(&self, image: &MiraxImage) -> Result<RawCompressedTile, WsiError> {
         let data = self.slide.read_record_bytes(&image.record)?;
         let dimensions = match image.format {
@@ -191,8 +181,6 @@ impl MiraxReader {
             .build()?)
     }
 
-    /// A tile cropped from a PNG or BMP image, as exact interleaved RGB
-    /// samples. Both codecs are lossless, so no information is lost.
     fn raw_raster_crop(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
         RawCompressedTile::from_rgb8_samples(
             self.decode_tile(req)?,
@@ -201,10 +189,8 @@ impl MiraxReader {
     }
 }
 
-/// Bytes a raw lossless crop of a JPEG crop tile needs, or `None` for tiles
-/// that are not cut from a stored JPEG at a whole-pixel offset: the record,
-/// the coefficient planes of the JPEG at its declared size, and the
-/// worst-case output.
+/// `None` for tiles that are not cut from a stored JPEG at a whole-pixel
+/// offset.
 pub(super) fn jpeg_crop_reservation(entry: &TileEntry, tile: &MiraxTile) -> Option<u64> {
     let image = &tile.image;
     if image.format != MiraxImageFormat::Jpeg
@@ -213,24 +199,13 @@ pub(super) fn jpeg_crop_reservation(entry: &TileEntry, tile: &MiraxTile) -> Opti
     {
         return None;
     }
-    let source_len = image.record.len;
-    let coefficients = lossless_crop_coefficient_bound(
+    Some(lossless_crop_reservation(
+        image.record.len,
         (image.expected_width, image.expected_height),
         entry.dimensions,
-    );
-    let output = lossless_crop_output_bound(source_len, entry.dimensions.0, entry.dimensions.1);
-    // The record, the marker segments parsing copies out of it, the
-    // coefficients and the output; `lossless_crop_coefficient_budget` sets
-    // aside the same amounts.
-    Some(
-        source_len
-            .saturating_mul(2)
-            .saturating_add(coefficients)
-            .saturating_add(output),
-    )
+    ))
 }
 
-/// Dimensions of an 8-bit truecolor PNG, from its leading IHDR chunk.
 fn png_rgb8_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     let header = data.get(..PNG_IHDR_END)?;
     let be32 = |offset: usize| u32::from_be_bytes(header[offset..offset + 4].try_into().unwrap());

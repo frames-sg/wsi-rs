@@ -1,125 +1,58 @@
-use super::model::{RawReadWindow, ZviCompression, ZviPlane, ZviSlide};
+use super::locations::plane_bits;
+use super::model::{ZviCompression, ZviPlane, ZviSlide};
 use super::*;
 use crate::core::limits::{checked_product_to_usize, MAX_DECODED_IMAGE_BYTES};
 
 impl ZviSlide {
+    /// `window` must lie inside `plane`, as `tile_source` ensures.
     pub(super) fn read_plane_window(
         &self,
-        plane_index: usize,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-    ) -> Result<CpuTile, WsiError> {
-        let plane = &self.planes[plane_index];
-        if x > plane.width
-            || y > plane.height
-            || x.saturating_add(w) > plane.width
-            || y.saturating_add(h) > plane.height
-        {
-            return Err(WsiError::TileRead {
-                col: 0,
-                row: 0,
-                level: 0u32,
-                reason: "ZVI plane window out of bounds".into(),
-            });
-        }
-
-        match plane.compression {
-            ZviCompression::Raw => self.read_raw_plane_window(plane, x, y, w, h),
-            ZviCompression::Zlib => self.read_zlib_plane_window(plane, x, y, w, h),
-            ZviCompression::Jpeg => self.read_jpeg_plane_window(plane, x, y, w, h),
-        }
-    }
-
-    fn read_raw_plane_window(
-        &self,
         plane: &ZviPlane,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
+        window: PixelRect,
     ) -> Result<CpuTile, WsiError> {
-        match plane.bytes_per_sample {
-            1 => {
-                let len = zvi_image_len(w, h, 1)?;
-                let mut samples = vec![0u8; len];
-                self.read_raw_rows(
-                    plane,
-                    RawReadWindow {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                        bytes_per_sample: 1,
-                    },
-                    &mut samples,
-                )?;
-                CpuTile::new(
-                    w,
-                    h,
-                    1,
-                    ColorSpace::Grayscale,
-                    CpuTileLayout::Interleaved,
-                    CpuTileData::u8(samples),
-                )
-            }
-            2 => {
-                let row_len = zvi_image_len(w, 1, 2)?;
-                let sample_len = zvi_image_len(w, h, 1)?;
-                let mut row_bytes = vec![0u8; row_len];
-                let mut samples = vec![0u16; sample_len];
-                let mut compound = self.compound.lock().unwrap_or_else(|e| e.into_inner());
-                let mut stream = compound.open_stream(&plane.stream_path)?;
-                for row in 0..h {
-                    let src_offset = plane
-                        .payload_offset
-                        .checked_add(
-                            (u64::from(y + row) * u64::from(plane.width) + u64::from(x)) * 2,
-                        )
-                        .ok_or_else(|| {
-                            WsiError::DisplayConversion("ZVI raw row offset overflow".into())
-                        })?;
-                    stream.seek(SeekFrom::Start(src_offset))?;
-                    stream.read_exact(&mut row_bytes)?;
-                    let dst = row as usize * w as usize;
-                    for (slot, bytes) in samples[dst..dst + w as usize]
-                        .iter_mut()
-                        .zip(row_bytes.as_chunks::<2>().0)
-                    {
-                        *slot = u16::from_le_bytes(*bytes);
-                    }
-                }
-                CpuTile::new(
-                    w,
-                    h,
-                    1,
-                    ColorSpace::Grayscale,
-                    CpuTileLayout::Interleaved,
-                    CpuTileData::u16(samples),
-                )
-            }
-            other => Err(WsiError::Unsupported {
-                reason: format!("unsupported ZVI raw sample byte depth {other}"),
-            }),
+        if plane.compression == ZviCompression::Jpeg {
+            return self.read_jpeg_plane_window(plane, window);
         }
+        let bits = plane_bits(plane)?;
+        let samples = self.plane_window_bytes(plane, window)?;
+        let data = if bits == 8 {
+            CpuTileData::u8(samples)
+        } else {
+            CpuTileData::u16(
+                samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|sample| u16::from_le_bytes(*sample))
+                    .collect(),
+            )
+        };
+        CpuTile::new(
+            window.width,
+            window.height,
+            1,
+            ColorSpace::Grayscale,
+            CpuTileLayout::Interleaved,
+            data,
+        )
     }
 
     fn read_raw_rows(
         &self,
         plane: &ZviPlane,
-        window: RawReadWindow,
+        window: PixelRect,
         destination: &mut [u8],
     ) -> Result<(), WsiError> {
         let mut compound = self.compound.lock().unwrap_or_else(|e| e.into_inner());
         let mut stream = compound.open_stream(&plane.stream_path)?;
-        let row_bytes = zvi_image_len(window.width, 1, window.bytes_per_sample)?;
+        let sample_bytes = u64::from(plane.bytes_per_sample);
+        let row_bytes = zvi_image_len(window.width, 1, sample_bytes)?;
         for row in 0..window.height {
             let src_offset = plane
                 .payload_offset
                 .checked_add(
                     (u64::from(window.y + row) * u64::from(plane.width) + u64::from(window.x))
-                        * window.bytes_per_sample,
+                        * sample_bytes,
                 )
                 .ok_or_else(|| WsiError::DisplayConversion("ZVI raw row offset overflow".into()))?;
             let dst = row as usize * row_bytes;
@@ -127,18 +60,6 @@ impl ZviSlide {
             stream.read_exact(&mut destination[dst..dst + row_bytes])?;
         }
         Ok(())
-    }
-
-    fn read_zlib_plane_window(
-        &self,
-        plane: &ZviPlane,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-    ) -> Result<CpuTile, WsiError> {
-        let decompressed = self.inflate_plane(plane)?;
-        crop_decoded_zvi_plane(plane, &decompressed, x, y, w, h)
     }
 
     fn inflate_plane(&self, plane: &ZviPlane) -> Result<Vec<u8>, WsiError> {
@@ -162,29 +83,22 @@ impl ZviSlide {
         Ok(decompressed)
     }
 
-    /// The little-endian sample bytes of a window of an uncompressed or zlib
-    /// plane, rows packed, as the plane stores them once inflated.
+    /// Returns packed little-endian rows. JPEG planes are unsupported. `window` must
+    /// lie inside `plane`, as `tile_source` ensures.
     pub(super) fn plane_window_bytes(
         &self,
         plane: &ZviPlane,
-        window: RawReadWindow,
+        window: PixelRect,
     ) -> Result<Vec<u8>, WsiError> {
-        if window.x.saturating_add(window.width) > plane.width
-            || window.y.saturating_add(window.height) > plane.height
-        {
-            return Err(WsiError::DisplayConversion(
-                "ZVI plane window out of bounds".into(),
-            ));
-        }
-        let mut samples =
-            vec![0u8; zvi_image_len(window.width, window.height, window.bytes_per_sample)?];
+        let sample_bytes = u64::from(plane.bytes_per_sample);
+        let mut samples = vec![0u8; zvi_image_len(window.width, window.height, sample_bytes)?];
         match plane.compression {
             ZviCompression::Raw => self.read_raw_rows(plane, window, &mut samples)?,
             ZviCompression::Zlib => {
                 let inflated = self.inflate_plane(plane)?;
-                let row_bytes = zvi_image_len(window.width, 1, window.bytes_per_sample)?;
-                let stride = zvi_image_len(plane.width, 1, window.bytes_per_sample)?;
-                let left = zvi_image_len(window.x, 1, window.bytes_per_sample)?;
+                let row_bytes = zvi_image_len(window.width, 1, sample_bytes)?;
+                let stride = zvi_image_len(plane.width, 1, sample_bytes)?;
+                let left = zvi_image_len(window.x, 1, sample_bytes)?;
                 for (row, destination) in samples.chunks_exact_mut(row_bytes).enumerate() {
                     let start = (window.y as usize + row) * stride + left;
                     let source = inflated.get(start..start + row_bytes).ok_or_else(|| {
@@ -205,27 +119,34 @@ impl ZviSlide {
     fn read_jpeg_plane_window(
         &self,
         plane: &ZviPlane,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
+        window: PixelRect,
     ) -> Result<CpuTile, WsiError> {
         let jpeg = self.read_plane_payload(plane)?;
-        decode_jpeg_rgb_region(
-            &jpeg,
-            plane.width,
-            plane.height,
-            j2k_jpeg::Rect { x, y, w, h },
-        )
+        let region = j2k_jpeg::Rect {
+            x: window.x,
+            y: window.y,
+            w: window.width,
+            h: window.height,
+        };
+        decode_jpeg_rgb_region(&jpeg, plane.width, plane.height, region)
     }
 
     pub(super) fn read_plane_payload(&self, plane: &ZviPlane) -> Result<Vec<u8>, WsiError> {
+        self.read_payload_prefix(plane, plane.payload_length)
+    }
+
+    /// Returns at most `limit` bytes from the start of the payload.
+    pub(super) fn read_payload_prefix(
+        &self,
+        plane: &ZviPlane,
+        limit: u64,
+    ) -> Result<Vec<u8>, WsiError> {
         let mut compound = self.compound.lock().unwrap_or_else(|e| e.into_inner());
         let mut stream = compound.open_stream(&plane.stream_path)?;
         stream.seek(SeekFrom::Start(plane.payload_offset))?;
         let mut payload = vec![
             0;
-            usize::try_from(plane.payload_length).map_err(|_| {
+            usize::try_from(plane.payload_length.min(limit)).map_err(|_| {
                 WsiError::DisplayConversion("ZVI payload length exceeds address space".into())
             })?
         ];
@@ -241,66 +162,6 @@ fn zvi_image_len(width: u32, height: u32, bytes_per_pixel: u64) -> Result<usize,
         "ZVI image",
     )
     .map_err(WsiError::DisplayConversion)
-}
-
-fn crop_decoded_zvi_plane(
-    plane: &ZviPlane,
-    data: &[u8],
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-) -> Result<CpuTile, WsiError> {
-    match plane.bytes_per_sample {
-        1 => {
-            let mut samples = vec![0u8; zvi_image_len(w, h, 1)?];
-            for row in 0..h as usize {
-                let src = ((y as usize + row) * plane.width as usize + x as usize)
-                    .checked_mul(plane.bytes_per_sample as usize)
-                    .ok_or_else(|| {
-                        WsiError::DisplayConversion("ZVI decoded offset overflow".into())
-                    })?;
-                let dst = row * w as usize;
-                samples[dst..dst + w as usize].copy_from_slice(&data[src..src + w as usize]);
-            }
-            CpuTile::new(
-                w,
-                h,
-                1,
-                ColorSpace::Grayscale,
-                CpuTileLayout::Interleaved,
-                CpuTileData::u8(samples),
-            )
-        }
-        2 => {
-            let mut samples = vec![0u16; zvi_image_len(w, h, 1)?];
-            for row in 0..h as usize {
-                let src = ((y as usize + row) * plane.width as usize + x as usize)
-                    .checked_mul(2)
-                    .ok_or_else(|| {
-                        WsiError::DisplayConversion("ZVI decoded offset overflow".into())
-                    })?;
-                let dst = row * w as usize;
-                for (slot, bytes) in samples[dst..dst + w as usize]
-                    .iter_mut()
-                    .zip(data[src..src + w as usize * 2].as_chunks::<2>().0)
-                {
-                    *slot = u16::from_le_bytes(*bytes);
-                }
-            }
-            CpuTile::new(
-                w,
-                h,
-                1,
-                ColorSpace::Grayscale,
-                CpuTileLayout::Interleaved,
-                CpuTileData::u16(samples),
-            )
-        }
-        other => Err(WsiError::Unsupported {
-            reason: format!("unsupported ZVI decoded sample byte depth {other}"),
-        }),
-    }
 }
 
 #[cfg(test)]

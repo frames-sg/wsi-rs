@@ -43,8 +43,7 @@ pub struct Workload {
     pub reads: Vec<ReadSpec>,
 }
 
-/// A read clamped to a level's workload extent, and how far its origin can
-/// move along each axis without leaving that extent.
+/// A read size and the farthest origin that keeps it inside the level's workload extent.
 struct ReadWindow {
     width: u32,
     height: u32,
@@ -195,7 +194,6 @@ impl WorkloadPlan {
         ]
     }
 
-    /// A square read of `desired_side`, clamped to the level's workload extent.
     fn read_window(&self, level_index: usize, desired_side: u32) -> ReadWindow {
         let level = self.workload_extent(level_index);
         let width = u64::from(desired_side).min(level.width) as u32;

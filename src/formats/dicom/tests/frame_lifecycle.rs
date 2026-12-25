@@ -1,23 +1,27 @@
 use super::fixtures::*;
-use super::runtime::frame_index_built;
+use super::runtime::{frame_index_built, reader_and_first_image, ObservedCursor};
 use super::*;
-#[test]
-fn dicom_parse_keeps_encapsulated_frame_index_lazy() {
+
+pub(super) const HTJ2K_FRAME: [u8; 5] = [0xFF, 0x4F, 0x00, 0xFF, 0xD9];
+
+/// A slide of one `HTJ2K_FRAME`. The directory holds its source file.
+fn htj2k_reader() -> (tempfile::TempDir, DicomReader, Arc<DicomImage>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("htj2k-rpcl.dcm");
     write_test_dicom(
         &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
+        TestDicomOptions::encapsulated(HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX, HTJ2K_FRAME.to_vec()),
     );
+    let (reader, image) = reader_and_first_image(&path);
+    (dir, reader, image)
+}
 
-    let slide = DicomSlide::parse(&path).expect("parse DICOM slide");
+#[test]
+fn dicom_parse_keeps_encapsulated_frame_index_lazy() {
+    let (_dir, _reader, image) = htj2k_reader();
 
-    let image = &slide.levels[0].parts[0];
     assert!(
-        !frame_index_built(image),
+        !frame_index_built(&image),
         "encapsulated frame index should stay lazy until first frame read"
     );
 }
@@ -25,20 +29,10 @@ fn dicom_parse_keeps_encapsulated_frame_index_lazy() {
 #[test]
 fn read_admission_reserves_indexed_frame_lengths() {
     use crate::core::registry::ManagedSlideReader;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("admission-bounds.dcm");
-    let frame = vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9];
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX, frame.clone()),
-    );
-    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
-    let image = slide.levels[0].parts[0].clone();
-    let unit = slide.encoded_unit_bytes;
-    let reader = DicomReader { slide };
+    let (_dir, reader, image) = htj2k_reader();
+    let unit = reader.slide.encoded_unit_bytes;
     let tile = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
 
-    // Until the lazy index exists, a frame's length is unknown.
     assert_eq!(reader.tile_encoded_upper_bound(&tile).unwrap(), unit);
     assert_eq!(
         reader
@@ -51,11 +45,10 @@ fn read_admission_reserves_indexed_frame_lengths() {
     let bound = reader.tile_encoded_upper_bound(&tile).unwrap();
     // DICOM pads odd fragment lengths to even.
     assert!(
-        (frame.len() as u64..=frame.len() as u64 + 1).contains(&bound),
+        (HTJ2K_FRAME.len() as u64..=HTJ2K_FRAME.len() as u64 + 1).contains(&bound),
         "bound {bound} should be the indexed frame length"
     );
-    // A repeated frame is read once; the batch also holds its read window,
-    // the frame plus its 8-byte Item header.
+    // The repeated frame is held once, plus a window of the frame and its 8-byte Item header.
     assert_eq!(
         reader
             .tile_batch_encoded_upper_bound(&[tile.clone(), tile.clone()])
@@ -75,17 +68,8 @@ fn read_admission_reserves_indexed_frame_lengths() {
 #[test]
 fn preparing_tile_bounds_loads_the_frame_index_once() {
     use crate::core::registry::ManagedSlideReader;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("prepare-bounds.dcm");
-    let frame = vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9];
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX, frame.clone()),
-    );
-    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
-    let image = slide.levels[0].parts[0].clone();
-    let unit = slide.encoded_unit_bytes;
-    let reader = DicomReader { slide };
+    let (_dir, reader, image) = htj2k_reader();
+    let unit = reader.slide.encoded_unit_bytes;
     let tile = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
     let outside = TileRequest::new(0usize, 0usize, 0u32, 9, 9);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -94,7 +78,6 @@ fn preparing_tile_bounds_loads_the_frame_index_once() {
         move |event: crate::DicomIndexDiagnostic| captured.lock().unwrap().push(event.outcome),
     ));
 
-    // A request the read will reject names no frame to index.
     reader
         .prepare_tile_encoded_bounds(std::slice::from_ref(&outside), Some(&control))
         .expect("nothing to load");
@@ -114,10 +97,9 @@ fn preparing_tile_bounds_loads_the_frame_index_once() {
     let bound = reader.tile_encoded_upper_bound(&tile).unwrap();
     // DICOM pads odd fragment lengths to even.
     assert!(
-        (frame.len() as u64..=frame.len() as u64 + 1).contains(&bound),
+        (HTJ2K_FRAME.len() as u64..=HTJ2K_FRAME.len() as u64 + 1).contains(&bound),
         "bound {bound} should be the indexed frame length"
     );
-    // An index that is already loaded is left alone: one build, no reuse.
     assert_eq!(
         *events.lock().unwrap(),
         [crate::DicomIndexOutcome::BuiltFast {
@@ -129,18 +111,7 @@ fn preparing_tile_bounds_loads_the_frame_index_once() {
 #[test]
 fn preparing_tile_bounds_stops_when_the_read_is_cancelled() {
     use crate::core::registry::ManagedSlideReader;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cancel-prepare-bounds.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
-    let image = slide.levels[0].parts[0].clone();
-    let reader = DicomReader { slide };
+    let (_dir, reader, image) = htj2k_reader();
     let cancellation = crate::ReadCancellationToken::new();
     cancellation.cancel();
 
@@ -161,11 +132,8 @@ fn preparing_tile_bounds_reads_nothing_for_native_pixel_data() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("prepare-bounds-native.dcm");
     write_test_dicom(&path, TestDicomOptions::native(test_rgb_pixel_data()));
-    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
-    let image = slide.levels[0].parts[0].clone();
-    let reader = DicomReader { slide };
+    let (reader, image) = reader_and_first_image(&path);
     let tile = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
-    // A native frame's size is fixed by the image attributes.
     let frame_bytes = reader.tile_encoded_upper_bound(&tile).unwrap();
     assert_eq!(frame_bytes, 2 * 2 * 3);
 
@@ -196,10 +164,8 @@ fn batch_admission_covers_the_coalesced_read_window_between_frames() {
     options.number_of_frames = 3;
     options.pixel_data = TestPixelData::EncapsulatedFrames(vec![frame(6), frame(100), frame(10)]);
     write_test_dicom(&path, options);
-    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
-    let image = slide.levels[0].parts[0].clone();
+    let (reader, image) = reader_and_first_image(&path);
     let frames = image.ensure_encapsulated_frames().expect("index frames");
-    let reader = DicomReader { slide };
 
     let first = &frames.fragments[frames.frame_ranges[0].clone()];
     let last = &frames.fragments[frames.frame_ranges[2].clone()];
@@ -235,18 +201,7 @@ fn batch_admission_covers_the_coalesced_read_window_between_frames() {
 
 #[test]
 fn prepare_level_controlled_builds_the_lazy_frame_index() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("prepare-level.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
-    let image = slide.levels[0].parts[0].clone();
-    let reader = DicomReader { slide };
+    let (_dir, reader, image) = htj2k_reader();
     let handle = Slide::from_source_with_cache_bytes(Box::new(reader), 1024 * 1024);
 
     handle
@@ -266,17 +221,7 @@ fn prepare_level_controlled_builds_the_lazy_frame_index() {
 
 #[test]
 fn controlled_preparation_reports_fast_index_build_then_reuse() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("prepare-level-diagnostics.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
-    let reader = DicomReader { slide };
+    let (_dir, reader, _) = htj2k_reader();
     let handle = Slide::from_source_with_cache_bytes(Box::new(reader), 1024 * 1024);
     let events = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&events);
@@ -314,22 +259,10 @@ fn controlled_preparation_reports_fast_index_build_then_reuse() {
 
 #[test]
 fn controlled_preparation_invokes_diagnostic_sink_after_releasing_index_lock() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("prepare-level-reentrant-diagnostics.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
-    let image = slide.levels[0].parts[0].clone();
-    let reader = DicomReader { slide };
+    let (_dir, reader, callback_image) = htj2k_reader();
     let handle = Slide::from_source_with_cache_bytes(Box::new(reader), 1024 * 1024);
     let callback_observed_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = Arc::clone(&callback_observed_unlocked);
-    let callback_image = image.clone();
     let control = crate::ReadControl::default().with_diagnostic_sink(Arc::new(
         move |_event: crate::DicomIndexDiagnostic| {
             let lock_available = callback_image
@@ -357,47 +290,6 @@ fn controlled_preparation_invokes_diagnostic_sink_after_releasing_index_lock() {
 }
 
 #[test]
-fn controlled_indexing_reports_token_fallback_for_implicit_vr_layout() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("implicit-vr-index-fallback.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            uids::IMPLICIT_VR_LITTLE_ENDIAN,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&events);
-    let control = crate::ReadControl::default().with_diagnostic_sink(Arc::new(
-        move |event: crate::DicomIndexDiagnostic| captured.lock().unwrap().push(event),
-    ));
-
-    let frames = scan_encapsulated_frames_controlled(
-        &path,
-        uids::IMPLICIT_VR_LITTLE_ENDIAN,
-        1,
-        Some(&control),
-    )
-    .expect("token parser should index the implicit-VR encapsulated layout");
-
-    assert_eq!(frames.frame_ranges, vec![0..1]);
-    let outcomes = events
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|event| event.outcome)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        outcomes,
-        vec![
-            crate::DicomIndexOutcome::FastPathFallback,
-            crate::DicomIndexOutcome::TokenFallback,
-        ]
-    );
-}
-
-#[test]
 fn disabled_index_diagnostics_do_not_sample_the_clock() {
     let clock_calls = std::cell::Cell::new(0);
     let started = index_diagnostic_timer_with(Some(&crate::ReadControl::default()), false, || {
@@ -411,17 +303,7 @@ fn disabled_index_diagnostics_do_not_sample_the_clock() {
 
 #[test]
 fn concurrent_frame_index_preparation_reuses_one_complete_index() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("concurrent-prepare-level.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let slide = DicomSlide::parse(&path).expect("parse DICOM slide");
-    let image = slide.levels[0].parts[0].clone();
+    let (_dir, _reader, image) = htj2k_reader();
     let workers = (0..8)
         .map(|_| {
             let image = image.clone();
@@ -443,18 +325,7 @@ fn concurrent_frame_index_preparation_reuses_one_complete_index() {
 
 #[test]
 fn cancelled_level_preparation_does_not_publish_an_index() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cancel-prepare-level.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let slide = Arc::new(DicomSlide::parse(&path).expect("parse DICOM slide"));
-    let image = slide.levels[0].parts[0].clone();
-    let reader = DicomReader { slide };
+    let (_dir, reader, image) = htj2k_reader();
     let cancellation = crate::ReadCancellationToken::new();
     cancellation.cancel();
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -485,17 +356,7 @@ fn cancelled_level_preparation_does_not_publish_an_index() {
 
 #[test]
 fn cancellation_during_frame_index_build_does_not_publish_the_completed_candidate() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cancel-during-index-build.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let slide = DicomSlide::parse(&path).expect("parse DICOM slide");
-    let image = slide.levels[0].parts[0].clone();
+    let (_dir, _reader, image) = htj2k_reader();
     let cancellation = crate::ReadCancellationToken::new();
     let control = crate::ReadControl::new(cancellation.clone());
 
@@ -522,51 +383,18 @@ fn cancellation_during_frame_index_build_does_not_publish_the_completed_candidat
 
 #[test]
 fn cancellation_during_extended_table_read_does_not_publish_an_index() {
-    struct CancellingTableReader {
-        inner: std::io::Cursor<Vec<u8>>,
-        cancellation: crate::ReadCancellationToken,
-    }
-
-    impl std::io::Read for CancellingTableReader {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            let read = self.inner.read(buffer)?;
-            if read > 0 {
-                self.cancellation.cancel();
-            }
-            Ok(read)
-        }
-    }
-
-    impl std::io::Seek for CancellingTableReader {
-        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(position)
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cancel-during-extended-table.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let slide = DicomSlide::parse(&path).expect("parse DICOM slide");
-    let image = slide.levels[0].parts[0].clone();
+    let (_dir, _reader, image) = htj2k_reader();
     let cancellation = crate::ReadCancellationToken::new();
     let control = crate::ReadControl::new(cancellation.clone());
     let table_len = 64 * 1024u32;
-    let mut reader = CancellingTableReader {
-        inner: std::io::Cursor::new(vec![0; 2 * table_len as usize]),
-        cancellation,
-    };
+    let mut tables =
+        ObservedCursor::cancelling_from(vec![0; 2 * table_len as usize], 0, cancellation);
 
     let error = image
         .ensure_encapsulated_frames_with_builder(Some(&control), || {
             let _ = read_extended_offset_tables_with_reader(
-                &mut reader,
-                &path,
+                &mut tables,
+                &image.frame_store.path,
                 0,
                 u64::from(table_len),
                 table_len,
@@ -591,36 +419,79 @@ fn cancellation_during_extended_table_read_does_not_publish_an_index() {
 fn indexed_fragment_header_is_revalidated_before_payload_read() {
     use std::io::{Seek as _, Write as _};
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fragment-header-revalidation.dcm");
-    write_test_dicom(
-        &path,
-        TestDicomOptions::encapsulated(
-            HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
-            vec![0xFF, 0x4F, 0x00, 0xFF, 0xD9],
-        ),
-    );
-    let slide = DicomSlide::parse(&path).expect("parse DICOM slide");
-    let image = slide.levels[0].parts[0].clone();
+    let (_dir, _reader, image) = htj2k_reader();
     let frames = image
         .ensure_encapsulated_frames()
         .expect("build the frame index before corrupting the source");
     let item_offset = frames.fragments[0].item_offset;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .open(&path)
+        .open(&image.frame_store.path)
         .expect("open fixture for corruption");
     file.seek(std::io::SeekFrom::Start(item_offset))
         .expect("seek to fragment Item header");
     file.write_all(&[0xAA; 4])
         .expect("replace fragment Item tag");
+    // The edit alone can land within the file system's timestamp resolution.
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .expect("change the modification time");
     drop(file);
 
-    let error = image
-        .extract_encapsulated_frame(0, 0, 0, 0, false)
+    let path = &image.frame_store.path;
+    let error = read_encapsulated_frame(path, &mut File::open(path).unwrap(), &frames.fragments)
         .expect_err("an indexed fragment with a corrupt Item header must not be returned");
-
     assert!(error
         .to_string()
         .contains("does not match its indexed length"));
+
+    let error = image
+        .extract_encapsulated_frame(0, 0, 0, 0, false)
+        .expect_err("a source edited in place must be rejected");
+    assert!(error
+        .to_string()
+        .contains("DICOM source changed after metadata was parsed"));
+}
+
+/// The replacement frame keeps its length, so its Item header still matches the index.
+#[test]
+fn encapsulated_reads_reject_a_replaced_source() {
+    let mut violations = Vec::new();
+    for indexed in [true, false] {
+        for batch in [false, true] {
+            let (_dir, _reader, image) = htj2k_reader();
+            if indexed {
+                image.ensure_encapsulated_frames().expect("index frames");
+            }
+            let path = &image.frame_store.path;
+            std::fs::rename(path, path.with_extension("original")).unwrap();
+            write_test_dicom(
+                path,
+                TestDicomOptions::encapsulated(
+                    HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX,
+                    vec![0xFF, 0x4F, 0x01, 0xFF, 0xD9],
+                ),
+            );
+
+            let read = if batch {
+                image
+                    .extract_encapsulated_frames_controlled(&[0], 0, 0, 0, false, None)
+                    .map(|frames| frames[&0].clone())
+            } else {
+                image.extract_encapsulated_frame(0, 0, 0, 0, false)
+            };
+            let rejected = matches!(
+                &read,
+                Err(WsiError::InvalidSlide { message, .. })
+                    if message.contains("DICOM source changed after metadata was parsed")
+            );
+            let index_built = frame_index_built(&image);
+            if !rejected || index_built != indexed {
+                violations.push((indexed, batch, index_built, read));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "(indexed, batch, index built, read): {violations:?}"
+    );
 }

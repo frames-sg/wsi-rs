@@ -1,11 +1,8 @@
-//! Full-range YCbCr to RGB conversion. Eight-bit samples go through the
-//! lookup tables OpenSlide 4.0.1 uses, so CPU, Metal and OpenSlide agree to
-//! the bit.
+//! Full-range YCbCr to RGB conversion. Eight-bit samples use OpenSlide 4.0.1's
+//! lookup tables so CPU, Metal and OpenSlide agree to the bit.
 
 const CHROMA_VALUES: usize = 256;
 
-// Full-range YCbCr to RGB coefficients as integer ratios: the red and blue
-// terms are over `RED_BLUE_SCALE`, the green terms over `GREEN_SCALE`.
 const RED_FROM_CR: i64 = 1_402;
 const BLUE_FROM_CB: i64 = 1_772;
 const RED_BLUE_SCALE: i64 = 1_000;
@@ -55,8 +52,7 @@ const fn build_ycbcr_tables() -> YcbcrTables {
 // half-unit in the green Cb term, before combining green in 16-bit fixed point.
 static YCBCR_TABLES: YcbcrTables = build_ycbcr_tables();
 
-/// Constant-buffer order shared with the Metal converter: red, green Cb,
-/// green Cr, blue. Widening the short terms preserves every CPU table value.
+/// Table order (red, green Cb, green Cr, blue) must match the Metal converter.
 #[cfg(feature = "metal")]
 pub(crate) fn ycbcr_shader_tables() -> [i32; CHROMA_VALUES * 4] {
     let mut values = [0; CHROMA_VALUES * 4];
@@ -74,7 +70,6 @@ fn clamp_u8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-/// One 8-bit full-range YCbCr pixel as RGB.
 #[inline]
 pub(crate) fn ycbcr_to_rgb_u8(yy: u8, cb: u8, cr: u8) -> [u8; 3] {
     let yy = i32::from(yy);
@@ -87,8 +82,7 @@ pub(crate) fn ycbcr_to_rgb_u8(yy: u8, cb: u8, cr: u8) -> [u8; 3] {
     ]
 }
 
-/// One full-range YCbCr pixel of `bits_stored`-bit samples (1 to 16) as RGB.
-/// Each term is rounded from the exact ratio; no table covers 16 bits.
+/// `bits_stored` must be 1 to 16. Terms round the exact ratios, not table values.
 pub(crate) fn ycbcr_to_rgb_u16(y: u16, cb: u16, cr: u16, bits_stored: u8) -> [u16; 3] {
     let midpoint = 1_i64 << (bits_stored - 1);
     let max = (1_i64 << bits_stored) - 1;

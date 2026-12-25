@@ -4,19 +4,20 @@ use super::*;
 
 const ZVI_HEADER_PROBE_BYTES: usize = 4096;
 
+/// Also returns the length of the whole stream.
 pub(super) fn read_zvi_header(
     compound: &mut CompoundFile<File>,
     stream_path: &str,
     budget: &OpenBudget,
-) -> Result<ZviImageHeader, WsiError> {
-    let data = read_stream_prefix_with_budget(
+) -> Result<(ZviImageHeader, u64), WsiError> {
+    let (data, stream_length) = read_stream_prefix_with_budget(
         compound,
         stream_path,
         ZVI_HEADER_PROBE_BYTES,
         "ZVI image header",
         budget,
     )?;
-    parse_zvi_header(&data)
+    Ok((parse_zvi_header(&data)?, stream_length))
 }
 
 fn parse_zvi_header(data: &[u8]) -> Result<ZviImageHeader, WsiError> {
@@ -48,21 +49,14 @@ fn parse_zvi_header(data: &[u8]) -> Result<ZviImageHeader, WsiError> {
     let bytes_per_sample = checked_dimension(reader.read_i32()?)?;
     reader.skip(4)?;
     let valid = reader.read_i32()?;
-    let payload_offset = reader.position() as u64;
+    let header_end = reader.position() as u64;
     let check = reader.read_bytes(4)?;
-    let compression = if matches!(valid, 0 | 1) {
-        if check == b"WZL\0" || &check[..3] == b"WZL" {
-            ZviCompression::Zlib
-        } else {
-            ZviCompression::Jpeg
-        }
+    let (compression, payload_offset) = if !matches!(valid, 0 | 1) {
+        (ZviCompression::Raw, header_end)
+    } else if check.starts_with(b"WZL") {
+        (ZviCompression::Zlib, header_end + 8)
     } else {
-        ZviCompression::Raw
-    };
-    let payload_offset = if compression == ZviCompression::Zlib {
-        payload_offset + 8
-    } else {
-        payload_offset
+        (ZviCompression::Jpeg, header_end)
     };
 
     Ok(ZviImageHeader {

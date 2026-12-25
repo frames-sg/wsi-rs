@@ -1,7 +1,7 @@
 use super::*;
 
 impl CoreLedger {
-    /// A private ledger, so tests control idle cores without other tests.
+    /// Private, so concurrent tests cannot change its idle cores.
     fn with_cores(cores: usize) -> &'static Self {
         let ledger: &'static Self = Box::leak(Box::new(Self::new()));
         ledger
@@ -82,8 +82,8 @@ fn current_thread(_: &u64) -> std::thread::ThreadId {
     std::thread::current().id()
 }
 
-#[test]
-fn shared_cpu_work_never_waits_for_helpers_that_have_not_started() {
+/// The pool's only worker stays busy until the sender releases it.
+fn blocked_one_worker_pool() -> (ThreadPool, std::sync::mpsc::Sender<()>) {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
@@ -95,7 +95,12 @@ fn shared_cpu_work_never_waits_for_helpers_that_have_not_started() {
         blocked.recv().unwrap();
     });
     is_blocked.recv().unwrap();
-    // Every helper queues behind the blocked worker; the caller runs all jobs.
+    (pool, release)
+}
+
+#[test]
+fn shared_cpu_work_never_waits_for_helpers_that_have_not_started() {
+    let (pool, release) = blocked_one_worker_pool();
     let threads = share_cpu_work_on(
         CoreLedger::with_cores(4),
         Some(&pool),
@@ -110,20 +115,9 @@ fn job_marker(_: &Arc<()>) {}
 
 #[test]
 fn shared_cpu_work_releases_job_data_before_queued_helpers_start() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let (release, blocked) = std::sync::mpsc::channel::<()>();
-    let (started, is_blocked) = std::sync::mpsc::channel();
-    pool.spawn(move || {
-        started.send(()).unwrap();
-        blocked.recv().unwrap();
-    });
-    is_blocked.recv().unwrap();
+    let (pool, release) = blocked_one_worker_pool();
     let marker = Arc::new(());
     let jobs = (0..8).map(|_| Arc::clone(&marker)).collect();
-    // Helpers stay queued behind the blocked worker after the caller returns.
     share_cpu_work_on(CoreLedger::with_cores(4), Some(&pool), jobs, job_marker);
     assert_eq!(
         Arc::strong_count(&marker),
@@ -172,7 +166,6 @@ fn shared_cpu_work_recruits_cores_that_become_idle_mid_batch() {
         .num_threads(2)
         .build()
         .unwrap();
-    // Another read holds the second core when the batch starts.
     let other_read = ledger.enter();
     let probe = Arc::new(LateCoreProbe::default());
     let jobs = (0..2_000)
@@ -229,17 +222,7 @@ fn record_work_with_late_callers(job: &(usize, Arc<LateCoreProbe>)) {
 fn shared_cpu_helpers_retire_when_new_callers_occupy_their_cores() {
     use std::sync::atomic::Ordering::SeqCst;
     let ledger = CoreLedger::with_cores(2);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let (release, blocked) = std::sync::mpsc::channel::<()>();
-    let (started, is_blocked) = std::sync::mpsc::channel();
-    pool.spawn(move || {
-        started.send(()).unwrap();
-        blocked.recv().unwrap();
-    });
-    is_blocked.recv().unwrap();
+    let (pool, release) = blocked_one_worker_pool();
     let probe = Arc::new(LateCoreProbe::default());
     let jobs = (0..32).map(|index| (index, Arc::clone(&probe))).collect();
     std::thread::scope(|scope| {
@@ -248,8 +231,7 @@ fn shared_cpu_helpers_retire_when_new_callers_occupy_their_cores() {
         while !probe.started.load(SeqCst) {
             std::thread::yield_now();
         }
-        // The helper was reserved when a core was idle. A new caller takes
-        // that core before the pool can start it.
+        // A new caller takes the reserved core before the pool can start its helper.
         let _other_read = ledger.enter();
         release.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

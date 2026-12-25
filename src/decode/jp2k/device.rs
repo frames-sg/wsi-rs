@@ -22,8 +22,7 @@ pub(crate) fn decode_batch_jp2k_metal(
         .collect()
 }
 
-/// Decodes regions of one codestream on Metal, each `(region, reduction)` in
-/// full-resolution coordinates, as one batch sharing the codestream's bytes.
+/// `regions` pairs full-resolution rectangles with reduction levels.
 #[cfg(feature = "metal")]
 pub(crate) fn decode_region_batch_jp2k_metal(
     source: &super::CodestreamSource,
@@ -66,23 +65,18 @@ pub(crate) fn decode_batch_jp2k_cuda(
     super::cuda::decode_prepared_jobs(jobs.iter().map(prepare_jp2k_job).collect(), sessions)
 }
 
-/// Device batch windows bound both the image count and the decoded bytes. A
-/// byte target alone admits more small images and makes native workspace
-/// retention depend on that count; larger windows raised process RSS above the
-/// 10% gate. This is an execution target, not an output limit: an individually
-/// larger image still executes alone under the existing admission rules.
+/// A byte limit alone admits many small images and retains too much native
+/// workspace. An image over the window target still runs alone if admitted.
 pub(crate) const DEVICE_WINDOW_MAX_IMAGES: usize = 16;
 pub(crate) const DEVICE_WINDOW_TARGET_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Bytes one decoded image counts against a device window: 4 per pixel for
-/// every backend, so Metal and CUDA size windows alike.
+/// Counts 4 bytes per pixel on every backend so Metal and CUDA windows match.
 pub(crate) fn device_window_bytes(width: u32, height: u32) -> u64 {
     u64::from(width)
         .saturating_mul(u64::from(height))
         .saturating_mul(4)
 }
 
-/// One device batch window filled in decode order.
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 pub(super) struct DeviceWindow {
     images: usize,
@@ -100,8 +94,7 @@ impl DeviceWindow {
         }
     }
 
-    /// Admits the next `width`x`height` image unless the window is full. The
-    /// first image is always admitted, however large.
+    /// Always admits the first image, however large.
     pub(super) fn admit(&mut self, width: u32, height: u32) -> bool {
         let next = device_window_bytes(width, height);
         if self.images == DEVICE_WINDOW_MAX_IMAGES

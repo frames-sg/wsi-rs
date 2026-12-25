@@ -1,6 +1,8 @@
 use super::helpers::*;
 use super::*;
-use crate::core::limits::{checked_product_to_usize, MAX_DECODED_IMAGE_BYTES};
+use crate::core::limits::{
+    checked_product_to_usize, MAX_COMPRESSED_INPUT_BYTES, MAX_DECODED_IMAGE_BYTES,
+};
 use crate::formats::geometry::irregular_extra_tiles;
 use crate::formats::ini::parse_ini_file_with_budget;
 
@@ -77,7 +79,7 @@ pub(super) fn parse_mirax_ini_with_budget(
 ) -> Result<ParsedIni, WsiError> {
     let mut parsed = parse_ini_file_with_budget(
         path,
-        SLIDEDAT_MAX_SIZE.max(KEY_FILE_MAX_SIZE),
+        SLIDEDAT_MAX_SIZE,
         |path| WsiError::invalid_slide(path, "MIRAX key file too large"),
         true,
         budget,
@@ -122,14 +124,12 @@ pub(super) fn process_hier_data_pages_from_indexfile<R: Read + Seek>(
         quickhash_files,
         open_budget,
     } = context;
-    // Thousands of image records refer to a small set of data files. Retain
-    // each path once instead of allocating a full PathBuf for every image.
+    // Thousands of image records share each data file, so retain its path once.
     let datafile_paths: Vec<Arc<Path>> = datafile_paths
         .iter()
         .map(|path| Arc::from(path.as_path()))
         .collect();
-    // Records are four adjacent i32 fields. Bound read-ahead while avoiding a
-    // file read for every field; BufReader also handles absolute page seeks.
+    // Avoid a file read per i32 field. The small buffer bounds read-ahead.
     let mut buffered_index = std::io::BufReader::with_capacity(8 * 1024, index_file);
     let index_file = &mut buffered_index;
     let mut image_number = 0u32;
@@ -301,8 +301,8 @@ pub(super) fn insert_tile(
     tile_x: i64,
     tile_y: i64,
 ) {
-    let offset_x = pos_x - tile_x as f64 * params.tile_advance_x;
-    let offset_y = pos_y - tile_y as f64 * params.tile_advance_y;
+    let offset_x = pos_x - tile_x as f64 * level.tile_advance_x;
+    let offset_y = pos_y - tile_y as f64 * level.tile_advance_y;
     let descriptor_index = level.descriptors.len();
     let fractional = image.resample;
     let mut entry = if fractional {
@@ -346,8 +346,8 @@ pub(super) fn insert_tile(
     let extras = irregular_extra_tiles(
         offset_x,
         offset_y,
-        params.tile_advance_x,
-        params.tile_advance_y,
+        level.tile_advance_x,
+        level.tile_advance_y,
         level.tile_width,
         level.tile_height,
     );
@@ -398,8 +398,10 @@ pub(super) fn load_slide_positions(
 
     if let Some(record) = vimslide_record.or(stitching_record) {
         let record = read_nonhier_record(path, index_file, datafile_paths, nonhier_root, record)?;
-        let mut buffer = read_record_bytes_fields(&record.path, record.offset, record.len)?;
-        if stitching_record == Some(record.index) {
+        // Positions are metadata, so the configured encoded image limit does not apply.
+        let mut buffer = open_and_read_record(&record, MAX_COMPRESSED_INPUT_BYTES)?;
+        // Only the stitching layer is compressed.
+        if vimslide_record.is_none() {
             let inflated = crate::core::compression::decode_zlib_bounded(&buffer, expected_size)
                 .map_err(|err| {
                     WsiError::invalid_slide(
@@ -536,23 +538,9 @@ pub(super) fn build_associated_records(
             continue;
         };
         let record = read_nonhier_record(path, index_file, datafile_paths, nonhier_root, recordno)?;
-        associated.insert(
-            name.into(),
-            MiraxRecord {
-                path: Arc::from(record.path),
-                offset: record.offset,
-                len: record.len,
-            },
-        );
+        associated.insert(name.into(), record);
     }
     Ok(associated)
-}
-
-struct MiraxNonHierRecord {
-    index: i32,
-    path: PathBuf,
-    offset: u64,
-    len: u64,
 }
 
 fn read_nonhier_record(
@@ -561,7 +549,7 @@ fn read_nonhier_record(
     datafile_paths: &[PathBuf],
     nonhier_root: u64,
     record_index: i32,
-) -> Result<MiraxNonHierRecord, WsiError> {
+) -> Result<MiraxRecord, WsiError> {
     if record_index < 0 {
         return Err(WsiError::invalid_slide(
             path,
@@ -607,9 +595,8 @@ fn read_nonhier_record(
     let datafile = datafile_paths.get(fileno as usize).ok_or_else(|| {
         WsiError::invalid_slide(path, format!("invalid MIRAX data file {fileno}"))
     })?;
-    Ok(MiraxNonHierRecord {
-        index: record_index,
-        path: datafile.clone(),
+    Ok(MiraxRecord {
+        path: Arc::from(datafile.as_path()),
         offset: offset as u64,
         len: len as u64,
     })
@@ -642,13 +629,12 @@ pub(super) fn get_associated_image_nonhier_offset(
     path: &Path,
     ini: &ParsedIni,
     nonhier_count: i32,
-    group: &str,
     target_name: &str,
     target_value: &str,
     target_format_key: &str,
 ) -> Result<Option<i32>, WsiError> {
     let Some((offset, section_name)) =
-        get_nonhier_val_offset(path, ini, nonhier_count, group, target_name, target_value)?
+        get_nonhier_val_offset(path, ini, nonhier_count, target_name, target_value)?
     else {
         return Ok(None);
     };
@@ -669,11 +655,10 @@ pub(super) fn get_nonhier_name_offset(
     path: &Path,
     ini: &ParsedIni,
     nonhier_count: i32,
-    group: &str,
     target_name: &str,
 ) -> Result<Option<i32>, WsiError> {
     Ok(
-        get_nonhier_name_offset_helper(path, ini, nonhier_count, group, target_name)?
+        get_nonhier_name_offset_helper(path, ini, nonhier_count, target_name)?
             .map(|(offset, _, _)| offset),
     )
 }
@@ -682,19 +667,15 @@ pub(super) fn get_nonhier_val_offset(
     path: &Path,
     ini: &ParsedIni,
     nonhier_count: i32,
-    group: &str,
     target_name: &str,
     target_value: &str,
 ) -> Result<Option<(i32, String)>, WsiError> {
     let Some((mut offset, name_count, name_index)) =
-        get_nonhier_name_offset_helper(path, ini, nonhier_count, group, target_name)?
+        get_nonhier_name_offset_helper(path, ini, nonhier_count, target_name)?
     else {
         return Ok(None);
     };
-    let group_map = ini
-        .groups
-        .get(group)
-        .ok_or_else(|| WsiError::invalid_slide(path, format!("missing MIRAX group {group}")))?;
+    let group_map = hierarchical_group(path, ini)?;
     for i in 0..name_count {
         let value = required_ini_string(
             path,
@@ -714,17 +695,22 @@ pub(super) fn get_nonhier_val_offset(
     Ok(None)
 }
 
-pub(super) fn get_nonhier_name_offset_helper(
+fn hierarchical_group<'a>(
+    path: &Path,
+    ini: &'a ParsedIni,
+) -> Result<&'a HashMap<String, String>, WsiError> {
+    ini.groups.get(GROUP_HIERARCHICAL).ok_or_else(|| {
+        WsiError::invalid_slide(path, format!("missing MIRAX group {GROUP_HIERARCHICAL}"))
+    })
+}
+
+fn get_nonhier_name_offset_helper(
     path: &Path,
     ini: &ParsedIni,
     nonhier_count: i32,
-    group: &str,
     target_name: &str,
 ) -> Result<Option<(i32, i32, i32)>, WsiError> {
-    let group_map = ini
-        .groups
-        .get(group)
-        .ok_or_else(|| WsiError::invalid_slide(path, format!("missing MIRAX group {group}")))?;
+    let group_map = hierarchical_group(path, ini)?;
     let mut offset = 0;
     for i in 0..nonhier_count {
         let name = required_ini_string(path, group_map, &fmt_key(KEY_NONHIER_NAME, i))?;

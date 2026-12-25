@@ -1,8 +1,6 @@
 use super::*;
 
-// ── Arc blanket impls ─────────────────────────────────────────────
-// Enable a single Arc<T> to be registered as both FormatProbe and
-// DatasetReader when T implements both traits. Used by TiffFamilyBackend.
+// Lets one `Arc<T>` register as both probe and reader.
 
 impl<T: FormatProbe> FormatProbe for Arc<T> {
     fn probe(&self, path: &Path) -> Result<ProbeResult, WsiError> {
@@ -35,8 +33,6 @@ impl<T: ConfiguredDatasetReader> ConfiguredDatasetReader for Arc<T> {
         (**self).open_with_config(path, config)
     }
 }
-
-// ── Format registry ────────────────────────────────────────────────
 
 #[derive(Default)]
 pub struct FormatRegistry {
@@ -94,8 +90,8 @@ impl FormatRegistry {
         });
     }
 
-    /// Registers the `.svcache` backend. Only a registry with it lets
-    /// `Slide::open_with_options` redirect an open to a fresh `.svcache`.
+    /// `Slide::open_with_options` redirects an open to a fresh `.svcache` only when
+    /// this backend is registered.
     pub(crate) fn register_svcache(
         &mut self,
         probe: impl ConfiguredFormatProbe + 'static,
@@ -124,7 +120,6 @@ impl FormatRegistry {
         Ok(managed)
     }
 
-    /// Probe all backends and open the best match with the supplied cache policy.
     pub(crate) fn open_with_config(
         &self,
         path: &Path,

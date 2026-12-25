@@ -1,4 +1,5 @@
 use crate::decode::jp2k::{decode_jp2k_to_sample_buffer, Jp2kColorSpace};
+use crate::test_support::{expect_error, load_fixture_rgb};
 use std::fs;
 
 use tempfile::TempDir;
@@ -17,13 +18,6 @@ fn write_fixture(extension: &str, bytes: &[u8]) -> RawJp2kFixture {
     let path = temp.path().join(format!("synthetic.{extension}"));
     fs::write(&path, bytes).expect("write raw JP2K fixture");
     RawJp2kFixture { _temp: temp, path }
-}
-
-fn expect_error<T>(result: Result<T, WsiError>, context: &str) -> WsiError {
-    match result {
-        Ok(_) => panic!("{context}"),
-        Err(error) => error,
-    }
 }
 
 #[test]
@@ -83,7 +77,7 @@ fn open_exposes_codestream_resolution_levels_and_decodes_the_codestream() {
     assert_eq!(series.channels[0].name.as_deref(), Some("R"));
     assert_eq!(series.channels[1].color, Some([0, 255, 0]));
     assert_eq!(series.channels[2].name.as_deref(), Some("B"));
-    // Two wavelet decompositions yield two reduced levels that round up.
+    // The fixture has two wavelet decompositions.
     let levels = series
         .levels
         .iter()
@@ -230,13 +224,6 @@ fn region_tiles_are_codestream_windows_and_raw_reads_locate_them() {
     }
 }
 
-fn load_ppm(bytes: &[u8]) -> image::RgbImage {
-    image::load_from_memory_with_format(bytes, image::ImageFormat::Pnm)
-        .expect("decode PPM reference")
-        .to_rgb8()
-}
-
-/// A named codestream with its OpenJPEG reduction 1 and 2 references.
 type ReducedReferenceCase = (&'static str, &'static [u8], [&'static [u8]; 2]);
 
 /// References are OpenJPEG `-r 1`/`-r 2` decodes of the same codestreams,
@@ -287,7 +274,7 @@ fn reduced_levels_match_openjpeg_reduced_decodes_exactly() {
         let levels = &reader.dataset().scenes[0].series[0].levels;
         assert_eq!(levels.len(), 3, "{name}");
         for (level, reference) in (1u32..).zip(references) {
-            let expected = load_ppm(reference);
+            let expected = load_fixture_rgb(reference);
             let dimensions = (u64::from(expected.width()), u64::from(expected.height()));
             assert_eq!(
                 levels[level as usize].dimensions, dimensions,
@@ -339,7 +326,7 @@ fn reduced_levels_follow_the_reference_grid_origin() {
                 .as_slice(),
         ),
     ] {
-        let expected = load_ppm(reference);
+        let expected = load_fixture_rgb(reference);
         assert_eq!(
             levels[level as usize].dimensions,
             (u64::from(expected.width()), u64::from(expected.height())),
@@ -368,8 +355,7 @@ fn open_with_grid(path: &std::path::Path, grid: LevelGrid) -> RawJp2kReader {
     open_raw_jp2k(path, BackendOpenConfig::deterministic(), grid).expect("open raw JP2K fixture")
 }
 
-/// Reads every tile of `level` as one batch and singly, checks each tile's
-/// extent, and stitches the batch into the level's RGB8 pixels.
+/// Also checks tile extents and that batch and single reads agree.
 fn stitched_level(reader: &RawJp2kReader, level: u32) -> Vec<u8> {
     let meta = &reader.levels()[level as usize];
     let (width, height) = (meta.dimensions.0 as usize, meta.dimensions.1 as usize);
@@ -445,7 +431,7 @@ fn tiled_levels_match_whole_level_decodes_exactly() {
         for (level, reference) in (1u32..).zip(references) {
             assert_eq!(
                 stitched_level(&tiled, level),
-                load_ppm(reference).into_raw(),
+                load_fixture_rgb(reference).into_raw(),
                 "{name} level {level}"
             );
         }
@@ -481,7 +467,7 @@ fn default_grid_tiles_levels_over_4096_px_in_1024_px_tiles() {
         })
         .collect::<Vec<_>>();
     assert_eq!(layouts, [(1024, 1024, 5, 1), (2050, 2, 1, 1)]);
-    // Reversible coding is lossless, so the tiles reassemble the source.
+    // Reversible coding is lossless.
     assert_eq!(stitched_level(&reader, 0), pixels);
 }
 
@@ -572,9 +558,7 @@ fn reduced_levels_have_no_passthrough() {
     assert_eq!((tile.width(), tile.height()), (8, 6));
 }
 
-/// Metal decodes a batch of tiles, each tile alone, and a whole level twice,
-/// covering the batch and single-image routes for full, region, reduced and
-/// reduced-region requests.
+/// A one-tile level is requested twice so it also takes the batch route.
 #[cfg(feature = "metal")]
 fn assert_metal_matches_cpu(
     reader: &RawJp2kReader,
@@ -628,8 +612,6 @@ fn metal_tiles_match_cpu_tiles_at_every_device_level() {
     }
 }
 
-/// A Metal batch of half-scale regions from the top row of a multi-tile
-/// HTJ2K codestream matches the CPU, as each region does alone.
 #[cfg(feature = "metal")]
 #[test]
 fn metal_batches_half_scale_regions_of_multi_tile_htj2k() {
@@ -640,7 +622,6 @@ fn metal_batches_half_scale_regions_of_multi_tile_htj2k() {
     assert_eq!(name, "openjph_rgb_u8_53");
     let fixture = write_fixture("j2k", codestream);
     let reader = open_with_grid(&fixture.path, SMALL_GRID);
-    // Source region (0, 0, 8, 8) at half scale, twice.
     let tile = TileRequest::new(0, 0, 1, 0, 0);
     let batch = [tile.clone(), tile.clone()];
     let metal = reader
@@ -679,6 +660,42 @@ fn metal_leaves_reductions_past_three_levels_to_the_cpu() {
         .read_tile_cpu(&deepest)
         .expect("CPU decode of level 4");
     assert_eq!((tile.width(), tile.height()), (2, 2));
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_decode_failures_name_the_tile_and_validation_errors_pass_through() {
+    let fixture = write_fixture("j2k", RGB_CODESTREAM);
+    let mut reader = open_with_grid(&fixture.path, LevelGrid::DEFAULT);
+    // A width past the codestream's 16 px fails in job preparation, before any
+    // CUDA runtime is needed.
+    reader.width += 1;
+    let sessions = crate::output::cuda::CudaBackendSessions::new();
+    let full = TileRequest::new(0, 0, 0, 0, 0);
+
+    let failed = reader.read_tiles_cuda(&[full.clone(), full.clone()], &sessions);
+    assert!(
+        matches!(
+            &failed,
+            Err(WsiError::TileRead {
+                col: 0,
+                row: 0,
+                level: 0,
+                reason,
+            }) if reason.contains("dimension mismatch")
+        ),
+        "got: {failed:?}"
+    );
+
+    let reduced = TileRequest::new(0, 0, 1, 0, 0);
+    let rejected = reader.read_tiles_cuda(&[full, reduced], &sessions);
+    assert!(
+        matches!(
+            &rejected,
+            Err(WsiError::Unsupported { reason }) if reason.contains("full resolution only")
+        ),
+        "got: {rejected:?}"
+    );
 }
 
 #[test]
@@ -787,9 +804,7 @@ fn open_rejects_truncated_packet_data_during_reduction_probing() {
 #[test]
 fn open_rejects_tile_grids_that_cannot_fit_in_the_codestream() {
     let mut data = RGB_CODESTREAM.to_vec();
-    // Retain the original 16x12 tile and its only tile part, but claim a
-    // 256x256 tile grid. Missing tile parts must not drive a full decode of
-    // this tiny input.
+    // Keep the 16x12 tile and its only tile part, but claim a 256x256 tile grid.
     data[8..12].copy_from_slice(&4096_u32.to_be_bytes());
     data[12..16].copy_from_slice(&3072_u32.to_be_bytes());
     let fixture = write_fixture("j2k", &data);

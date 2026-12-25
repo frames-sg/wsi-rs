@@ -4,32 +4,25 @@ mod ngr;
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
 use crate::core::limits::read_file_bounded;
 use crate::core::registry::{
-    BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, DatasetReader, FormatProbe,
+    BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, FormatProbe,
     ManagedSlideReader, OpenBudget, ProbeConfidence, ProbeResult, SlideReader,
 };
 use crate::core::types::*;
 use crate::decode::jpeg::{decode_standalone_jpeg, jpeg_dimensions};
 use crate::error::WsiError;
 use crate::formats::companion_path::resolve_companion_file;
-use crate::formats::hamamatsu_vms::key_file_properties;
-use crate::formats::ini::{parse_ini_file_with_budget, ParsedIni};
-use ngr::Ngr;
+use crate::formats::hamamatsu_vms::{
+    key_file_properties, parse_image_key, parse_key_file, ImageCoordinates, ImageKeyError,
+    KEY_IMAGE_FILE, KEY_MACRO_IMAGE, KEY_MAP_FILE,
+};
+use ngr::{tile_bytes, Ngr, MAX_TILE_HEIGHT, MAX_TILE_WIDTH};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const GROUP: &str = "Uncompressed Virtual Microscope Specimen";
+const KEY_FILE_TOO_LARGE: &str = "VMU key file too large";
 
 pub(crate) struct HamamatsuVmuBackend;
-
-fn key_file(path: &Path, budget: &OpenBudget) -> Result<ParsedIni, WsiError> {
-    parse_ini_file_with_budget(
-        path,
-        64 << 10,
-        |p| WsiError::invalid_slide(p, "VMU key file too large"),
-        false,
-        budget,
-    )
-}
 
 impl FormatProbe for HamamatsuVmuBackend {
     fn probe(&self, path: &Path) -> Result<ProbeResult, WsiError> {
@@ -43,18 +36,14 @@ impl ConfiguredFormatProbe for HamamatsuVmuBackend {
         config: BackendOpenConfig,
     ) -> Result<ProbeResult, WsiError> {
         let budget = OpenBudget::new(config.limits);
-        Ok(match key_file(path, budget.as_ref()) {
-            Ok(ini) if ini.groups.contains_key(GROUP) => {
-                ProbeResult::detected("hamamatsu", ProbeConfidence::Definite)
-            }
-            _ => ProbeResult::not_detected("hamamatsu"),
-        })
-    }
-}
-impl DatasetReader for HamamatsuVmuBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
-        Ok(reader)
+        Ok(
+            match parse_key_file(path, KEY_FILE_TOO_LARGE, budget.as_ref()) {
+                Ok(ini) if ini.groups.contains_key(GROUP) => {
+                    ProbeResult::detected("hamamatsu", ProbeConfidence::Definite)
+                }
+                _ => ProbeResult::not_detected("hamamatsu"),
+            },
+        )
     }
 }
 impl ConfiguredDatasetReader for HamamatsuVmuBackend {
@@ -78,7 +67,7 @@ struct VmuReader {
 impl VmuReader {
     fn open(path: &Path, config: BackendOpenConfig) -> Result<Self, WsiError> {
         let budget = OpenBudget::new(config.limits);
-        let group = key_file(path, budget.as_ref())?
+        let group = parse_key_file(path, KEY_FILE_TOO_LARGE, budget.as_ref())?
             .groups
             .remove(GROUP)
             .ok_or_else(|| WsiError::invalid_slide(path, "missing VMU specimen group"))?;
@@ -96,10 +85,10 @@ impl VmuReader {
         let root = path.parent().unwrap_or_else(|| Path::new("."));
         let mut image = None;
         for (key, value) in &group {
-            if !key.starts_with("ImageFile") {
+            if !key.starts_with(KEY_IMAGE_FILE) {
                 continue;
             }
-            let (layer, col, row) = image_coordinates(path, key)?;
+            let ImageCoordinates { layer, col, row } = image_coordinates(path, key)?;
             if layer != 0 {
                 continue;
             }
@@ -116,7 +105,7 @@ impl VmuReader {
             path,
             root,
             group
-                .get("MapFile")
+                .get(KEY_MAP_FILE)
                 .ok_or_else(|| WsiError::invalid_slide(path, "missing VMU MapFile"))?,
         )?;
         let levels = [Ngr::open(&image)?, Ngr::open(&map)?];
@@ -176,57 +165,30 @@ impl VmuReader {
         })
     }
 
-    fn resolve(&self, req: &TileRequest) -> Result<&Ngr, WsiError> {
-        if req.scene.get() != 0 {
-            return Err(WsiError::SceneOutOfRange {
-                index: req.scene.get(),
-                count: 1,
-            });
-        }
-        if req.series.get() != 0 {
-            return Err(WsiError::SeriesOutOfRange {
-                index: req.series.get(),
-                count: 1,
-            });
-        }
+    fn resolve(&self, req: &TileRequest) -> Result<(&Ngr, RegularTile), WsiError> {
+        let (_, _, level) = self.dataset.level(req.scene, req.series, req.level)?;
         if req.plane.get() != PlaneSelection::default() {
             return Err(WsiError::Unsupported {
                 reason: "VMU exposes only focal plane zero and interleaved RGB".into(),
             });
         }
-        let level = self
-            .levels
-            .get(req.level.get() as usize)
-            .ok_or(WsiError::LevelOutOfRange {
-                level: req.level.get(),
-                count: 2,
-            })?;
-        level.tile_dimensions(req)?;
-        Ok(level)
+        let tile = level
+            .regular_tile(req)?
+            .ok_or_else(|| WsiError::tile_read(req, "VMU levels are regular grids"))?;
+        // Dataset levels are built in the order of `levels`.
+        Ok((&self.levels[req.level.get() as usize], tile))
     }
 }
 
-fn image_coordinates(path: &Path, key: &str) -> Result<(u32, u32, u32), WsiError> {
-    if key == "ImageFile" {
-        return Ok((0, 0, 0));
-    }
-    let suffix = key
-        .strip_prefix("ImageFile(")
-        .and_then(|s| s.strip_suffix(')'))
-        .ok_or_else(|| WsiError::invalid_slide(path, "invalid VMU ImageFile coordinates"))?;
-    let fields = suffix
-        .split(',')
-        .map(|s| s.trim().parse::<u32>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| WsiError::invalid_slide(path, "invalid VMU ImageFile coordinate integer"))?;
-    match fields.as_slice() {
-        [x, y] => Ok((0, *x, *y)),
-        [z, x, y] => Ok((*z, *x, *y)),
-        _ => Err(WsiError::invalid_slide(
-            path,
-            "VMU ImageFile needs two or three coordinates",
-        )),
-    }
+fn image_coordinates(path: &Path, key: &str) -> Result<ImageCoordinates, WsiError> {
+    parse_image_key(key).map_err(|error| {
+        let message = match error {
+            ImageKeyError::Syntax => "invalid VMU ImageFile coordinates",
+            ImageKeyError::Arity => "VMU ImageFile needs two or three coordinates",
+            ImageKeyError::Integer(_) => "invalid VMU ImageFile coordinate integer",
+        };
+        WsiError::invalid_slide(path, message)
+    })
 }
 
 struct MacroImage {
@@ -241,7 +203,7 @@ fn load_macro(
     group: &HashMap<String, String>,
     budget: &OpenBudget,
 ) -> Result<Option<MacroImage>, WsiError> {
-    let Some(value) = group.get("MacroImage") else {
+    let Some(value) = group.get(KEY_MACRO_IMAGE) else {
         return Ok(None);
     };
     let macro_path = resolve_companion_file(path, root, value)?;
@@ -277,16 +239,16 @@ impl SlideReader for VmuReader {
         self.source_dependencies.clone()
     }
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
-        self.resolve(req)?.read_tile(req, self.encoded_limit)
+        let (level, tile) = self.resolve(req)?;
+        level.read_tile(tile, self.encoded_limit)
     }
-    /// NGR stores uncompressed little-endian RGB16 samples, so a raw tile is
-    /// `Compression::None` with the tile's exact interleaved samples in
-    /// native byte order: the stored bytes unchanged on little-endian hosts.
     fn read_raw_compressed_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
-        self.resolve(req)?.read_raw_tile(req, self.encoded_limit)
+        let (level, tile) = self.resolve(req)?;
+        level.read_raw_tile(tile, self.encoded_limit)
     }
     fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
-        self.resolve(req)?.tile_location(req)
+        let (level, tile) = self.resolve(req)?;
+        level.tile_location(tile)
     }
     fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
         let bytes = self
@@ -315,8 +277,8 @@ impl SlideReader for VmuReader {
 }
 impl ManagedSlideReader for VmuReader {
     fn tile_encoded_upper_bound(&self, req: &TileRequest) -> Result<u64, WsiError> {
-        let (_, _, w, h) = self.resolve(req)?.tile_dimensions(req)?;
-        Ok(u64::from(w) * u64::from(h) * 6)
+        let (_, tile) = self.resolve(req)?;
+        Ok(tile_bytes(tile.width, tile.height))
     }
     fn tile_batch_encoded_upper_bound(&self, reqs: &[TileRequest]) -> Result<u64, WsiError> {
         reqs.iter().try_fold(0u64, |total, req| {
@@ -324,7 +286,7 @@ impl ManagedSlideReader for VmuReader {
         })
     }
     fn display_tile_encoded_upper_bound(&self, _req: &TileViewRequest) -> Result<u64, WsiError> {
-        Ok(256 * 64 * 6)
+        Ok(tile_bytes(MAX_TILE_WIDTH, MAX_TILE_HEIGHT))
     }
     fn associated_encoded_upper_bound(&self, name: &str) -> Result<u64, WsiError> {
         Ok(self

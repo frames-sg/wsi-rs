@@ -89,7 +89,6 @@ pub(in super::super) fn build_tiled_encoded_tiff(
     .write(tiles)
 }
 
-/// A one-IFD 8-bit tiled TIFF.
 pub(in super::super) struct TiledTiffSpec {
     width: u32,
     height: u32,
@@ -210,69 +209,7 @@ pub(in super::super) fn build_stripped_jpeg_tiff(
     height: u32,
     jpeg_data: &[u8],
 ) -> NamedTempFile {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&le_u16(42));
-    let first_ifd_pos = buf.len();
-    buf.extend_from_slice(&le_u32(0));
-
-    let strip_offset = buf.len() as u32;
-    buf.extend_from_slice(jpeg_data);
-    let strip_byte_count = jpeg_data.len() as u32;
-
-    let ifd_offset = buf.len() as u32;
-    buf[first_ifd_pos..first_ifd_pos + 4].copy_from_slice(&le_u32(ifd_offset));
-
-    append_ifd_tags(
-        &mut buf,
-        vec![
-            (256u16, 4u16, 1u32, le_u32(width)),
-            (257u16, 4u16, 1u32, le_u32(height)),
-            (259u16, 3u16, 1u32, short_in_u32(7)),
-            (262u16, 3u16, 1u32, short_in_u32(6)),
-            (273u16, 4u16, 1u32, le_u32(strip_offset)),
-            (277u16, 3u16, 1u32, short_in_u32(3)),
-            (279u16, 4u16, 1u32, le_u32(strip_byte_count)),
-        ],
-    );
-
-    temp_tiff_from_buffer(&buf)
-}
-
-pub(in super::super) fn build_stripped_uncompressed_tiff(
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-    samples_per_pixel: u16,
-    photometric: Option<u16>,
-) -> NamedTempFile {
-    build_stripped_uncompressed_tiff_with_predictor(
-        width,
-        height,
-        pixels,
-        samples_per_pixel,
-        photometric,
-        None,
-    )
-}
-
-pub(in super::super) fn build_stripped_uncompressed_tiff_with_predictor(
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-    samples_per_pixel: u16,
-    photometric: Option<u16>,
-    predictor: Option<u16>,
-) -> NamedTempFile {
-    build_stripped_tiff(
-        width,
-        height,
-        pixels,
-        samples_per_pixel,
-        photometric,
-        predictor,
-        1,
-    )
+    build_stripped_tiff(width, height, jpeg_data, 3, Some(6), None, 7)
 }
 
 pub(in super::super) fn build_stripped_tiff(
@@ -597,11 +534,4 @@ pub(in super::super) fn split_test_jpeg_tables(jpeg: &[u8]) -> (Vec<u8>, Vec<u8>
         offset = end;
     }
     panic!("test JPEG did not contain SOS marker");
-}
-
-pub(in super::super) fn load_fixture_rgb(ppm_bytes: &[u8]) -> image::RgbImage {
-    match image::load(Cursor::new(ppm_bytes), ImageFormat::Pnm).unwrap() {
-        DynamicImage::ImageRgb8(image) => image,
-        other => other.to_rgb8(),
-    }
 }

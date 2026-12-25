@@ -37,15 +37,12 @@ impl MiraxReader {
                         .saturating_mul(3),
                 );
                 let new_image = !indices.contains_key(&tile.image.id);
-                let pixels = u64::from(tile.image.expected_width)
-                    .saturating_mul(u64::from(tile.image.expected_height))
-                    .saturating_mul(3);
-                let next_live = live_bytes.saturating_add(if new_image { pixels } else { 0 });
-                let next_largest = largest_source.max(pixels);
+                let rgb_bytes = tile.image.rgb_bytes();
+                let next_live = live_bytes.saturating_add(if new_image { rgb_bytes } else { 0 });
+                let next_largest = largest_source.max(rgb_bytes);
                 let next_source = source_bytes.saturating_add(if new_image {
-                    u64::from(tile.image.expected_width)
-                        .saturating_mul(u64::from(tile.image.expected_height))
-                        .saturating_mul(6)
+                    rgb_bytes
+                        .saturating_mul(2)
                         .saturating_add(tile.image.record.len)
                 } else {
                     0
@@ -67,24 +64,16 @@ impl MiraxReader {
                 largest_source = next_largest;
                 output_bytes = next_output;
             }
-            self.slide.probe.record_prepared_bytes(|| {
-                images
-                    .iter()
-                    .map(|image| {
-                        u64::from(image.expected_width) * u64::from(image.expected_height) * 3
-                    })
-                    .sum()
-            });
+            self.slide
+                .probe
+                .record_prepared_bytes(|| images.iter().map(|image| image.rgb_bytes()).sum());
             // Claim on the calling thread. Publish every owned source before
             // waiting for other batches, so reversed overlaps cannot deadlock.
-            let claims: Vec<_> = images
+            let (owned, settled): (Vec<_>, Vec<_>) = images
                 .iter()
                 .enumerate()
                 .map(|(index, image)| (index, self.slide.claim_image(image)))
-                .collect();
-            let (waiting, owned): (Vec<_>, Vec<_>) = claims
-                .into_iter()
-                .partition(|(_, claim)| matches!(claim, crate::core::cache::TileClaim::Waiter(_)));
+                .partition(|(_, claim)| claim.needs_decode());
             let resolve = |(index, claim): (usize, crate::core::cache::TileClaim<'_, u32>)| {
                 (index, self.slide.resolve_image_claim(images[index], claim))
             };
@@ -97,8 +86,7 @@ impl MiraxReader {
                     crate::core::execution_telemetry::Event::CpuPoolDispatches,
                     1,
                 );
-                // Start one source on the caller while the shared pool helps
-                // with the rest; the whole read need not queue for a worker.
+                // Run one source on the caller so the read need not queue for a worker.
                 pool.in_place_scope(|scope| {
                     let mut jobs = owned.into_iter().zip(results.iter_mut());
                     let first = jobs.next();
@@ -119,9 +107,7 @@ impl MiraxReader {
                 .into_iter()
                 .map(|result| result.expect("every owned source resolved"))
                 .collect::<Vec<_>>();
-            results.extend(waiting.into_iter().map(|(index, claim)| {
-                (index, self.slide.resolve_image_claim(images[index], claim))
-            }));
+            results.extend(settled.into_iter().map(resolve));
             results.sort_unstable_by_key(|(index, _)| *index);
             let decoded = results
                 .into_iter()

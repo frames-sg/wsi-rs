@@ -45,7 +45,7 @@ fn background_color_hex() {
 
 #[test]
 fn background_color_ignores_malformed_values() {
-    // The last value is six bytes whose second pair splits a character.
+    // The last value is six bytes with a character straddling two pairs.
     for malformed in ["", "#FFF", "#GG0000", "#FF00000", "a\u{e9}123"] {
         let mut props = Properties::new();
         props.insert("openslide.background-color", malformed);

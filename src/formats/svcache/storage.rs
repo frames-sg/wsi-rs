@@ -17,28 +17,16 @@ const MAX_DECODED_TILE_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(super) fn read_svcache(path: &Path) -> Result<(File, u64, SvcacheMetadata), WsiError> {
     let budget = OpenBudget::new(crate::SlideLimits::default());
-    read_svcache_with_budget(path, &budget)
+    let (file, payload_start, metadata, _) = read_svcache_with_budget(path, &budget)?;
+    Ok((file, payload_start, metadata))
 }
 
+/// Also returns the serialized metadata, which callers hash only when they need
+/// a dataset identity.
 pub(super) fn read_svcache_with_budget(
     path: &Path,
     budget: &OpenBudget,
-) -> Result<(File, u64, SvcacheMetadata), WsiError> {
-    read_svcache_impl(path, budget, false)
-}
-
-pub(super) fn read_svcache_with_budget_and_identity(
-    path: &Path,
-    budget: &OpenBudget,
-) -> Result<(File, u64, SvcacheMetadata), WsiError> {
-    read_svcache_impl(path, budget, true)
-}
-
-fn read_svcache_impl(
-    path: &Path,
-    budget: &OpenBudget,
-    capture_metadata_identity: bool,
-) -> Result<(File, u64, SvcacheMetadata), WsiError> {
+) -> Result<(File, u64, SvcacheMetadata, Vec<u8>), WsiError> {
     let mut file = File::open(path).map_err(|e| WsiError::io_with_path(path, e))?;
     let mut magic = [0_u8; 8];
     file.read_exact(&mut magic)
@@ -56,8 +44,6 @@ fn read_svcache_impl(
     if metadata_len > MAX_METADATA_BYTES {
         return Err(invalid_svcache(path, "svcache metadata is too large"));
     }
-    // The length already fits `MAX_METADATA_BYTES`, so this compares it with
-    // the configured limit alone.
     let metadata_limit = MAX_METADATA_BYTES.min(budget.limits().metadata_value_bytes());
     ensure_within("individual metadata value", metadata_len, metadata_limit)?;
     budget.retain_metadata(metadata_len)?;
@@ -75,7 +61,7 @@ fn read_svcache_impl(
     metadata_bytes.resize(metadata_len, 0);
     file.read_exact(&mut metadata_bytes)
         .map_err(|e| WsiError::io_with_path(path, e))?;
-    let mut metadata: SvcacheMetadata = serde_json::from_slice(&metadata_bytes)
+    let metadata: SvcacheMetadata = serde_json::from_slice(&metadata_bytes)
         .map_err(|err| invalid_svcache(path, format!("parse svcache metadata: {err}")))?;
     if !matches!(
         metadata.schema_version,
@@ -86,15 +72,12 @@ fn read_svcache_impl(
             metadata.schema_version
         )));
     }
-    if capture_metadata_identity {
-        metadata.metadata_sha256 = Some(Sha256::digest(&metadata_bytes).into());
-    }
     let payload_start = 16_u64
         .checked_add(u64::try_from(metadata_len).unwrap_or(u64::MAX))
         .ok_or_else(|| invalid_svcache(path, "svcache payload start overflow"))?;
     let file_len = file.metadata()?.len();
     validate_svcache_metadata(path, file_len, payload_start, &metadata, budget)?;
-    Ok((file, payload_start, metadata))
+    Ok((file, payload_start, metadata, metadata_bytes))
 }
 
 fn validate_svcache_metadata(
@@ -503,8 +486,6 @@ fn validate_tile(
     Ok(())
 }
 
-/// Whether `value` is a SHA-256 digest as the cache writes it: 64 lowercase
-/// hex digits.
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -527,9 +508,7 @@ fn svcache_payload_count(path: &Path, metadata: &SvcacheMetadata) -> Result<u64,
         })
 }
 
-/// Bytes the parsed metadata holds in memory: every table, every stored ICC
-/// profile, and the copy of its profile that each reference restores in the
-/// dataset.
+/// Each ICC reference counts as a full copy because the dataset clones its profile.
 fn svcache_index_bytes(path: &Path, metadata: &SvcacheMetadata) -> Result<u64, WsiError> {
     let blob_bytes = |profile: &Vec<u8>| u64::try_from(profile.len()).unwrap_or(u64::MAX);
     let mut bytes = 0u64;
@@ -594,23 +573,9 @@ fn validate_string(path: &Path, label: &str, value: &str) -> Result<(), WsiError
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn is_fresh_svcache(cache_path: &Path, source_path: &Path) -> Result<bool, WsiError> {
-    let (_, _, metadata) = read_svcache(cache_path)?;
-    Ok(metadata.complete && metadata_matches_current_source(&metadata, source_path)?)
-}
-
 pub fn svcache_matches_source(cache_path: &Path, source_path: &Path) -> Result<bool, WsiError> {
     let (_, _, metadata) = read_svcache(cache_path)?;
-    metadata_matches_current_source(&metadata, source_path)
-}
-
-/// Whether `metadata` was built from the slide at `source_path` as it is now.
-fn metadata_matches_current_source(
-    metadata: &SvcacheMetadata,
-    source_path: &Path,
-) -> Result<bool, WsiError> {
-    if !cache_names_source(metadata, source_path)? {
+    if !cache_names_source(&metadata, source_path)? {
         return Ok(false);
     }
     let snapshot = source_snapshot(
@@ -619,7 +584,7 @@ fn metadata_matches_current_source(
         BackendOpenConfig::deterministic(),
     )?;
     Ok(metadata_matches_source(
-        metadata,
+        &metadata,
         &snapshot.source,
         &snapshot.dependencies,
         snapshot.has_display_metadata,
@@ -639,8 +604,7 @@ pub(super) fn metadata_matches_source(
             || (!source_has_display_metadata && (!metadata.complete || !source_has_associated_icc)))
 }
 
-/// Whether `metadata` records these fingerprints for its source and the
-/// source's dependencies, so its tiles are tiles of that source.
+/// Covers tile reuse only. Display metadata may still be stale.
 pub(super) fn cache_was_built_from(
     metadata: &SvcacheMetadata,
     source: &SourceFingerprint,
@@ -664,31 +628,35 @@ pub(super) fn source_snapshot(
     config: BackendOpenConfig,
 ) -> Result<SourceSnapshot, WsiError> {
     let reader = registry.open_with_config(source_path, config)?;
-    let has_display_metadata = reader.dataset().scenes.iter().any(|scene| {
+    let (source, dependencies) = fingerprint_slide(source_path, reader.source_dependencies())?;
+    Ok(SourceSnapshot {
+        source,
+        dependencies,
+        has_display_metadata: has_display_metadata(reader.dataset()),
+        has_associated_icc: has_associated_icc(reader.dataset()),
+    })
+}
+
+pub(super) fn has_display_metadata(dataset: &Dataset) -> bool {
+    dataset.scenes.iter().any(|scene| {
         scene.series.iter().any(|series| {
             series
                 .channels
                 .iter()
                 .any(|channel| channel.excitation_nm.is_some() || channel.emission_nm.is_some())
         })
-    }) || !reader.dataset().icc_profiles.is_empty()
-        || !reader.dataset().source_icc_profiles.is_empty();
-    let has_associated_icc = reader
-        .dataset()
-        .associated_images
-        .values()
-        .any(|image| image.icc_profile().is_some());
-    let (source, dependencies) = fingerprint_slide(source_path, reader.source_dependencies())?;
-    Ok(SourceSnapshot {
-        source,
-        dependencies,
-        has_display_metadata,
-        has_associated_icc,
-    })
+    }) || !dataset.icc_profiles.is_empty()
+        || !dataset.source_icc_profiles.is_empty()
 }
 
-/// Whether `metadata` could describe the slide at `source_path`, judged
-/// without opening or hashing the slide.
+pub(super) fn has_associated_icc(dataset: &Dataset) -> bool {
+    dataset
+        .associated_images
+        .values()
+        .any(|image| image.icc_profile().is_some())
+}
+
+/// Cheap precheck that neither opens nor hashes the slide.
 pub(super) fn cache_names_source(
     metadata: &SvcacheMetadata,
     source_path: &Path,
@@ -701,15 +669,13 @@ pub(super) fn cache_names_source(
     Ok(stored_path_names(&metadata.source.path, &canonical))
 }
 
-/// Whether the path a fingerprint stored names `canonical`. Fingerprints keep
-/// their path lossily, so a path that is not valid UTF-8 is compared the way
-/// it was stored. The fingerprint's checksum, not this, proves freshness.
+/// Compares lossily because fingerprints store non-UTF-8 paths with replacement
+/// characters. The checksum, not the path, proves freshness.
 pub(super) fn stored_path_names(stored: &str, canonical: &Path) -> bool {
     canonical.to_string_lossy() == stored
 }
 
-/// The fingerprint of the slide opened at `source_path` and of the other
-/// files it read, which the opened reader lists as `dependencies`.
+/// `dependencies` must come from the reader opened at `source_path`.
 pub(super) fn fingerprint_slide(
     source_path: &Path,
     dependencies: Vec<PathBuf>,
@@ -830,16 +796,15 @@ pub(super) fn fingerprint_source(path: &Path) -> Result<SourceFingerprint, WsiEr
     })
 }
 
-pub(super) fn dataset_from_metadata(path: &Path, metadata: &SvcacheMetadata) -> Dataset {
+/// `metadata_sha256` is the digest of the serialized metadata as stored on disk.
+pub(super) fn dataset_from_metadata(
+    path: &Path,
+    metadata: &SvcacheMetadata,
+    metadata_sha256: [u8; 32],
+) -> Dataset {
     let mut hasher = Sha256::new();
     hasher.update(path.to_string_lossy().as_bytes());
-    let metadata_identity = metadata.metadata_sha256.unwrap_or_else(|| {
-        // Builders and focused tests construct metadata in memory. Production
-        // reads always use the exact digest captured from the bytes on disk.
-        let serialized = serde_json::to_vec(metadata).expect("svcache metadata serializes");
-        Sha256::digest(serialized).into()
-    });
-    hasher.update(metadata_identity);
+    hasher.update(metadata_sha256);
     let digest = hasher.finalize();
     let mut id_bytes = [0_u8; 16];
     id_bytes.copy_from_slice(&digest[..16]);

@@ -1,6 +1,3 @@
-//! Independent SIZ/COD metadata oracle for the tracked codestream fixtures.
-//! Codec acceptance and WSI sample limits are exercised through the real adapter.
-
 #[derive(Debug)]
 pub(super) struct FixtureMetadata {
     pub(super) image_width: u32,

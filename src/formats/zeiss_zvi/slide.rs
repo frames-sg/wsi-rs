@@ -30,27 +30,21 @@ impl SlideReader for ZviReader {
             .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))
     }
 
-    /// The plane payload bytes that hold the tile, mapped through the
-    /// compound file's sector chains to absolute file ranges.
     fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
         self.slide.tile_location(req)
     }
 
-    /// A tile that is a whole plane comes back as its stored payload:
-    /// uncompressed samples, a zlib stream (`Compression::Deflate`) or a
-    /// JPEG. A tile that is part of a plane comes back as its exact samples
-    /// (`Compression::None`), cut from the uncompressed or inflated plane,
-    /// which is lossless; or, for a JPEG plane, cropped from the stored JPEG
-    /// in the coefficient domain, with [`RawCompressedTile::tile_region`]
-    /// locating the tile when the crop starts at an earlier MCU boundary.
-    /// A JPEG plane too large to crop within the lossless-crop limit comes
-    /// back whole, with `tile_region` locating the tile in it.
-    /// Uncompressed 16-bit samples are in host byte order.
+    /// A whole-plane tile returns its stored samples, zlib stream
+    /// (`Compression::Deflate`) or JPEG. A partial tile of a raw or zlib plane
+    /// returns its exact samples (`Compression::None`). A partial tile of a JPEG
+    /// plane returns a coefficient-domain crop from an MCU boundary, or the whole
+    /// JPEG if cropping exceeds the lossless-crop limit, with
+    /// [`RawCompressedTile::tile_region`] locating the tile. Uncompressed 16-bit
+    /// samples are in host byte order.
     fn read_raw_compressed_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
         self.slide.read_raw_compressed_tile(req)
     }
 
-    /// The lossless-crop limit for tiles cropped from a JPEG plane.
     fn raw_compressed_tile_reservation_hint(&self, req: &TileRequest) -> Result<u64, WsiError> {
         self.slide.raw_tile_reservation_hint(req)
     }
@@ -83,14 +77,12 @@ impl ZviSlide {
         let mpp_x = tag_f64(&global_tags, 769);
         let mpp_y = tag_f64(&global_tags, 772);
 
-        let mut item_streams = Vec::new();
-        item_streams
-            .try_reserve(stream_paths.len().min(MAX_ZVI_PLANES))
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "ZVI plane stream index",
-                requested: entry_bytes::<(i32, String)>(stream_paths.len()),
-                limit: budget.limits().tile_index_bytes(),
-            })?;
+        let mut item_streams = reserved_vec(
+            stream_paths.len().min(MAX_ZVI_PLANES),
+            "ZVI plane stream index",
+            entry_bytes::<(i32, String)>(stream_paths.len()),
+            budget.limits().tile_index_bytes(),
+        )?;
         for stream_path in &stream_paths {
             if let Some(idx) = item_contents_index(stream_path) {
                 item_streams.push((idx, stream_path.clone()));
@@ -122,8 +114,7 @@ impl ZviSlide {
             budget.limits().tile_index_bytes(),
         )?;
         for (item_index, stream_path) in item_streams {
-            let header = read_zvi_header(&mut compound, &stream_path, &budget)?;
-            let stream_length = compound.open_stream(&stream_path)?.seek(SeekFrom::End(0))?;
+            let (header, stream_length) = read_zvi_header(&mut compound, &stream_path, &budget)?;
             let payload_length =
                 validated_payload_length_with_limits(path, stream_length, &header, config.limits)?;
             let tag_path = format!("/Image/Item({item_index})/Tags/Contents");
@@ -143,17 +134,10 @@ impl ZviSlide {
                 tile_index: header.tile_index,
                 stage_position,
                 pixel_offset: (0, 0),
-                grid_key: None,
+                grid_key: (0, 0),
                 channel_name: tag_string(&tags, 1284),
                 channel_color: tag_color(&tags, 1282),
             });
-        }
-
-        if planes.is_empty() {
-            return Err(WsiError::invalid_slide(
-                path,
-                "ZVI image item streams were not readable",
-            ));
         }
 
         let sample_type = if planes.iter().all(|plane| plane.bytes_per_sample == 2) {
@@ -180,12 +164,6 @@ impl ZviSlide {
 
         let lookup_index_bytes = entry_bytes::<((u32, u32, u32, i64, i64), usize)>(planes.len());
         budget.retain_index(lookup_index_bytes)?;
-        let mut plane_by_whole = reserved_map(
-            planes.len(),
-            "ZVI plane lookup index",
-            lookup_index_bytes,
-            budget.limits().tile_index_bytes(),
-        )?;
         let mut plane_by_tile = reserved_map(
             planes.len(),
             "ZVI plane lookup index",
@@ -200,11 +178,6 @@ impl ZviSlide {
             })?;
             apply_mosaic_positions(&mut planes, mpp);
             let grid = build_mosaic_grid(&mut planes, plane_width, plane_height);
-            for (idx, plane) in planes.iter().enumerate() {
-                if let Some((col, row)) = plane.grid_key {
-                    plane_by_tile.insert((plane.z, plane.c, plane.t, col, row), idx);
-                }
-            }
             level_dimensions = (
                 global_width.unwrap_or_else(|| grid.width.max(plane_width as u64)),
                 global_height.unwrap_or_else(|| grid.height.max(plane_height as u64)),
@@ -215,9 +188,6 @@ impl ZviSlide {
                 tiles: grid.entries,
             };
         } else {
-            for (idx, plane) in planes.iter().enumerate() {
-                plane_by_whole.insert((plane.z, plane.c, plane.t), idx);
-            }
             level_dimensions = (
                 global_width.unwrap_or(plane_width as u64),
                 global_height.unwrap_or(plane_height as u64),
@@ -228,6 +198,10 @@ impl ZviSlide {
                 virtual_tile_width: DEFAULT_TILE_PX,
                 virtual_tile_height: DEFAULT_TILE_PX,
             };
+        }
+        for (idx, plane) in planes.iter().enumerate() {
+            let (col, row) = plane.grid_key;
+            plane_by_tile.insert((plane.z, plane.c, plane.t, col, row), idx);
         }
 
         let quickhash = quickhash_for_zvi(path, &planes, level_dimensions)?;
@@ -308,7 +282,6 @@ impl ZviSlide {
             encoded_unit_bytes: config.limits.encoded_unit_bytes(),
             payload_segments: OnceLock::new(),
             planes,
-            plane_by_whole,
             plane_by_tile,
             associated,
         })
@@ -317,17 +290,17 @@ impl ZviSlide {
     fn read_tile(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
         match self.tile_source(req)? {
             ZviTileSource::Plane { index, window } => {
-                self.read_plane_window(index, window.x, window.y, window.width, window.height)
+                self.read_plane_window(&self.planes[index], window)
             }
             ZviTileSource::Missing(reason) => Err(WsiError::tile_read(req, reason)),
         }
     }
 
-    /// The plane that stores `req` and the window of it the tile covers.
     pub(super) fn tile_source(&self, req: &TileRequest) -> Result<ZviTileSource, WsiError> {
-        let (_, series, level) = self.dataset.level(req.scene, req.series, req.level)?;
+        let (_, level) = self
+            .dataset
+            .level_at_plane(req.scene, req.series, req.level, req.plane)?;
         let plane = req.plane.get();
-        series.axes.validate_plane(plane)?;
 
         match &level.tile_layout {
             TileLayout::WholeLevel {
@@ -336,7 +309,8 @@ impl ZviSlide {
                 virtual_tile_width,
                 virtual_tile_height,
             } => {
-                let Some(&index) = self.plane_by_whole.get(&(plane.z, plane.c, plane.t)) else {
+                let key = (plane.z, plane.c, plane.t, 0, 0);
+                let Some(&index) = self.plane_by_tile.get(&key) else {
                     return Ok(ZviTileSource::Missing("ZVI plane has no image payload"));
                 };
                 let x = req.col.saturating_mul(i64::from(*virtual_tile_width));
@@ -346,10 +320,13 @@ impl ZviSlide {
                 }
                 let w = (*virtual_tile_width).min((*width as i64 - x) as u32);
                 let h = (*virtual_tile_height).min((*height as i64 - y) as u32);
-                Ok(ZviTileSource::Plane {
-                    index,
-                    window: PixelRect::new(x as u32, y as u32, w, h),
-                })
+                let window = PixelRect::new(x as u32, y as u32, w, h);
+                // A plane can be smaller than the level.
+                let stored = &self.planes[index];
+                if !window.fits_within(stored.width, stored.height) {
+                    return Err(WsiError::tile_read(req, "ZVI plane window out of bounds"));
+                }
+                Ok(ZviTileSource::Plane { index, window })
             }
             TileLayout::Irregular { .. } => {
                 let Some(&index) = self

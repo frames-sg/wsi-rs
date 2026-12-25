@@ -35,13 +35,8 @@ fn parse_document(
 ) -> DocumentInfo {
     let mut document = DocumentInfo::default();
     if let Some(node) = document_node {
-        document.name = child_text(node, "Name");
-        document.title = child_text(node, "Title");
-        document.comment = child_text(node, "Comment");
-        document.author = child_text(node, "Author");
         document.user_name = child_text(node, "UserName");
         document.creation_date = child_text(node, "CreationDate");
-        document.description = child_text(node, "Description");
     }
     if let Some(node) = application_node {
         document.application_name = child_text(node, "Name");
@@ -81,13 +76,8 @@ fn parse_channels(image_node: Option<&XmlNode>) -> Vec<MetadataChannelInfo> {
         .children
         .iter()
         .filter(|node| node.tag == "Channel")
-        .enumerate()
-        .map(|(index, channel)| MetadataChannelInfo {
-            index,
-            id: channel.attr("Id").map(str::to_owned),
+        .map(|channel| MetadataChannelInfo {
             name: channel.attr("Name").map(str::to_owned),
-            pixel_type: child_text(channel, "PixelType")
-                .and_then(|text| PixelType::from_name(&text)),
             color: child_text(channel, "Color"),
         })
         .collect()
@@ -109,13 +99,7 @@ fn parse_scaling(scaling_node: Option<&XmlNode>) -> ScalingInfo {
         {
             Some("X") => scaling.x = value,
             Some("Y") => scaling.y = value,
-            Some("Z") => scaling.z = value,
             _ => {}
-        }
-        if scaling.unit.is_none() {
-            scaling.unit = child_text(distance, "DefaultUnitFormat")
-                .or_else(|| child_text(distance, "Unit"))
-                .or_else(|| child_text(distance, "UnitFormat"));
         }
     }
     scaling

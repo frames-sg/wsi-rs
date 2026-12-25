@@ -3,14 +3,12 @@ use super::*;
 use crate::core::registry::cairo_subtile_surface_u8;
 
 impl TiffPixelReader {
-    /// Reads a batch of Ventana reduced-level cells grouped by stored tile.
-    /// Region hits arrive in row-major cell order, which alternates between
-    /// neighbouring stored tiles; grouping decodes each stored tile once per
-    /// batch even when the private cache holds only one of them.
+    /// Groups cells by stored tile because row-major region hits alternate between
+    /// neighbouring stored tiles. Each stored tile is then decoded once per batch even
+    /// when the private cache holds only one.
     pub(super) fn read_tiled_ifd_subtiles_grouped(
         &self,
         reqs: &[TileRequest],
-        backend: BackendRequest,
     ) -> Result<Vec<CpuTile>, WsiError> {
         let groups = reqs
             .iter()
@@ -20,13 +18,12 @@ impl TiffPixelReader {
         order.sort_by_key(|&index| groups[index]);
         let mut tiles: Vec<Option<CpuTile>> = vec![None; reqs.len()];
         for index in order {
-            tiles[index] = Some(self.read_tile_cpu_with_backend_request(&reqs[index], backend)?);
+            tiles[index] = Some(self.read_tile_cpu(&reqs[index])?);
         }
         Ok(tiles.into_iter().flatten().collect())
     }
 
-    /// The `(IFD, stored row, stored column)` a subtile request crops, or
-    /// `None` for requests of any other source.
+    /// `(IFD, stored row, stored column)`, or `None` when `req` is not a valid subtile.
     fn stored_tile_group(&self, req: &TileRequest) -> Result<Option<(u64, u64, u64)>, WsiError> {
         let TileSource::TiledIfdSubtiles {
             ifd_id,
@@ -43,10 +40,9 @@ impl TiffPixelReader {
             .map(|(col, row)| (ifd_id.0, row / per_tile, col / per_tile)))
     }
 
-    /// Reads one Ventana reduced-level cell as OpenSlide paints it: the
-    /// `1 / subtiles_per_tile` share of a stored TIFF tile. The stored tile is
-    /// decoded once into the private cache because a thumbnail touches every
-    /// level-0 cell, and many cells share one stored tile.
+    /// Matches how OpenSlide paints a `1 / subtiles_per_tile` share per axis of a stored
+    /// tile. The stored tile is cached because many cells share it and a thumbnail
+    /// touches every level-0 cell.
     pub(super) fn read_tiled_ifd_subtile(
         &self,
         req: &TileRequest,
@@ -77,7 +73,6 @@ impl TiffPixelReader {
                     clipped.1,
                     offsets,
                     byte_counts,
-                    BackendRequest::Cpu,
                 )
                 .map(Arc::new)
             },
@@ -112,13 +107,11 @@ impl TiffPixelReader {
         subtile.map_err(|err| tile_error(err.to_string()))
     }
 
-    /// Raw passthrough of a Ventana reduced-level cell. JPEG stored tiles
-    /// return a lossless crop of the cell's share, which starts at the MCU
-    /// boundary at or before the share, or the whole stored JPEG when the
-    /// crop does not fit the lossless-crop limit; lossless stored tiles return the
-    /// cell's samples as `Compression::None`; JPEG XR and J2K stored tiles
-    /// return the whole stored codestream. Where the output is larger than
-    /// the cell, [`RawCompressedTile::tile_region`] locates the cell in it.
+    /// Lossless stored tiles return the cell's samples as `Compression::None`. JPEG
+    /// tiles return a lossless crop from the MCU boundary at or before the cell, or the
+    /// whole stored JPEG when the crop exceeds the lossless-crop limit. JPEG XR and J2K
+    /// tiles return the whole stored codestream. [`RawCompressedTile::tile_region`]
+    /// locates the cell in larger output.
     pub(super) fn read_tiled_ifd_raw_subtile(
         &self,
         req: &TileRequest,
@@ -207,8 +200,7 @@ impl TiffPixelReader {
         })
     }
 
-    /// The stored tile that Ventana cell `req` is a `1 / subtiles_per_tile`
-    /// share of, as decoding and location reporting both find it.
+    /// Shared by decoding and location reporting so both resolve the same stored tile.
     pub(super) fn subtile_cell(
         &self,
         req: &TileRequest,
@@ -293,7 +285,6 @@ pub(super) struct SubtileCell {
 }
 
 impl SubtileCell {
-    /// Row-major index of the stored tile in the TIFF tile grid.
     pub(super) fn tile_index(&self) -> u64 {
         self.stored_tile.1 * self.geometry.tiles_across + self.stored_tile.0
     }

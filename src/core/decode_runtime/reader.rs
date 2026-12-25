@@ -2,14 +2,10 @@ use super::*;
 use crate::core::read_control::check_cancelled_opt;
 
 impl DecodeRuntimeReader {
-    pub(crate) fn new_managed(
-        inner: Box<dyn ManagedSlideReader>,
-        runtime: Arc<DecodeRuntime>,
-    ) -> Self {
-        Self { inner, runtime }
+    pub(crate) fn new_managed(inner: Box<dyn ManagedSlideReader>) -> Self {
+        Self { inner }
     }
 
-    /// Every acceleration policy decodes CPU-returning reads on the CPU.
     fn read_tiles_on_cpu(
         &self,
         reqs: &[TileRequest],
@@ -23,13 +19,11 @@ impl DecodeRuntimeReader {
         let result = if batch_uses_jp2k(self.inner.as_ref(), reqs) {
             self.inner
                 .read_tiles_cpu_fastpath(reqs, control)
-                .unwrap_or_else(|| self.runtime.install_codec_cpu(operation))
-        } else if rayon::current_thread_index().is_some() {
+                .unwrap_or_else(|| crate::core::batch::install_codec_cpu(operation))
+        } else {
             // Other batches, such as JPEG, fan out on the invoking pool too.
             // JPEG XR decodes also dispatch through the codec pool themselves.
-            crate::core::batch::run_codec_work_on_worker(operation)
-        } else {
-            operation()
+            crate::core::batch::run_codec_work_on_caller(operation)
         };
         check_cancelled_opt(control)?;
         result.and_then(|tiles| {
@@ -69,16 +63,14 @@ impl SlideReader for DecodeRuntimeReader {
     }
 
     fn read_region(&self, req: &crate::core::types::RegionRequest) -> Result<CpuTile, WsiError> {
-        self.runtime
-            .install_codec_cpu(|| self.inner.read_region(req))
+        crate::core::batch::install_codec_cpu(|| self.inner.read_region(req))
     }
 
     fn read_display_tile(
         &self,
         req: &crate::core::types::TileViewRequest,
     ) -> Result<CpuTile, WsiError> {
-        self.runtime
-            .install_codec_cpu(|| self.inner.read_display_tile(req))
+        crate::core::batch::install_codec_cpu(|| self.inner.read_display_tile(req))
     }
 }
 
@@ -91,14 +83,6 @@ impl ManagedSlideReader for DecodeRuntimeReader {
         context: &crate::core::limits::ReadExecutionContext<'_>,
     ) -> Result<Vec<crate::output::metal::MetalDeviceTile>, WsiError> {
         self.inner.read_metal_with_context(reqs, session, context)
-    }
-
-    fn read_tiles_with_context(
-        &self,
-        reqs: &[TileRequest],
-        context: &crate::core::limits::ReadExecutionContext<'_>,
-    ) -> Result<Vec<CpuTile>, WsiError> {
-        self.read_tiles_on_cpu(reqs, context.control)
     }
 
     fn prepare_tile_encoded_bounds(

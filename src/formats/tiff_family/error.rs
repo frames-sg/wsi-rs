@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use crate::error::WsiError;
 
-/// Unique identity for an IFD, derived from its byte offset in the file.
-/// Defined here (not in container.rs) to avoid circular dependency with the error type.
+/// An IFD's byte offset in the file. Defined here so this module does not depend on `container`.
 #[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
 pub(crate) struct IfdId(pub u64);
 
@@ -52,8 +51,6 @@ pub(crate) enum TiffParseError {
     TagNotFound { ifd_offset: u64, tag: u16 },
 }
 
-/// `Ok(None)` when a tag read failed only because the IFD has no such tag.
-/// Any other error stays an error.
 pub(crate) fn optional_tag<T>(
     result: Result<T, TiffParseError>,
 ) -> Result<Option<T>, TiffParseError> {
@@ -75,9 +72,7 @@ impl From<std::io::Error> for TiffParseError {
     }
 }
 
-/// Keeps I/O failures, with their path, and resource limits typed, so
-/// `into_wsi_error` turns them back into the same `WsiError`. Anything else
-/// becomes `Structure` with the error's message.
+/// I/O failures and resource limits stay typed so `into_wsi_error` can restore them.
 impl From<WsiError> for TiffParseError {
     fn from(error: WsiError) -> Self {
         match error {
@@ -102,8 +97,7 @@ impl From<WsiError> for TiffParseError {
 }
 
 impl TiffParseError {
-    /// Convert to WsiError at the module boundary. Requires the file path
-    /// because TiffParseError does not always carry one.
+    /// `path` is used for errors that do not carry their own.
     pub(crate) fn into_wsi_error(self, path: &Path) -> WsiError {
         match self {
             TiffParseError::Io {

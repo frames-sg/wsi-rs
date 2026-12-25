@@ -1,33 +1,5 @@
 use super::*;
 
-/// Validate that tile coordinates are non-negative and fit in u32.
-pub(super) fn validate_tile_coords(col: i64, row: i64, level: u32) -> Result<(u32, u32), WsiError> {
-    if col < 0 || row < 0 {
-        return Err(WsiError::TileRead {
-            col,
-            row,
-            level,
-            reason: "negative tile coordinates".into(),
-        });
-    }
-    Ok((col as u32, row as u32))
-}
-
-// ── Helpers ──────────────────────────────────────────────────────
-
-pub(super) fn rgba_image_to_sample_buffer(rgba: image::RgbaImage) -> CpuTile {
-    let (width, height) = (rgba.width(), rgba.height());
-    let rgba_raw = rgba.into_raw();
-    let pixel_count = (width as usize) * (height as usize);
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for i in 0..pixel_count {
-        rgb.push(rgba_raw[i * 4]);
-        rgb.push(rgba_raw[i * 4 + 1]);
-        rgb.push(rgba_raw[i * 4 + 2]);
-    }
-    CpuTile::rgb_u8(width, height, rgb)
-}
-
 pub(super) fn downsample_rgb_2x_box(source: &CpuTile) -> Result<CpuTile, WsiError> {
     if source.layout != CpuTileLayout::Interleaved
         || source.channels != 3
@@ -201,6 +173,7 @@ pub(super) fn ensure_interleaved_rgb_u8(tile: CpuTile) -> Result<CpuTile, WsiErr
     {
         Ok(tile)
     } else {
-        Ok(rgba_image_to_sample_buffer(tile.to_rgba()?))
+        let (width, height) = (tile.width, tile.height);
+        Ok(CpuTile::rgb_u8(width, height, tile.into_rgb()?.into_raw()))
     }
 }

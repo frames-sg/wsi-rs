@@ -1,20 +1,20 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use j2k_core::BackendRequest;
-
-use crate::core::cache::{PrivateCache, PrivateCacheBudget};
+use crate::core::cache::{
+    PrivateCache, PrivateCacheBudget, PRIVATE_CACHE_ENTRY_ACCOUNTING_FLOOR_BYTES,
+};
 use crate::core::file_identity::FileIdentity;
 use crate::core::positioned_file::PositionedFile;
 use crate::core::registry::OpenBudget;
-use crate::core::types::{CpuTile, PixelRect, RawCompressedTile, SourceEncoding};
+use crate::core::types::{CpuTile, PixelRect, RawCompressedTile, SourceEncoding, TileRequest};
 use crate::error::WsiError;
 
 use super::decode::{
-    black_sample_buffer, checked_dicom_tile_coordinates, crop_or_keep_sample_buffer_rgb,
-    dicom_actual_tile_dimensions, raw_photometric_interpretation, sparse_missing_raw_tile_error,
-    trim_encapsulated_frame_padding,
+    crop_or_keep_sample_buffer_rgb, encapsulated_frame_without_padding,
+    raw_photometric_interpretation,
 };
 use super::frame_index::DicomEncapsulatedFrames;
 use super::metadata::{parse_sparse_tile_map_with_budget, DicomBitDepth, ParsedDicomMetadata};
@@ -27,6 +27,8 @@ mod frame_location;
 
 pub(super) const BATCH_FRAME_READ_MAX_SPAN_BYTES: u64 = 32 * 1024 * 1024;
 pub(super) const BATCH_FRAME_READ_MAX_GAP_BYTES: u64 = 64 * 1024;
+
+const SOURCE_CHANGED: &str = "DICOM source changed after metadata was parsed";
 
 #[derive(Debug)]
 pub(super) struct DicomImage {
@@ -54,28 +56,34 @@ pub(super) struct DicomImage {
 
 #[derive(Debug)]
 pub(super) struct DicomFrameStore {
-    pub(super) path: PathBuf,
-    /// The instance file as opened, shared by its tile locations.
-    pub(super) source_path: Arc<Path>,
-    /// File size when the metadata was parsed; locations are checked against it.
+    /// Shared with the tile locations that report it.
+    pub(super) path: Arc<Path>,
+    pub(super) source_identity: FileIdentity,
+    /// File size at metadata parse. Locations must fit within it.
     pub(super) source_len: u64,
-    /// Parsed source identity and its lazily opened handle for location reads.
-    pub(super) location_file: OnceLock<DicomLocationFile>,
+    /// Opened by the first location that reads a frame's tail.
+    pub(super) location_file: OnceLock<PositionedFile>,
     pub(super) encoded_unit_bytes: u64,
     pub(super) native_pixel_data: Option<NativePixelData>,
     pub(super) encapsulated_frames: Mutex<Option<Arc<DicomEncapsulatedFrames>>>,
     pub(super) compressed_frame_cache: Mutex<PrivateCache<u32, Arc<Vec<u8>>>>,
 }
 
-#[derive(Debug)]
-pub(super) struct DicomLocationFile {
-    pub(super) source_identity: FileIdentity,
-    pub(super) file: OnceLock<PositionedFile>,
+impl DicomFrameStore {
+    fn open_source(&self) -> Result<File, WsiError> {
+        FileIdentity::open_verified(&self.path, &self.source_identity, SOURCE_CHANGED)
+    }
+
+    /// A cached handle keeps reading the old file after `path` is replaced, and
+    /// callers open a reported location by path, so neither notices the change.
+    fn ensure_source_unchanged(&self) -> Result<(), WsiError> {
+        self.source_identity
+            .ensure_matches(&self.path, SOURCE_CHANGED)
+    }
 }
 
 #[derive(Debug)]
 pub(super) struct NativePixelData {
-    source_identity: FileIdentity,
     source_file: PositionedFile,
     value_offset: u64,
     value_len: u32,
@@ -96,8 +104,7 @@ impl DicomImage {
         let transfer_syntax =
             DicomTransferSyntax::supported(&meta.path, &meta.transfer_syntax_uid)?;
         // OpenSlide's DICOM contract uses the first optical path profile for
-        // both main and associated images. Preserve the bytes before the
-        // parsed metadata is consumed by the frame-store construction.
+        // both main and associated images.
         let icc_profile = meta
             .source_icc_profiles
             .first()
@@ -121,11 +128,6 @@ impl DicomImage {
         } else {
             DicomGrid::Full
         };
-        let source_len = meta.source_identity.length();
-        let location_file = OnceLock::from(DicomLocationFile {
-            source_identity: meta.source_identity.clone(),
-            file: OnceLock::new(),
-        });
         let encapsulated_frame_cache = PrivateCache::new(private_cache_budget.allocate_share());
         let decoded_frame_cache = PrivateCache::new(private_cache_budget.allocate_share());
         let native_pixel_data = if transfer_syntax.is_encapsulated() {
@@ -153,7 +155,6 @@ impl DicomImage {
                 "DICOM source changed while metadata was parsed",
             )?;
             Some(NativePixelData {
-                source_identity: meta.source_identity,
                 source_file: PositionedFile::new(source_file),
                 value_offset,
                 value_len,
@@ -179,10 +180,10 @@ impl DicomImage {
             objective_lens_power: meta.objective_lens_power,
             icc_profile,
             frame_store: DicomFrameStore {
-                source_path: Arc::from(meta.path.as_path()),
-                source_len,
-                location_file,
-                path: meta.path,
+                path: Arc::from(meta.path),
+                source_len: meta.source_identity.length(),
+                source_identity: meta.source_identity,
+                location_file: OnceLock::new(),
                 encoded_unit_bytes: open_budget.limits().encoded_unit_bytes(),
                 native_pixel_data,
                 encapsulated_frames: Mutex::new(None),
@@ -192,12 +193,12 @@ impl DicomImage {
         })
     }
 
+    /// `DicomLevel` resolves `frame_index` and the clipped tile size for `req`.
     pub(super) fn read_tile(
         &self,
-        col: i64,
-        row: i64,
-        level: u32,
-        backend: BackendRequest,
+        req: &TileRequest,
+        frame_index: u32,
+        (width, height): (u32, u32),
     ) -> Result<CpuTile, WsiError> {
         let span = tracing::info_span!(
             "dicom_read_tile",
@@ -205,42 +206,27 @@ impl DicomImage {
             transfer_syntax = %self.transfer_syntax_uid,
         );
         let _guard = span.enter();
-        let (col_u32, row_u32) =
-            checked_dicom_tile_coordinates(col, row, level, self.tiles_across, self.tiles_down)?;
-        let Some(frame_index) = self.frame_index(col_u32, row_u32) else {
-            let (width, height) = self.actual_tile_dimensions(col_u32, row_u32);
-            return black_sample_buffer(width, height, self.bit_depth);
-        };
-
-        let (actual_width, actual_height) = self.actual_tile_dimensions(col_u32, row_u32);
-        let buffer = self.decode_frame_sample_buffer(frame_index, level, col, row, backend)?;
-        crop_or_keep_sample_buffer_rgb(buffer, actual_width, actual_height)
+        let buffer =
+            self.decode_frame_sample_buffer(frame_index, req.level.get(), req.col, req.row)?;
+        crop_or_keep_sample_buffer_rgb(buffer, width, height)
     }
 
-    /// The tile's stored frame, without decoding it.
+    /// Encapsulated frames match the bytes at `tile_location`. Codestreams omit
+    /// the padding byte after odd lengths. RLE retains its header.
+    /// Native samples are interleaved in host byte order with bits above
+    /// `BitsStored` cleared. Their location describes the original layout.
     ///
-    /// JPEG, JPEG 2000 and JPEG-LS frames come back as their codestreams, without
-    /// the DICOM padding byte after an odd-length stream, and RLE frames as
-    /// stored, header included; both equal the bytes `tile_location` names.
-    /// Native frames come back as uncompressed samples: interleaved,
-    /// multi-byte samples in host byte order with the bits above
-    /// `BitsStored` cleared, as `read_tile` reads them; `tile_location`
-    /// names the stored bytes and their layout. Edge frames keep their
-    /// stored size, and [`RawCompressedTile::tile_region`] is the part of
-    /// the frame inside the image. Samples in 16-bit words report
-    /// `BitsStored` as [`RawCompressedTile::significant_bits`] when it is
-    /// fewer than 16; RLE and compressed frames keep the high bits as stored.
+    /// Edge frames keep their stored size. [`RawCompressedTile::tile_region`]
+    /// marks the part inside the image. Words with fewer than 16 significant
+    /// bits report `BitsStored` in [`RawCompressedTile::significant_bits`].
+    /// RLE and compressed frames keep their high bits as stored.
     pub(super) fn read_raw_compressed_tile(
         &self,
-        col: i64,
-        row: i64,
-        level: u32,
+        req: &TileRequest,
+        frame_index: u32,
+        (width, height): (u32, u32),
     ) -> Result<RawCompressedTile, WsiError> {
-        let (col_u32, row_u32) =
-            checked_dicom_tile_coordinates(col, row, level, self.tiles_across, self.tiles_down)?;
-        let Some(frame_index) = self.frame_index(col_u32, row_u32) else {
-            return Err(sparse_missing_raw_tile_error(col, row, level));
-        };
+        let (level, col, row) = (req.level.get(), req.col, req.row);
         let compression = self
             .transfer_syntax
             .source_compression(&self.photometric_interpretation);
@@ -256,12 +242,11 @@ impl DicomImage {
             | DicomTransferSyntax::Jp2k { .. }
             | DicomTransferSyntax::JpegLs { .. } => {
                 let bytes = self.extract_encapsulated_frame(frame_index, level, col, row, true)?;
-                let mut data = bytes.as_ref().clone();
-                trim_encapsulated_frame_padding(&mut data);
+                let codestream = encapsulated_frame_without_padding(&bytes);
                 if matches!(self.transfer_syntax, DicomTransferSyntax::Jpeg(_)) {
-                    self.validate_jpeg_frame(&data)?;
+                    self.validate_jpeg_frame(codestream)?;
                 }
-                data
+                codestream.to_vec()
             }
             DicomTransferSyntax::Rle => self
                 .extract_encapsulated_frame(frame_index, level, col, row, true)?
@@ -269,23 +254,21 @@ impl DicomImage {
                 .clone(),
         };
 
-        let (width, height) = self.actual_tile_dimensions(col_u32, row_u32);
         let mut builder = RawCompressedTile::builder(compression)
             .dimensions(self.tile_width, self.tile_height)
             .tile_region(PixelRect::new(0, 0, width, height))
             .bits_allocated(self.bit_depth.bits_allocated())
             .samples_per_pixel(self.samples_per_pixel)
             .photometric_interpretation(photometric_interpretation);
-        let bits_stored = u16::from(self.bit_depth.bits_stored());
-        if bits_stored < self.bit_depth.bits_allocated() {
-            builder = builder.significant_bits(bits_stored);
+        if let Some(bits) = self.bit_depth.significant_bits() {
+            builder = builder.significant_bits(bits);
         }
         Ok(builder.data(data).build()?)
     }
 
     pub(super) fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
         let buffer = self
-            .decode_frame_sample_buffer(0, 0, 0, 0, BackendRequest::Auto)
+            .decode_frame_sample_buffer(0, 0, 0, 0)
             .map_err(|err| match err {
                 WsiError::TileRead { reason, .. } => {
                     WsiError::AssociatedImageNotFound(format!("{name}: {reason}"))
@@ -295,26 +278,21 @@ impl DicomImage {
         crop_or_keep_sample_buffer_rgb(buffer, self.width, self.height)
     }
 
+    /// `None` is a sparse gap. A full-grid position past the `u32` range returns
+    /// `u32::MAX`, which every frame lookup rejects because frame counts are `u32`.
     pub(super) fn frame_index(&self, col: u32, row: u32) -> Option<u32> {
         match &self.grid {
-            DicomGrid::Full => Some(row * self.tiles_across + col),
+            DicomGrid::Full => Some(
+                row.checked_mul(self.tiles_across)
+                    .and_then(|index| index.checked_add(col))
+                    .unwrap_or(u32::MAX),
+            ),
             DicomGrid::Sparse(map) => map.get(&(col, row)).copied(),
         }
     }
 
     pub(super) fn is_full_grid(&self) -> bool {
         matches!(self.grid, DicomGrid::Full)
-    }
-
-    pub(super) fn actual_tile_dimensions(&self, col: u32, row: u32) -> (u32, u32) {
-        dicom_actual_tile_dimensions(
-            self.width,
-            self.height,
-            self.tile_width,
-            self.tile_height,
-            col,
-            row,
-        )
     }
 
     pub(super) fn cached_decoded_frame(&self, frame_index: u32) -> Option<Arc<CpuTile>> {
@@ -340,7 +318,7 @@ impl DicomImage {
             self.samples_per_pixel,
             self.bit_depth,
         )
-        .saturating_add(256);
+        .saturating_add(PRIVATE_CACHE_ENTRY_ACCOUNTING_FLOOR_BYTES);
         u64::try_from(batch_len)
             .unwrap_or(u64::MAX)
             .saturating_mul(entry_bytes)
@@ -379,8 +357,7 @@ pub(super) fn dicom_frame_cache_entry_bytes(
 ) -> u64 {
     let pixels = u64::from(tile_width).saturating_mul(u64::from(tile_height));
     match bit_depth {
-        // Keep the historical 8-bit estimate, which is already twice the
-        // stored samples.
+        // Monochrome expands to RGB8, so this estimate can be low.
         DicomBitDepth::Eight => pixels
             .saturating_mul(u64::from(samples_per_pixel))
             .saturating_mul(2),

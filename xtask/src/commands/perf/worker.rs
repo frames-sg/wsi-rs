@@ -14,14 +14,13 @@ use crate::commands::process::{capture, cargo, git, git_dirty, run_cargo, worksp
 const CACHE_BYTES_ENV: &str = "WSI_RS_PERF_CACHE_BYTES";
 const RESULT_DIR_ENV: &str = "WSI_RS_PERF_RESULTS_DIR";
 const WSI_RS_LIBRARY_ENV: &str = "WSI_RS_BENCH_WSI_RS_LIBRARY";
-const PREVIOUS_LIBRARY_ENV: &str = "WSI_RS_BENCH_PREVIOUS_LIBRARY";
+pub(super) const PREVIOUS_LIBRARY_ENV: &str = "WSI_RS_BENCH_PREVIOUS_LIBRARY";
 const GPU_FEATURE_ENV: &str = "WSI_RS_PERF_GPU_FEATURE";
 pub(super) const RAYON_NUM_THREADS_ENV: &str = "RAYON_NUM_THREADS";
 /// wsi-rs 0.6 shims read this per-handle JP2K pool width and otherwise use
 /// every core, ignoring RAYON_NUM_THREADS. Later shims ignore it.
 pub(super) const LEGACY_SHIM_JP2K_THREADS_ENV: &str = "WSI_RS_SHIM_JP2K_CPU_THREADS";
 
-/// The performance worker's package and binary name.
 pub(super) const WORKER_BINARY: &str = "wsi-rs-perf";
 
 pub(super) fn performance_gpu_feature() -> Result<Option<String>, String> {
@@ -45,8 +44,6 @@ pub(super) struct BenchOutput {
     pub(super) decode_cpu_concurrency: Value,
 }
 
-/// The OpenSlide version prefix the worker must find for `engine`: the
-/// pinned release for OpenSlide, none for the wsi-rs shim.
 pub(super) fn required_version_prefix(engine: Engine) -> Option<&'static str> {
     match engine {
         Engine::WsiRs => None,
@@ -142,8 +139,7 @@ fn configure_worker_environment(command: &mut Command, library: Engine, workers:
     match library {
         Engine::WsiRs => {
             command.env(RAYON_NUM_THREADS_ENV, workers.to_string());
-            // Keep a previous-release baseline on the same budget: N handles
-            // with one JP2K thread each, as the 0.6 harness configured it.
+            // Keeps a 0.6 shim on the same total budget, one JP2K thread per client handle.
             command.env(LEGACY_SHIM_JP2K_THREADS_ENV, "1");
         }
         Engine::OpenSlide => {
@@ -154,7 +150,7 @@ fn configure_worker_environment(command: &mut Command, library: Engine, workers:
     decode_cpu_concurrency(library, workers)
 }
 
-pub(super) fn decode_cpu_concurrency(library: Engine, workers: usize) -> Value {
+fn decode_cpu_concurrency(library: Engine, workers: usize) -> Value {
     match library {
         Engine::WsiRs => json!({
             "client_handles": workers,
@@ -177,8 +173,6 @@ pub(super) fn decode_cpu_concurrency(library: Engine, workers: usize) -> Value {
     }
 }
 
-/// The worker run for `library` on `slide`, requiring the pinned OpenSlide
-/// version where [`required_version_prefix`] asks for one.
 pub(super) fn worker_config(
     library: Engine,
     invocation: &BenchInvocation,
@@ -258,14 +252,12 @@ fn invocation(library: Engine, target_dir: &Path) -> Result<BenchInvocation, Str
     })
 }
 
-/// The release worker binary in `target_dir`.
 pub(super) fn worker_path(target_dir: &Path) -> PathBuf {
     target_dir
         .join("release")
         .join(format!("{WORKER_BINARY}{}", std::env::consts::EXE_SUFFIX))
 }
 
-/// The release OpenSlide shim in `target_dir`.
 pub(super) fn release_shim_path(target_dir: &Path) -> PathBuf {
     target_dir.join("release").join(shim_library_name())
 }
@@ -312,7 +304,6 @@ fn build_wsi_rs_shim() -> Result<(), String> {
     .map_err(|error| format!("failed to build wsi-rs-openslide-shim: {error}"))
 }
 
-/// Build the release OpenSlide shim as the benchmarks do and return its path.
 pub(in crate::commands) fn build_release_shim() -> Result<PathBuf, String> {
     build_wsi_rs_shim()?;
     Ok(release_shim_path(&target_directory()?))
@@ -369,7 +360,6 @@ pub(super) fn result_dir() -> PathBuf {
                 .map(|commit| commit.trim().to_string())
                 .filter(|commit| !commit.is_empty())
                 .unwrap_or_else(|| "unknown".into());
-            // An unknown tree state gets its own directory, never a clean one.
             default_result_dir(&host, &commit, git_dirty().ok())
         })
 }

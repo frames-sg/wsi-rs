@@ -38,10 +38,7 @@ impl TiffPixelReader {
         {
             return Err(invalid());
         }
-        let sample_format = self
-            .container
-            .get_u32(ifd, tags::SAMPLE_FORMAT)
-            .unwrap_or(1);
+        let sample_format = self.container.sample_format(ifd).map_err(|_| invalid())?;
         let sample_type = match (sample_format, depth) {
             (1, 8) => SampleType::Uint8,
             _ => return Err(invalid()),

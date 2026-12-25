@@ -1,7 +1,5 @@
-//! Layer 3: pixel access through TiffPixelReader and decode helpers.
-//!
-//! TiffPixelReader implements SlideReader by dispatching tile reads to focused
-//! helper modules based on the `TileSource` variant.
+//! Layer 3 of the TIFF family. `TiffPixelReader` implements `SlideReader` by
+//! dispatching on `TileSource`.
 
 use std::borrow::Cow;
 use std::collections::HashMap;

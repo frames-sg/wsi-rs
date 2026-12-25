@@ -1,14 +1,10 @@
-//! NDPI layout interpreter.
-//!
-//! Classifies IFDs from an NDPI TiffContainer into pyramid levels,
-//! associated images, and z-stack planes. Produces a DatasetLayout
-//! with TileSource descriptors for each plane.
+//! Maps NDPI IFDs to pyramid levels, z-planes and the macro image.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::core::types::*;
-use crate::decode::jpeg::frame::{jpeg_mcu_dimensions, jpeg_sof_dimensions};
+use crate::decode::jpeg::frame::{jpeg_mcu_dimensions, jpeg_sof_dimensions, jpeg_sof_sampling};
 use crate::decode::jpeg::is_sof_marker;
 use crate::formats::tiff_family::container::tags;
 use crate::formats::tiff_family::container::TiffContainer;
@@ -17,14 +13,16 @@ use crate::properties::Properties;
 use j2k_jpeg::{Decoder as J2kJpegDecoder, JpegError};
 
 use super::common::{
-    add_tiff_resolution_properties, associated_channels, compression_from_tag, level_area,
-    ResolutionStyle, SingleSceneTiffLayout,
+    add_tiff_resolution_properties, associated_channels, level_area, ResolutionStyle,
+    SingleSceneTiffLayout,
+};
+use super::ifd::{
+    compression_or_none, jpeg_tables, nonzero_dimensions, saturating_dimensions, strip_tables,
 };
 use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
 
 const JPEG_HEADER_PROBE_BYTES: u64 = 4096;
 
-#[derive(Clone)]
 struct JpegGeometryProbe {
     header: Vec<u8>,
     dimensions: (u32, u32),
@@ -64,10 +62,8 @@ fn probe_jpeg_geometry_bytes_via_j2k(header: Vec<u8>) -> Result<JpegGeometryProb
     }
 }
 
-/// Geometry of a JPEG header j2k-jpeg does not inspect, such as one stating
-/// the zero frame size NDPI writes for levels past the JPEG size limit.
-/// j2k-jpeg still walks its marker segments and parses its restart interval;
-/// the frame header's size and sampling factors are read as stored.
+/// Handles headers j2k-jpeg cannot inspect, including the zero frame size
+/// NDPI writes for levels past the JPEG size limit.
 fn probe_jpeg_geometry_bytes_lenient(header: &[u8]) -> Result<JpegGeometryProbe, TiffParseError> {
     let structure = |message: String| TiffParseError::Structure(message);
     if !header.starts_with(&[0xFF, 0xD8]) {
@@ -109,23 +105,14 @@ fn probe_jpeg_geometry_bytes_lenient(header: &[u8]) -> Result<JpegGeometryProbe,
     Err(structure("NDPI JPEG header missing SOS marker".into()))
 }
 
-/// The (width, height), zero sizes included, and the MCU width and height a
-/// SOF payload states.
+/// Returns the frame size, which may be zero, and the MCU size in pixels.
 fn sof_geometry(payload: &[u8]) -> Result<((u32, u32), u32, u32), TiffParseError> {
     let structure = |message: String| TiffParseError::Structure(message);
-    let (Some(dimensions), Some(&component_count)) = (jpeg_sof_dimensions(payload), payload.get(5))
-    else {
+    let (Some(dimensions), Some(_)) = (jpeg_sof_dimensions(payload), payload.get(5)) else {
         return Err(structure("NDPI JPEG SOF segment too short".into()));
     };
-    let components = payload[6..]
-        .get(..usize::from(component_count) * 3)
+    let sampling = jpeg_sof_sampling(payload)
         .ok_or_else(|| structure("NDPI JPEG SOF component table too short".into()))?;
-    let sampling: Vec<(u8, u8)> = components
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|component| (component[1] >> 4, component[1] & 0x0F))
-        .collect();
     if let Some((h, v)) = sampling.iter().find(|&&(h, v)| h == 0 || v == 0) {
         return Err(structure(format!("NDPI JPEG invalid sampling {h}x{v}")));
     }
@@ -134,7 +121,7 @@ fn sof_geometry(payload: &[u8]) -> Result<((u32, u32), u32, u32), TiffParseError
     Ok((dimensions, mcu_w, mcu_h))
 }
 
-/// The bytes of `header` through its first SOS header, as j2k-jpeg walks them.
+/// Header bytes through the first SOS segment.
 fn jpeg_header_prefix(header: &[u8]) -> Result<&[u8], TiffParseError> {
     j2k_jpeg::iter_segments(header)
         .map_while(Result::ok)
@@ -143,11 +130,8 @@ fn jpeg_header_prefix(header: &[u8]) -> Result<&[u8], TiffParseError> {
         .ok_or_else(|| TiffParseError::Structure("NDPI JPEG header missing SOS marker".into()))
 }
 
-// ── NdpiInterpreter ───────────────────────────────────────────────
-
 pub(crate) struct NdpiInterpreter;
 
-/// Intermediate representation of a classified NDPI IFD.
 struct ClassifiedIfd {
     ifd_id: IfdId,
     width: u64,
@@ -173,26 +157,16 @@ impl TiffLayoutInterpreter for NdpiInterpreter {
         let mut associated_images: HashMap<String, AssociatedImage> = HashMap::new();
         let mut associated_sources: HashMap<String, TileSource> = HashMap::new();
 
-        // Phase 1: Classify each top-level IFD
         for &ifd_id in container.top_ifds() {
-            let width = match container.get_u64(ifd_id, tags::IMAGE_WIDTH) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let height = match container.get_u64(ifd_id, tags::IMAGE_LENGTH) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if width == 0 || height == 0 {
+            let Some((width, height)) = nonzero_dimensions(container, ifd_id) else {
                 continue;
-            }
+            };
 
             let source_lens = container
                 .get_f64(ifd_id, tags::NDPI_SOURCELENS)
                 .unwrap_or(0.0);
 
             if source_lens > 0.0 {
-                // Pyramid level
                 let focal_plane = container
                     .get_f64(ifd_id, tags::NDPI_FOCAL_PLANE)
                     .map(|v| v as i64)
@@ -220,57 +194,39 @@ impl TiffLayoutInterpreter for NdpiInterpreter {
                 });
             } else if (source_lens as i64) == -1 {
                 let name = "macro";
-                let strip_offsets = match container.get_u64_array(ifd_id, tags::STRIP_OFFSETS) {
-                    Ok(values) => values.to_vec(),
-                    Err(_) => continue,
-                };
-                let strip_byte_counts =
-                    match container.get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS) {
-                        Ok(values) => values.to_vec(),
-                        Err(_) => continue,
-                    };
+                let (strip_offsets, strip_byte_counts) = strip_tables(container, ifd_id);
                 if strip_offsets.is_empty() || strip_offsets.len() != strip_byte_counts.len() {
                     continue;
                 }
 
-                let compression =
-                    compression_from_tag(container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1));
-                let jpeg_tables = if compression == Compression::Jpeg {
-                    container
-                        .get_bytes(ifd_id, tags::JPEG_TABLES)
-                        .ok()
-                        .map(|bytes| bytes.to_vec())
+                let compression = compression_or_none(container, ifd_id);
+                let tables = if compression == Compression::Jpeg {
+                    jpeg_tables(container, ifd_id)
                 } else {
                     None
                 };
-                let channels = associated_channels(container, ifd_id);
 
                 associated_images.insert(
                     name.to_string(),
-                    AssociatedImage {
-                        dimensions: (
-                            u32::try_from(width).unwrap_or(u32::MAX),
-                            u32::try_from(height).unwrap_or(u32::MAX),
-                        ),
-                        sample_type: SampleType::Uint8,
-                        channels,
-                        icc_profile: Vec::new(),
-                    },
+                    AssociatedImage::new(
+                        saturating_dimensions((width, height)),
+                        SampleType::Uint8,
+                        associated_channels(container, ifd_id),
+                    ),
                 );
                 associated_sources.insert(
                     name.to_string(),
                     TileSource::Stripped {
                         ifd_id,
-                        jpeg_tables,
+                        jpeg_tables: tables,
                         compression,
                         strip_offsets,
                         strip_byte_counts,
                     },
                 );
             }
-            // Other SOURCELENS values (for example -2.0) remain unclassified in
-            // the public dataset model to preserve compatibility associated-image
-            // parity.
+            // Other SOURCELENS values, such as -2.0, are not exposed, for
+            // associated-image parity.
         }
 
         if pyramid_ifds.is_empty() {
@@ -279,24 +235,13 @@ impl TiffLayoutInterpreter for NdpiInterpreter {
             ));
         }
 
-        // Phase 2: Group pyramid IFDs by SOURCELENS, sort by dimensions
-        // Within each SOURCELENS group, sub-group by FOCAL_PLANE for z-stack
         let (levels, tile_sources, z_count) = self.build_pyramid(&mut pyramid_ifds)?;
 
-        // Phase 3: Parse properties
-        let properties = self.parse_properties(container)?;
+        let property_ifd = container.top_ifds()[0];
+        let properties = self.parse_properties(container, property_ifd);
 
-        // Phase 4: Assemble Dataset
-        let property_ifd = *container
-            .top_ifds()
-            .first()
-            .ok_or_else(|| TiffParseError::Structure("No IFDs in NDPI container".into()))?;
-        let lowest_resolution_ifd = pyramid_ifds
-            .last()
-            .map(|ifd| ifd.ifd_id)
-            .ok_or_else(|| TiffParseError::Structure("No pyramid IFDs in NDPI container".into()))?;
         SingleSceneTiffLayout {
-            lowest_resolution_ifd,
+            lowest_resolution_ifd: pyramid_ifds[pyramid_ifds.len() - 1].ifd_id,
             property_ifd,
             identity_extra_strings: &[],
             axes: AxesShape::new(z_count, 1, 1),
@@ -312,19 +257,14 @@ impl TiffLayoutInterpreter for NdpiInterpreter {
 }
 
 impl NdpiInterpreter {
-    /// Build pyramid levels from classified IFDs.
-    /// Groups physical IFDs by SOURCELENS, then materializes the public NDPI
-    /// pyramid as exact power-of-two downsample factors from level 0.
-    /// Missing intermediate levels are synthesized from the nearest
-    /// higher-resolution public level.
-    ///
-    /// Returns (levels, tile_sources, z_count).
+    /// Builds a level at each power-of-two factor that divides both base
+    /// dimensions. Missing levels are downsampled from the nearest physical level
+    /// within 8x, otherwise from the previous public level.
     #[allow(clippy::type_complexity)]
     fn build_pyramid(
         &self,
         pyramid_ifds: &mut [ClassifiedIfd],
     ) -> Result<(Vec<Level>, HashMap<TileSourceKey, TileSource>, u32), TiffParseError> {
-        // Sort by area descending (largest first = level 0)
         pyramid_ifds.sort_by_key(|ifd| Reverse(level_area(ifd.width, ifd.height)));
 
         let tiff_base_dims = (pyramid_ifds[0].width, pyramid_ifds[0].height);
@@ -337,8 +277,8 @@ impl NdpiInterpreter {
         }
         pyramid_ifds.sort_by_key(|ifd| Reverse(level_area(ifd.width, ifd.height)));
 
-        // Group by SOURCELENS value -- each distinct value is one pyramid level
-        // Use a Vec of (source_lens_bits, Vec<&ClassifiedIfd>) to preserve sort order.
+        // Each distinct SOURCELENS value is one pyramid level. The Vec keeps groups in
+        // largest-first order.
         let mut lens_groups: Vec<(u64, Vec<&ClassifiedIfd>)> = Vec::new();
         for ifd in pyramid_ifds.iter() {
             let bits = ifd.source_lens.to_bits();
@@ -349,10 +289,8 @@ impl NdpiInterpreter {
             }
         }
 
-        // The first group (sorted by largest area) is level 0.
         let base_dims = (pyramid_ifds[0].width, pyramid_ifds[0].height);
 
-        // Count distinct focal planes across all IFDs
         let mut focal_planes: Vec<i64> = pyramid_ifds.iter().map(|ifd| ifd.focal_plane).collect();
         focal_planes.sort();
         focal_planes.dedup();
@@ -392,31 +330,12 @@ impl NdpiInterpreter {
             let level_idx = levels.len() as u32;
             let width = base_dims.0 / u64::from(expected_factor);
             let height = base_dims.1 / u64::from(expected_factor);
+            let (width_u32, height_u32) = saturating_dimensions((width, height));
             let downsample = expected_factor as f64;
 
             if let Some(group) = physical_groups_by_factor.remove(&expected_factor) {
-                let representative = group[0];
-
-                let representative_probe = representative.jpeg_probe.clone();
-                let restart_interval = representative_probe.restart_interval;
-                let (mcu_w, mcu_h) = (representative_probe.mcu_w, representative_probe.mcu_h);
-
-                let (virtual_tile_width, virtual_tile_height) = if restart_interval > 0 {
-                    (
-                        mcu_w.checked_mul(restart_interval as u32).ok_or_else(|| {
-                            TiffParseError::Structure(format!(
-                                "NDPI: virtual tile width overflow (mcu_w={}, restart_interval={})",
-                                mcu_w, restart_interval
-                            ))
-                        })?,
-                        mcu_h,
-                    )
-                } else {
-                    (
-                        u32::try_from(width).unwrap_or(u32::MAX),
-                        u32::try_from(height).unwrap_or(u32::MAX),
-                    )
-                };
+                let (virtual_tile_width, virtual_tile_height) =
+                    restart_tile_size(&group[0].jpeg_probe)?.unwrap_or((width_u32, height_u32));
 
                 levels.push(Level {
                     dimensions: (width, height),
@@ -435,51 +354,23 @@ impl NdpiInterpreter {
                         .position(|&fp| fp == ifd.focal_plane)
                         .unwrap_or(0) as u32;
 
-                    let ifd_probe = if ifd.ifd_id == representative.ifd_id {
-                        representative_probe.clone()
-                    } else {
-                        ifd.jpeg_probe.clone()
-                    };
-
-                    let plane_ri = ifd_probe.restart_interval;
-                    let (plane_mcu_w, plane_mcu_h) = (ifd_probe.mcu_w, ifd_probe.mcu_h);
-
-                    let source = if plane_ri > 0 {
-                        let plane_vtw =
-                            plane_mcu_w.checked_mul(plane_ri as u32).ok_or_else(|| {
-                                TiffParseError::Structure(format!(
-                                    "NDPI: per-plane virtual tile width overflow (mcu_w={}, ri={})",
-                                    plane_mcu_w, plane_ri
-                                ))
-                            })?;
-                        let plane_vth = plane_mcu_h;
-                        if plane_vtw == 0 || plane_vth == 0 {
-                            return Err(TiffParseError::Structure(format!(
-                                "NDPI: virtual tile dimensions must be > 0 (vtw={}, vth={})",
-                                plane_vtw, plane_vth
-                            )));
-                        }
-                        let width_u32 = u32::try_from(width).unwrap_or(u32::MAX);
-                        let height_u32 = u32::try_from(height).unwrap_or(u32::MAX);
-                        let plane_ta = width_u32.saturating_add(plane_vtw - 1) / plane_vtw;
-                        let plane_td = height_u32.saturating_add(plane_vth - 1) / plane_vth;
-                        TileSource::NdpiJpeg {
+                    let jpeg_header = ifd.jpeg_probe.header.clone();
+                    let source = match restart_tile_size(&ifd.jpeg_probe)? {
+                        Some((tile_width, tile_height)) => TileSource::NdpiJpeg {
                             ifd_id: ifd.ifd_id,
-                            jpeg_header: ifd_probe.header,
-                            mcu_starts_tag: tags::NDPI_MCU_STARTS,
-                            tiles_across: plane_ta,
-                            tiles_down: plane_td,
-                            restart_interval: plane_ri,
+                            jpeg_header,
+                            tiles_across: width_u32.saturating_add(tile_width - 1) / tile_width,
+                            tiles_down: height_u32.saturating_add(tile_height - 1) / tile_height,
+                            restart_interval: ifd.jpeg_probe.restart_interval,
                             strip_offset: ifd.strip_offset,
                             strip_byte_count: ifd.strip_byte_count,
-                        }
-                    } else {
-                        TileSource::NdpiFullDecode {
+                        },
+                        None => TileSource::NdpiFullDecode {
                             ifd_id: ifd.ifd_id,
-                            jpeg_header: ifd_probe.header,
+                            jpeg_header,
                             strip_offset: ifd.strip_offset,
                             strip_byte_count: ifd.strip_byte_count,
-                        }
+                        },
                     };
 
                     tile_sources.insert(
@@ -517,16 +408,14 @@ impl NdpiInterpreter {
                         2,
                     ),
                 };
-                let width_u32 = u32::try_from(width).unwrap_or(u32::MAX);
-                let height_u32 = u32::try_from(height).unwrap_or(u32::MAX);
                 levels.push(Level {
                     dimensions: (width, height),
                     downsample,
                     tile_layout: TileLayout::WholeLevel {
                         width,
                         height,
-                        // Generated levels are read in bounded virtual tiles;
-                        // region composition must not request the entire level.
+                        // Bounded virtual tiles keep region composition from requesting the
+                        // entire level.
                         virtual_tile_width: width_u32.min(256),
                         virtual_tile_height: height_u32.min(256),
                     },
@@ -556,22 +445,14 @@ impl NdpiInterpreter {
         Ok((levels, tile_sources, z_count))
     }
 
-    /// Parse NDPI property map from first IFD and populate Properties.
-    fn parse_properties(&self, container: &TiffContainer) -> Result<Properties, TiffParseError> {
+    fn parse_properties(&self, container: &TiffContainer, first_ifd: IfdId) -> Properties {
         let mut properties = Properties::new();
         properties.insert("openslide.vendor", "hamamatsu");
 
-        let first_ifd = match container.top_ifds().first() {
-            Some(&id) => id,
-            None => return Ok(properties),
-        };
-
-        // Image description -> openslide.comment
         if let Ok(desc) = container.get_string(first_ifd, tags::IMAGE_DESCRIPTION) {
             properties.insert("openslide.comment", desc.to_string());
         }
 
-        // SourceLens -> objective power
         if let Ok(lens) = container.get_f64(first_ifd, tags::NDPI_SOURCELENS) {
             if lens > 0.0 {
                 properties.insert("hamamatsu.SourceLens", format!("{}", lens));
@@ -579,7 +460,6 @@ impl NdpiInterpreter {
             }
         }
 
-        // NDPI property map: key=value\r\n pairs
         if let Ok(prop_map) = container.get_string(first_ifd, tags::NDPI_PROPERTY_MAP) {
             for line in prop_map.split("\r\n") {
                 if let Some((key, val)) = line.split_once('=') {
@@ -590,7 +470,6 @@ impl NdpiInterpreter {
             }
         }
 
-        // NDPI offsets
         if let Ok(xoff) = container.get_f64(first_ifd, tags::NDPI_XOFFSET) {
             properties.insert(
                 "hamamatsu.XOffsetFromSlideCentre",
@@ -618,8 +497,28 @@ impl NdpiInterpreter {
             },
         );
 
-        Ok(properties)
+        properties
     }
+}
+
+/// Pixel size of one restart interval, or `None` without restart markers.
+fn restart_tile_size(probe: &JpegGeometryProbe) -> Result<Option<(u32, u32)>, TiffParseError> {
+    let restart_interval = u32::from(probe.restart_interval);
+    if restart_interval == 0 {
+        return Ok(None);
+    }
+    let (mcu_w, mcu_h) = (probe.mcu_w, probe.mcu_h);
+    let width = mcu_w.checked_mul(restart_interval).ok_or_else(|| {
+        TiffParseError::Structure(format!(
+            "NDPI: virtual tile width overflow (mcu_w={mcu_w}, restart_interval={restart_interval})"
+        ))
+    })?;
+    if width == 0 || mcu_h == 0 {
+        return Err(TiffParseError::Structure(format!(
+            "NDPI: virtual tile dimensions must be > 0 (vtw={width}, vth={mcu_h})"
+        )));
+    }
+    Ok(Some((width, mcu_h)))
 }
 
 fn reconcile_ndpi_dimensions(

@@ -11,11 +11,9 @@ pub(super) fn rgb_u8_tile(width: u32, height: u32, data: Vec<u8>) -> Result<CpuT
     )
 }
 
-/// Where a source raster placed at an offset overlaps a destination raster.
+/// `source` and `destination` are the overlap's top-left pixel in each raster.
 struct Overlap {
-    /// First overlapping pixel of the source.
     source: (usize, usize),
-    /// First overlapping pixel of the destination.
     destination: (usize, usize),
     columns: usize,
     rows: usize,
@@ -42,8 +40,7 @@ impl Overlap {
     }
 }
 
-/// Byte offset of the pixel `row` rows below `origin` in a raster with
-/// `stride`-byte rows and `pixel_bytes`-byte pixels.
+/// Byte offset of the pixel `row` rows below `origin`, with `stride` in bytes.
 fn row_offset(
     origin: (usize, usize),
     row: usize,
@@ -141,8 +138,7 @@ pub(super) fn blit_raw_uncompressed_rgb_subblock(
     }
 }
 
-/// Copies the overlapping rows of a raw subblock of `N`-byte B, G, R pixels
-/// into an RGB raster, dropping any alpha.
+/// Copies `N`-byte B, G, R pixels into an RGB raster and drops alpha.
 fn blit_raw_rows<const N: usize>(
     destination: &mut [u8],
     dest_width: u32,
@@ -171,8 +167,7 @@ fn blit_raw_rows<const N: usize>(
     Ok(())
 }
 
-/// The first three samples of each `N`-sample pixel with the first and third
-/// exchanged, which turns B, G, R into R, G, B and back, dropping any alpha.
+/// Converts `N`-sample pixels between BGR and RGB order and drops alpha.
 pub(super) fn swapping_red_and_blue<T: Copy, const N: usize>(pixels: &[T]) -> Vec<T> {
     let pixels = pixels.as_chunks::<N>().0;
     let mut swapped = Vec::with_capacity(pixels.len() * 3);

@@ -1,4 +1,5 @@
 use super::frame_offsets::push_pixel_fragment;
+use super::runtime::ObservedCursor;
 use super::*;
 
 fn explicit_file_meta(elements: &[([u8; 4], [u8; 2], &[u8])]) -> Vec<u8> {
@@ -19,6 +20,11 @@ fn explicit_file_meta(elements: &[([u8; 4], [u8; 2], &[u8])]) -> Vec<u8> {
         bytes.extend_from_slice(value);
     }
     bytes
+}
+
+/// File Meta for a hand-built Explicit VR Little Endian dataset.
+pub(super) fn explicit_le_file_meta() -> Vec<u8> {
+    explicit_file_meta(&[([0x02, 0x00, 0x10, 0x00], *b"UI", b"1.2.840.10008.1.2.1\0")])
 }
 
 #[derive(Clone, Copy)]
@@ -77,8 +83,7 @@ fn reader_with_seek_failure(bytes: Vec<u8>, failure: SeekFailure) -> SelectiveSe
 fn raw_encapsulated_scan_rejects_fragment_extending_past_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("raw-truncated-fragment.dcm");
-    let mut bytes = vec![0; 132];
-    bytes[128..132].copy_from_slice(b"DICM");
+    let mut bytes = explicit_le_file_meta();
     bytes.extend_from_slice(&PIXEL_DATA_TAG_LE);
     bytes.extend_from_slice(b"OB");
     bytes.extend_from_slice(&[0, 0]);
@@ -97,25 +102,6 @@ fn raw_encapsulated_scan_rejects_fragment_extending_past_file() {
 
 #[test]
 fn raw_item_scan_seeks_over_fragment_payloads() {
-    struct CountingCursor {
-        inner: std::io::Cursor<Vec<u8>>,
-        bytes_read: usize,
-    }
-
-    impl std::io::Read for CountingCursor {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            let read = self.inner.read(buffer)?;
-            self.bytes_read += read;
-            Ok(read)
-        }
-    }
-
-    impl std::io::Seek for CountingCursor {
-        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(position)
-        }
-    }
-
     let payload_len = 1024 * 1024u32;
     let mut bytes = Vec::with_capacity(payload_len as usize + 36);
     bytes.extend_from_slice(&PIXEL_DATA_TAG_LE);
@@ -130,10 +116,7 @@ fn raw_item_scan_seeks_over_fragment_payloads() {
     bytes.extend_from_slice(&DICOM_SEQUENCE_DELIMITER_TAG_LE);
     bytes.extend_from_slice(&0u32.to_le_bytes());
     let file_len = bytes.len() as u64;
-    let mut reader = CountingCursor {
-        inner: std::io::Cursor::new(bytes),
-        bytes_read: 0,
-    };
+    let mut reader = ObservedCursor::new(bytes);
 
     let (fragments, basic_offsets) = scan_raw_encapsulated_pixel_sequence_with_reader_controlled(
         &mut reader,
@@ -240,34 +223,12 @@ fn compressed_frame_preflight_rejects_offset_arithmetic_overflow() {
 
 #[test]
 fn raw_item_scan_rejects_oversized_basic_offset_table_before_reading_payload() {
-    struct CountingCursor {
-        inner: std::io::Cursor<Vec<u8>>,
-        bytes_read: usize,
-    }
-
-    impl std::io::Read for CountingCursor {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            let read = self.inner.read(buffer)?;
-            self.bytes_read += read;
-            Ok(read)
-        }
-    }
-
-    impl std::io::Seek for CountingCursor {
-        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(position)
-        }
-    }
-
     let declared_len = u32::MAX - 3;
     let mut bytes = vec![0; EXPLICIT_VR_LONG_HEADER_LEN];
     bytes.extend_from_slice(&DICOM_ITEM_TAG_LE);
     bytes.extend_from_slice(&declared_len.to_le_bytes());
     let file_len = bytes.len() as u64 + u64::from(declared_len);
-    let mut reader = CountingCursor {
-        inner: std::io::Cursor::new(bytes),
-        bytes_read: 0,
-    };
+    let mut reader = ObservedCursor::new(bytes);
 
     let error = scan_raw_encapsulated_pixel_sequence_with_reader_controlled(
         &mut reader,
@@ -288,44 +249,16 @@ fn raw_item_scan_rejects_oversized_basic_offset_table_before_reading_payload() {
 
 #[test]
 fn cancellation_during_basic_offset_table_read_stops_before_next_chunk() {
-    struct CancellingTableReader {
-        inner: std::io::Cursor<Vec<u8>>,
-        cancellation: crate::ReadCancellationToken,
-        bytes_read: usize,
-    }
-
-    impl std::io::Read for CancellingTableReader {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            let reading_table_payload = self.inner.position()
-                >= u64::try_from(EXPLICIT_VR_LONG_HEADER_LEN + 8).expect("header offset");
-            let read = self.inner.read(buffer)?;
-            self.bytes_read += read;
-            if reading_table_payload && read > 0 {
-                self.cancellation.cancel();
-            }
-            Ok(read)
-        }
-    }
-
-    impl std::io::Seek for CancellingTableReader {
-        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(position)
-        }
-    }
-
     let table_len = 128 * 1024u32;
     let mut bytes = vec![0; EXPLICIT_VR_LONG_HEADER_LEN];
     bytes.extend_from_slice(&DICOM_ITEM_TAG_LE);
     bytes.extend_from_slice(&table_len.to_le_bytes());
+    let table_payload_offset = bytes.len() as u64;
     bytes.resize(bytes.len() + table_len as usize, 0);
     let file_len = bytes.len() as u64;
     let cancellation = crate::ReadCancellationToken::new();
     let control = crate::ReadControl::new(cancellation.clone());
-    let mut reader = CancellingTableReader {
-        inner: std::io::Cursor::new(bytes),
-        cancellation,
-        bytes_read: 0,
-    };
+    let mut reader = ObservedCursor::cancelling_from(bytes, table_payload_offset, cancellation);
 
     let error = scan_raw_encapsulated_pixel_sequence_with_reader_controlled(
         &mut reader,
@@ -347,29 +280,6 @@ fn cancellation_during_basic_offset_table_read_stops_before_next_chunk() {
 
 #[test]
 fn raw_item_scan_cancellation_stops_before_the_next_header_admission() {
-    struct CancellingCursor {
-        inner: std::io::Cursor<Vec<u8>>,
-        token: crate::ReadCancellationToken,
-        bytes_read: usize,
-    }
-
-    impl std::io::Read for CancellingCursor {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            let read = self.inner.read(buffer)?;
-            self.bytes_read += read;
-            if read > 0 {
-                self.token.cancel();
-            }
-            Ok(read)
-        }
-    }
-
-    impl std::io::Seek for CancellingCursor {
-        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(position)
-        }
-    }
-
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&PIXEL_DATA_TAG_LE);
     bytes.extend_from_slice(b"OB");
@@ -383,11 +293,7 @@ fn raw_item_scan_cancellation_stops_before_the_next_header_admission() {
     let file_len = bytes.len() as u64;
     let token = crate::ReadCancellationToken::new();
     let control = crate::ReadControl::new(token.clone());
-    let mut reader = CancellingCursor {
-        inner: std::io::Cursor::new(bytes),
-        token,
-        bytes_read: 0,
-    };
+    let mut reader = ObservedCursor::cancelling_from(bytes, 0, token);
 
     let error = scan_raw_encapsulated_pixel_sequence_with_reader_controlled(
         &mut reader,

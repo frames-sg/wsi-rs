@@ -1,4 +1,3 @@
-use super::super::common::compression_from_tag;
 use super::*;
 use crate::formats::tiff_family::test_support::{build_bigtiff, build_tiff, SyntheticTag};
 
@@ -92,7 +91,6 @@ fn interpret_builds_corrected_pyramid_properties_and_associated_images() {
 
 #[test]
 fn interpret_sorts_levels_whose_area_overflows_u64() {
-    // BigTIFF LONG8 sizes: the 2^32 x 2^32 level's area does not fit in u64.
     let level = |side: u64| {
         vec![
             SyntheticTag::long8(tags::IMAGE_WIDTH, side),
@@ -183,18 +181,6 @@ fn detect_and_associated_classification_cover_negative_cases() {
 }
 
 #[test]
-fn compression_from_tag_values() {
-    assert_eq!(compression_from_tag(1), Compression::None);
-    assert_eq!(compression_from_tag(6), Compression::Jpeg);
-    assert_eq!(compression_from_tag(7), Compression::Jpeg);
-    assert_eq!(compression_from_tag(33003), Compression::Jp2kYcbcr);
-    assert_eq!(compression_from_tag(33004), Compression::Jp2kRgb);
-    assert_eq!(compression_from_tag(33005), Compression::Jp2kYcbcr);
-    assert_eq!(compression_from_tag(99), Compression::Other(99));
-    assert_eq!(compression_from_tag(50000), Compression::Zstd);
-}
-
-#[test]
 fn parse_spacing_accepts_valid_and_rejects_invalid_values() {
     assert_eq!(parse_spacing("0.000243 0.000243"), Some(0.000243));
     assert_eq!(parse_spacing("  0.5 0.5  "), Some(0.5));
@@ -216,8 +202,14 @@ fn parse_spacing_pair_preserves_distinct_axes() {
 
 #[test]
 fn interpret_preserves_high_precision_entity_quoted_spacing_in_xy_order() {
+    // Only the nested object carries a spacing.
     let description = r#"<DataObject ObjectType="DPUfsImport">
-        <Attribute Name="DICOM_PIXEL_SPACING">&quot;0.000226891234&quot; &quot;0.000226907654&quot;</Attribute>
+        <Attribute Name="PIM_DP_SCANNED_IMAGES">
+            <DataObject ObjectType="DPScannedImage">
+                <Attribute Name="PIM_DP_IMAGE_TYPE">WSI</Attribute>
+                <Attribute Name="DICOM_PIXEL_SPACING">&quot;0.000226891234&quot; &quot;0.000226907654&quot;</Attribute>
+            </DataObject>
+        </Attribute>
     </DataObject>"#;
     let file = build_tiff(&[vec![
         SyntheticTag::long(tags::IMAGE_WIDTH, 1024),
@@ -236,31 +228,16 @@ fn interpret_preserves_high_precision_entity_quoted_spacing_in_xy_order() {
         layout.dataset.properties.mpp(),
         Some((0.000226907654 * 1000.0, 0.000226891234 * 1000.0))
     );
-}
-
-#[test]
-fn collect_pixel_spacings_recurses_and_handles_empty_xml() {
-    let root = xml::parse_xml(philips_description()).unwrap();
-    let mut spacings = Vec::new();
-    collect_pixel_spacings(&root, &mut spacings);
-    assert_eq!(spacings, vec![0.000226891, 0.000227273, 0.000454545]);
-
-    let root = xml::parse_xml(
-        r#"<DataObject ObjectType="DPUfsImport"><Attribute Name="Other">value</Attribute></DataObject>"#,
-    )
-    .unwrap();
-    spacings.clear();
-    collect_pixel_spacings(&root, &mut spacings);
-    assert!(spacings.is_empty());
+    assert_eq!(
+        layout.dataset.properties.get("philips.PIM_DP_IMAGE_TYPE"),
+        Some("WSI")
+    );
 }
 
 #[test]
 fn extraction_and_property_helpers_preserve_metadata() {
     let root = xml::parse_xml(philips_description()).unwrap();
-    assert_eq!(
-        extract_representation_spacings(&root),
-        Some(vec![0.000227273, 0.000454545])
-    );
+    assert_eq!(first_representation_spacing(&root), Some(0.000227273));
     assert_eq!(
         find_first_pixel_spacing(&root),
         Some("\"0.000226891\" \"0.000226907\"")
@@ -297,7 +274,6 @@ fn public_level_dimensions_follow_exact_power_of_two_chain() {
         philips_public_level_dimensions((131072, 100352), 8),
         (512, 392)
     );
-    assert_eq!(100352_u64.div_ceil(512), 196);
 }
 
 #[test]
@@ -313,8 +289,7 @@ fn tile_grid_covers_padded_ifd_dimensions_and_tile_size_defaults_to_256() {
             SyntheticTag::ascii(tags::SOFTWARE, "Philips DPUfsImport"),
             SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, philips_description()),
         ],
-        // Padded beyond the 512x256 the public pyramid reports; TileLength
-        // is absent.
+        // Padded beyond the public 512x256, with TileLength absent.
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 600),
             SyntheticTag::long(tags::IMAGE_LENGTH, 300),
@@ -362,7 +337,6 @@ fn associated_images_keep_jpeg_tables_only_for_jpeg_and_tolerate_missing_strips(
             SyntheticTag::ascii(tags::SOFTWARE, "Philips DPUfsImport"),
             SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, philips_description()),
         ],
-        // LZW label with stray JPEG tables and no strip tables.
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 120),
             SyntheticTag::long(tags::IMAGE_LENGTH, 80),
@@ -370,7 +344,7 @@ fn associated_images_keep_jpeg_tables_only_for_jpeg_and_tolerate_missing_strips(
             SyntheticTag::bytes(tags::JPEG_TABLES, vec![0xFF, 0xD8, 0xFF, 0xD9, 0x00]),
             SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, "Label"),
         ],
-        // A macro without a height is not listed.
+        // A zero-height macro is skipped.
         vec![
             SyntheticTag::long(tags::IMAGE_WIDTH, 120),
             SyntheticTag::long(tags::IMAGE_LENGTH, 0),
@@ -475,16 +449,15 @@ fn mpp_falls_back_to_the_base_level_spacing_when_the_first_spacing_is_unreadable
     };
     let both = |value: f64| [Some(value.to_string()), Some(value.to_string())];
 
-    // The first PixelDataRepresentation is the base level, whatever its size.
     let sequence = format!(
-        r#"{}<Attribute Name="PIIM_PIXEL_DATA_REPRESENTATION_SEQUENCE">{}{}</Attribute>"#,
+        r#"{}<Attribute Name="PIIM_PIXEL_DATA_REPRESENTATION_SEQUENCE">{}{}{}</Attribute>"#,
         spacing("unknown"),
+        representation("unknown"),
         representation("0.0005 0.0005"),
         representation("0.00025 0.00025"),
     );
     assert_eq!(mpp(&sequence), both(0.0005 * 1000.0));
 
-    // Without the sequence the smallest readable spacing is the base level's.
     let loose = format!(
         "{}{}{}",
         spacing("unknown"),

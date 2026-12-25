@@ -66,8 +66,11 @@ impl MiraxSlide {
         }
         let (hierarchy, quickhash) = build_hierarchy_geometry(path, ini)?;
         let mut sources = load_data_index_sources(path, hierarchy, quickhash, budget.as_ref())?;
-        let (properties, associated_metadata) =
-            build_associated_images_and_properties(path, &mut sources)?;
+        let (properties, associated_metadata) = build_associated_images_and_properties(
+            path,
+            &mut sources,
+            config.limits.encoded_unit_bytes(),
+        )?;
         let (shared, quickhash_files) = assemble_shared(
             sources,
             properties,
@@ -81,8 +84,8 @@ impl MiraxSlide {
         Ok(Self::with_shared(config, shared, quickhash_files))
     }
 
-    /// A handle over `shared` with its own caches. `open_files` seeds the
-    /// data files a fresh parse already opened; the rest open lazily.
+    /// `open_files` seeds the data files a fresh parse opened. The rest open
+    /// lazily.
     fn with_shared(
         config: BackendOpenConfig,
         shared: Arc<MiraxShared>,
@@ -113,7 +116,6 @@ impl MiraxSlide {
     }
 }
 
-/// Parses and validates Slidedat.ini, resolving the index and data files.
 fn preflight_slidedat(path: &Path, budget: &OpenBudget) -> Result<MiraxIniPreflight, WsiError> {
     let slide_dir = slide_dir_from_entry(path)?;
     let slidedat_path = slide_dir.join(SLIDEDAT_INI);
@@ -281,7 +283,6 @@ fn build_hierarchy_geometry(
         path,
         &ini.slidedat,
         ini.nonhier_count,
-        GROUP_HIERARCHICAL,
         VALUE_VIMSLIDE_POSITION_BUFFER,
     )?;
     let position_nonhier_stitching_offset = if position_nonhier_vimslide_offset.is_some() {
@@ -291,7 +292,6 @@ fn build_hierarchy_geometry(
             path,
             &ini.slidedat,
             ini.nonhier_count,
-            GROUP_HIERARCHICAL,
             VALUE_STITCHING_INTENSITY_LAYER,
         )?
     };
@@ -300,35 +300,21 @@ fn build_hierarchy_geometry(
         position_nonhier_stitching_offset,
     );
 
-    let associated_offsets = [
-        get_associated_image_nonhier_offset(
+    let mut associated_offsets = [None; 3];
+    for (offset, (value, format_key)) in associated_offsets.iter_mut().zip([
+        (VALUE_SCAN_DATA_LAYER_MACRO, KEY_MACRO_IMAGE_TYPE),
+        (VALUE_SCAN_DATA_LAYER_LABEL, KEY_LABEL_IMAGE_TYPE),
+        (VALUE_SCAN_DATA_LAYER_THUMBNAIL, KEY_THUMBNAIL_IMAGE_TYPE),
+    ]) {
+        *offset = get_associated_image_nonhier_offset(
             path,
             &ini.slidedat,
             ini.nonhier_count,
-            GROUP_HIERARCHICAL,
             VALUE_SCAN_DATA_LAYER,
-            VALUE_SCAN_DATA_LAYER_MACRO,
-            KEY_MACRO_IMAGE_TYPE,
-        )?,
-        get_associated_image_nonhier_offset(
-            path,
-            &ini.slidedat,
-            ini.nonhier_count,
-            GROUP_HIERARCHICAL,
-            VALUE_SCAN_DATA_LAYER,
-            VALUE_SCAN_DATA_LAYER_LABEL,
-            KEY_LABEL_IMAGE_TYPE,
-        )?,
-        get_associated_image_nonhier_offset(
-            path,
-            &ini.slidedat,
-            ini.nonhier_count,
-            GROUP_HIERARCHICAL,
-            VALUE_SCAN_DATA_LAYER,
-            VALUE_SCAN_DATA_LAYER_THUMBNAIL,
-            KEY_THUMBNAIL_IMAGE_TYPE,
-        )?,
-    ];
+            value,
+            format_key,
+        )?;
+    }
 
     let mut quickhash = Quickhash1::new();
     quickhash.hash_file(&ini.slidedat_path)?;
@@ -396,8 +382,6 @@ fn build_hierarchy_geometry(
             tile_count_divisor,
             tiles_per_image,
             positions_per_tile,
-            tile_advance_x,
-            tile_advance_y,
         });
         level_builders.push(MiraxLevelBuilder {
             dimensions: level_dimensions,
@@ -523,6 +507,7 @@ fn load_data_index_sources(
 fn build_associated_images_and_properties(
     path: &Path,
     sources: &mut MiraxIndexSources,
+    encoded_unit_bytes: u64,
 ) -> Result<(Properties, HashMap<String, AssociatedImage>), WsiError> {
     let level0 = sources.hierarchy.level0_section;
     let mut properties = Properties::new();
@@ -551,15 +536,18 @@ fn build_associated_images_and_properties(
 
     let mut associated_metadata = HashMap::new();
     for (name, record) in &sources.associated {
-        let dimensions =
-            read_jpeg_dimensions_from_record(path, &mut sources.quickhash_files, record).map_err(
-                |err| {
-                    WsiError::invalid_slide(
-                        path,
-                        format!("failed to read MIRAX associated image {name} dimensions: {err}"),
-                    )
-                },
-            )?;
+        let dimensions = read_jpeg_dimensions_from_record(
+            path,
+            &mut sources.quickhash_files,
+            record,
+            encoded_unit_bytes,
+        )
+        .map_err(|err| {
+            WsiError::invalid_slide(
+                path,
+                format!("failed to read MIRAX associated image {name} dimensions: {err}"),
+            )
+        })?;
         associated_metadata.insert(
             name.clone(),
             AssociatedImage {
@@ -630,7 +618,6 @@ fn occupied_level_bounds(
     Ok(Some((x, y, width, height)))
 }
 
-/// The shareable slide metadata, plus the data files the parse opened.
 fn assemble_shared(
     sources: MiraxIndexSources,
     properties: Properties,

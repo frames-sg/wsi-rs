@@ -2,7 +2,6 @@ use super::*;
 use crate::test_support::{regular_rgb_dataset_for_test, RegularLevelForTest};
 use std::path::Path;
 
-/// A 3x2 grid whose tiles cover each location kind.
 struct LocationSource {
     dataset: Dataset,
 }
@@ -236,6 +235,5 @@ fn retained_bytes_count_shared_prefixes_once() {
     let second = retained.add(&location()).unwrap();
 
     assert!(first > 1000, "{first}");
-    // The second tile adds its own suffix buffer but not the shared prefix.
     assert!(second - first < 1000, "{first} {second}");
 }

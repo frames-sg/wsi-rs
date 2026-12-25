@@ -1,4 +1,5 @@
 mod build;
+mod grid;
 mod paths;
 mod reader;
 mod storage;
@@ -27,15 +28,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::core::registry::{
-    BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, DatasetReader, FormatProbe,
-    FormatRegistry, ManagedSlideReader, OpenBudget, ProbeConfidence, ProbeResult, Slide,
-    SlideReader,
+    BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, FormatProbe, FormatRegistry,
+    ManagedSlideReader, OpenBudget, ProbeConfidence, ProbeResult, Slide, SlideReader,
 };
 use crate::core::types::{
-    AssociatedImage, AxesShape, ChannelInfo, ColorSpace, CpuTile, CpuTileData, CpuTileLayout,
-    Dataset, DatasetId, IccProfileKey, IccProfileProvenance, Level, LevelIdx, PlaneIdx,
-    PlaneSelection, RegionRequest, SampleType, Scene, SceneId, Series, SeriesId, SourceIccProfile,
-    SourceIccProfileKey, TileLayout, TileRequest, TileViewRequest,
+    checked_grid_tile, AssociatedImage, AxesShape, ChannelInfo, ColorSpace, CpuTile, CpuTileData,
+    CpuTileLayout, Dataset, DatasetId, IccProfileKey, IccProfileProvenance, Level, LevelIdx,
+    PlaneIdx, PlaneSelection, RegionRequest, SampleType, Scene, SceneId, Series, SeriesId,
+    SourceIccProfile, SourceIccProfileKey, TileLayout, TileRequest, TileViewRequest,
 };
 use crate::error::WsiError;
 use crate::properties::Properties;
@@ -44,7 +44,6 @@ const MAGIC: &[u8; 8] = b"SVCACHE1";
 const SCHEMA_VERSION: u32 = 6;
 const PLANE_SCHEMA_VERSION: u32 = 5;
 const LEGACY_SCHEMA_VERSION: u32 = 4;
-const DEFAULT_TILE_SIZE: u32 = 256;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -67,10 +66,6 @@ impl SvcachePolicy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SvcacheMetadata {
-    /// Exact serialized metadata identity populated after reading. It is not
-    /// part of the format and therefore cannot recursively affect itself.
-    #[serde(skip)]
-    metadata_sha256: Option<[u8; 32]>,
     schema_version: u32,
     #[serde(default = "default_cache_complete")]
     complete: bool,
@@ -132,8 +127,7 @@ impl AxesMeta {
             .checked_mul(u64::from(self.t))
     }
 
-    /// Position of `plane` among a level's planes, or `None` on overflow: z
-    /// varies fastest, then c, then t.
+    /// z varies fastest, then c, then t. Returns `None` on overflow.
     fn plane_index(self, plane: PlaneSelection) -> Option<u64> {
         u64::from(plane.t)
             .checked_mul(u64::from(self.c))?
@@ -244,15 +238,12 @@ fn invalid_svcache(path: &Path, message: impl Into<String>) -> WsiError {
     WsiError::invalid_slide(path, message)
 }
 
-/// A tile payload's checksum as its metadata records it: lowercase SHA-256
-/// hex.
 fn payload_sha256(encoded: &[u8]) -> String {
     format!("{:x}", Sha256::digest(encoded))
 }
 
 impl SvcacheMetadata {
-    /// The level a tile request names and the tile's index among every plane
-    /// of that level, or the error for the request's first bad part.
+    /// The returned index counts tiles across all planes of the level.
     fn tile_slot(&self, req: &TileRequest) -> Result<(&LevelMeta, u64), WsiError> {
         let scene = self
             .scenes
@@ -279,10 +270,12 @@ impl SvcacheMetadata {
         let plane = req.plane.get();
         let axes = series.axes;
         AxesShape::from(axes).validate_plane(plane)?;
-        let tile = level.tile_index(req.col, req.row, req.level.get())?;
+        let (col, row) = checked_grid_tile(req, level.tiles_across, level.tiles_down)?;
         let tiles_per_plane = level
             .tiles_per_plane()
             .ok_or_else(|| WsiError::UnsupportedFormat("svcache tile count overflow".into()))?;
+        // In-grid coordinates keep this below `tiles_per_plane`.
+        let tile = row * level.tiles_across + col;
         let plane_index = axes
             .plane_index(plane)
             .ok_or_else(|| WsiError::UnsupportedFormat("svcache plane index overflow".into()))?;
@@ -309,35 +302,12 @@ impl LevelMeta {
             .checked_mul(u64::from(axes.t))
     }
 
-    /// Row-major index of the tile at `col`, `row`. `level` only labels the
-    /// error.
-    fn tile_index(&self, col: i64, row: i64, level: u32) -> Result<u64, WsiError> {
-        let error = |reason: &str| WsiError::TileRead {
-            col,
-            row,
-            level,
-            reason: reason.into(),
-        };
-        let (Ok(col_index), Ok(row_index)) = (u64::try_from(col), u64::try_from(row)) else {
-            return Err(error("negative .svcache tile coordinate"));
-        };
-        if col_index >= self.tiles_across || row_index >= self.tiles_down {
-            return Err(error(".svcache tile coordinate out of range"));
-        }
-        row_index
-            .checked_mul(self.tiles_across)
-            .and_then(|base| base.checked_add(col_index))
-            .ok_or_else(|| error(".svcache tile index overflow"))
-    }
-
-    /// Whether `other` cuts the same dimensions into the same tiles.
     fn has_tile_grid_of(&self, other: &Self) -> bool {
         self.dimensions == other.dimensions
             && (self.tile_width, self.tile_height) == (other.tile_width, other.tile_height)
             && (self.tiles_across, self.tiles_down) == (other.tiles_across, other.tiles_down)
     }
 
-    /// Every stored tile with its index, dense or sparse.
     fn populated_tiles(&self) -> impl Iterator<Item = (u64, &TileMeta)> {
         let dense = self.tiles.iter().enumerate().filter_map(|(index, tile)| {
             Some((u64::try_from(index).unwrap_or(u64::MAX), tile.as_ref()?))
@@ -363,15 +333,7 @@ impl LevelMeta {
     }
 
     fn insert_tile_for_index(&mut self, index: u64, tile: TileMeta) {
-        if !self.tiles.is_empty() {
-            if let Ok(idx) = usize::try_from(index) {
-                if let Some(slot) = self.tiles.get_mut(idx) {
-                    *slot = Some(tile);
-                }
-            }
-            return;
-        }
-
+        debug_assert!(self.tiles.is_empty(), "dense levels are filled by push");
         match self
             .sparse_tiles
             .binary_search_by_key(&index, |entry| entry.index)
@@ -399,7 +361,7 @@ enum ColorSpaceMeta {
 pub(crate) struct SvcacheBackend;
 
 pub(crate) struct SvcacheReader {
-    /// The cache file, which errors about its contents name.
+    /// The cache file, not the source slide.
     path: PathBuf,
     file: PositionedFile,
     payload_start: u64,

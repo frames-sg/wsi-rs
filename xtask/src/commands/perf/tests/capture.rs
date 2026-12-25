@@ -1,32 +1,6 @@
 use super::*;
 use serde_json::json;
 
-/// Annotates a run written as JSON, as these tests build it.
-fn annotate_run_context(
-    run: &mut Value,
-    decode_cpu_concurrency: Value,
-    slide: &SlideSpec,
-    workers: usize,
-    engine_order: &[&str],
-    engine_position: usize,
-) -> Result<(), String> {
-    if !run.is_object() {
-        return Err("performance worker JSON must be an object".into());
-    }
-    let mut typed = serde_json::from_value::<CaptureRun>(run.clone())
-        .map_err(|error| format!("invalid test run JSON: {error}"))?;
-    super::annotate_run_context(
-        &mut typed,
-        decode_cpu_concurrency,
-        slide,
-        workers,
-        engine_order,
-        engine_position,
-    )?;
-    *run = serde_json::to_value(typed).map_err(|error| error.to_string())?;
-    Ok(())
-}
-
 #[test]
 fn engine_order_alternates_across_repeats_including_the_previous_release() {
     let pair = [CaptureEngine::WsiRs, CaptureEngine::OpenSlide];
@@ -108,14 +82,33 @@ fn host_worker_defaults_and_capture_settings_are_nonempty() {
     let matrix = requested_worker_matrix().expect("worker matrix");
     assert!(!matrix.counts.is_empty());
     assert!(worker_count().expect("worker count") > 0);
-    assert!(repeat_count().expect("repeat count") >= DEFAULT_REPEAT_COUNT);
+    assert_eq!(repeat_count().expect("repeat count"), GATED_REPEAT_COUNT);
     let settings = capture_settings().expect("capture settings");
     assert!(settings.cache_bytes > 0);
     assert!(!settings.planned_workloads.is_empty());
 }
 
 #[test]
-fn run_context_rejects_non_objects_and_worker_mismatches() {
+fn repeat_count_parser_accepts_only_the_gated_count() {
+    assert_eq!(parse_repeat_count("5"), Ok(5));
+
+    for count in ["0", "4", "6"] {
+        let error = parse_repeat_count(count).expect_err("perf-compare would reject this capture");
+        assert!(error.contains(REPEATS_ENV), "{error}");
+        assert!(error.contains("exactly 5"), "{error}");
+        assert!(error.contains(&format!("found {count}")), "{error}");
+    }
+    for malformed in ["", "-5", "5.0", "five", "4294967296"] {
+        let error = parse_repeat_count(malformed).expect_err("malformed repeat count");
+        assert!(
+            error.contains(&format!("invalid {REPEATS_ENV}={malformed:?}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn run_context_rejects_worker_mismatches() {
     let slide = SlideSpec {
         path: "fixture.svs".into(),
         alias: "fixture".into(),
@@ -124,27 +117,14 @@ fn run_context_rejects_non_objects_and_worker_mismatches() {
         manifest_sha256: None,
         pixel_tolerance: None,
     };
+    let mut run = CaptureRun {
+        worker_count: Some(2),
+        ..CaptureRun::default()
+    };
     let order = ["wsi_rs"];
-    assert!(annotate_run_context(
-        &mut json!(null),
-        json!({"enforced": true}),
-        &slide,
-        1,
-        &order,
-        0,
-    )
-    .unwrap_err()
-    .contains("must be an object"));
-    assert!(annotate_run_context(
-        &mut json!({"worker_count": 2}),
-        json!({"enforced": true}),
-        &slide,
-        1,
-        &order,
-        0,
-    )
-    .unwrap_err()
-    .contains("did not match"));
+    let error = annotate_run_context(&mut run, json!({"enforced": true}), &slide, 1, &order, 0)
+        .expect_err("worker count mismatch");
+    assert!(error.contains("did not match"), "{error}");
 }
 
 #[test]
@@ -169,67 +149,22 @@ fn run_context_records_manifest_identity_worker_and_engine_order() {
         manifest_sha256: Some("manifest-hash".into()),
         pixel_tolerance: None,
     };
-    let mut run = json!({"worker_count": 2});
+    let mut run = CaptureRun {
+        worker_count: Some(2),
+        ..CaptureRun::default()
+    };
     let order = ["openslide", "wsi_rs"];
+    let concurrency = json!({"client_handles": 2, "enforced": true});
 
-    annotate_run_context(
-        &mut run,
-        crate::commands::perf::worker::decode_cpu_concurrency(Engine::WsiRs, 2),
-        &slide,
-        2,
-        &order,
-        0,
-    )
-    .expect("run context");
+    annotate_run_context(&mut run, concurrency.clone(), &slide, 2, &order, 0)
+        .expect("matching worker count");
 
+    let run = serde_json::to_value(run).expect("run JSON");
     assert_eq!(run["alias"], "svs-001");
     assert_eq!(run["format"], "aperio");
     assert_eq!(run["benchmark_group"], "aperio/jpeg");
+    assert_eq!(run["manifest_sha256"], "manifest-hash");
     assert_eq!(run["engine_order"], json!(["openslide", "wsi_rs"]));
     assert_eq!(run["engine_position"], 0);
-    assert_eq!(run["decode_cpu_concurrency"]["client_handles"], 2);
-    assert_eq!(
-        run["decode_cpu_concurrency"]["rayon_threads_process_wide"],
-        2
-    );
-    assert_eq!(
-        run["decode_cpu_concurrency"]["active_jp2k_thread_budget"],
-        2
-    );
-    assert_eq!(run["decode_cpu_concurrency"]["enforced"], true);
-}
-
-#[test]
-fn openslide_run_context_records_per_handle_decode_budget() {
-    let slide = SlideSpec {
-        path: "fixture.svs".into(),
-        alias: "svs-001".into(),
-        format: "aperio".into(),
-        benchmark_group: "aperio/jpeg".into(),
-        manifest_sha256: None,
-        pixel_tolerance: None,
-    };
-    let mut run = json!({"worker_count": 4});
-    let order = ["wsi_rs", "openslide"];
-
-    annotate_run_context(
-        &mut run,
-        crate::commands::perf::worker::decode_cpu_concurrency(Engine::OpenSlide, 4),
-        &slide,
-        4,
-        &order,
-        1,
-    )
-    .expect("run context");
-
-    assert_eq!(run["decode_cpu_concurrency"]["client_handles"], 4);
-    assert_eq!(
-        run["decode_cpu_concurrency"]["decoder_threads_per_handle"],
-        1
-    );
-    assert_eq!(
-        run["decode_cpu_concurrency"]["active_decode_thread_budget"],
-        4
-    );
-    assert_eq!(run["decode_cpu_concurrency"]["enforced"], true);
+    assert_eq!(run["decode_cpu_concurrency"], concurrency);
 }

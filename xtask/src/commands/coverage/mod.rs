@@ -7,7 +7,7 @@ use std::path::Path;
 
 use changed::{
     changed_rust_lines, summarize_changed_coverage, validate_changed_coverage,
-    ChangedCoverageOptions,
+    ChangedCoverageOptions, COVERAGE_THRESHOLD_ENV,
 };
 use lcov::read_lcov;
 use paths::git_repo_root;
@@ -33,7 +33,7 @@ pub(super) fn enforce_workspace(lcov_path: &Path) -> Result<(), String> {
 }
 
 pub(super) fn changed(args: Vec<String>) -> Result<(), String> {
-    let options = ChangedCoverageOptions::parse(args)?;
+    let options = ChangedCoverageOptions::parse(args, std::env::var_os(COVERAGE_THRESHOLD_ENV))?;
     let repo_root = git_repo_root()?;
     let changed_lines = changed_rust_lines(&options.base)?;
     if changed_lines.is_empty() {
@@ -65,16 +65,14 @@ use std::path::PathBuf;
 
 #[cfg(test)]
 use changed::{
-    add_file_lines, add_repo_file_lines, changed_lines_are_declaration_only,
-    collect_git_diff_lines, parse_diff_added_lines, source_has_function_definition,
-    untracked_rust_paths, ChangedCoverageSummary,
+    add_repo_file_lines, changed_lines_are_declaration_only, collect_git_diff_lines,
+    parse_diff_added_lines, source_has_function_definition, untracked_rust_paths,
+    ChangedCoverageSummary,
 };
 #[cfg(test)]
 use lcov::{normalize_lcov_path, parse_lcov, percent, FileCoverage};
 #[cfg(test)]
-use paths::{
-    collect_git_paths, is_coverage_candidate, is_production_coverage_path, DEVICE_ONLY_MODULES,
-};
+use paths::{is_production_coverage_path, DEVICE_ONLY_MODULES};
 
 #[cfg(test)]
 mod tests;

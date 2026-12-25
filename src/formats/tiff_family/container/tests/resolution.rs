@@ -6,7 +6,7 @@ fn resolve_inline_tag_returns_bytes() {
         tag: tags::IMAGE_WIDTH,
         tiff_type: 4, // LONG
         count: 1,
-        inline_data: Some(vec![0, 4, 0, 0]), // 1024 LE
+        inline_data: Some(vec![0, 4, 0, 0]),
         out_of_line_data: None,
     }];
     let data = make_classic_tiff_single(Endian::Little, &entries);
@@ -20,8 +20,7 @@ fn resolve_inline_tag_returns_bytes() {
 
 #[test]
 fn resolve_lazy_tag_triggers_io() {
-    // Create a tag with out-of-line data (>4 bytes for classic)
-    let ool_data: Vec<u8> = vec![1, 0, 0, 0, 2, 0, 0, 0]; // two LONGs
+    let ool_data: Vec<u8> = vec![1, 0, 0, 0, 2, 0, 0, 0];
     let entries = vec![SyntheticEntry {
         tag: tags::TILE_OFFSETS,
         tiff_type: 4, // LONG
@@ -55,7 +54,6 @@ fn resolve_lazy_tag_cached() {
     let ifd_id = container.top_ifds()[0];
     let bytes1 = container.get_bytes(ifd_id, tags::TILE_OFFSETS).unwrap();
     let bytes2 = container.get_bytes(ifd_id, tags::TILE_OFFSETS).unwrap();
-    // Same slice returned (same OnceLock)
     assert_eq!(bytes1.as_ptr(), bytes2.as_ptr());
 }
 
@@ -82,7 +80,7 @@ fn resolve_tag_not_found() {
 
 #[test]
 fn inline_classification_correct() {
-    // 1 LONG = 4 bytes -> inline in classic TIFF (slot_size=4)
+    // One LONG exactly fills the 4-byte classic value slot.
     let entries = vec![SyntheticEntry {
         tag: tags::IMAGE_WIDTH,
         tiff_type: 4,
@@ -98,5 +96,3 @@ fn inline_classification_correct() {
     let entry = ifd.tags.get(&tags::IMAGE_WIDTH).unwrap();
     assert!(matches!(entry.value, TagValue::Inline(_)));
 }
-
-// ── Typed scalar accessor tests ───────────────────────────

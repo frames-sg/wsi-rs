@@ -5,7 +5,8 @@ use super::super::frame::{
 };
 use super::super::lossless::{
     lossless_crop_coefficient_bound, lossless_crop_coefficient_budget, lossless_crop_jpeg_stack,
-    lossless_crop_or_whole_jpeg, lossless_crop_output_bound, lossless_crop_raw_tile, LosslessJpeg,
+    lossless_crop_or_whole_jpeg, lossless_crop_output_bound, lossless_crop_raw_tile,
+    lossless_crop_reservation, LosslessJpeg,
 };
 use super::*;
 use crate::core::types::PixelRect;
@@ -64,6 +65,16 @@ fn encode(color: ColorType, sampling: SamplingFactor) -> Vec<u8> {
     encode_with(WIDTH, HEIGHT, color, sampling, |_| {})
 }
 
+fn encode_progressive_restart(color: ColorType, sampling: SamplingFactor) -> Vec<u8> {
+    let source = encode_with(WIDTH, HEIGHT, color, sampling, |e| {
+        e.set_progressive(true);
+        e.set_restart_interval(2);
+    });
+    let info = j2k_jpeg::Decoder::inspect(&source).unwrap();
+    assert_eq!(info.restart_interval, Some(2));
+    source
+}
+
 fn dct(data: &[u8]) -> JpegDctImage {
     extract_dct_blocks(data, DctExtractOptions::default()).unwrap()
 }
@@ -98,7 +109,6 @@ fn expected_crop(
     }
 }
 
-/// Every output block equals the source block at the window offset.
 fn assert_block_window(
     source: &JpegDctImage,
     output: &JpegDctImage,
@@ -176,8 +186,6 @@ fn crop_rgb(pixels: &[u8], width: u32, (x, y, w, h): (u32, u32, u32, u32)) -> Ve
     out
 }
 
-/// The crop's `tile_region` decodes to the source's pixels at `rect`, with
-/// both this crate's decoder and an independent one.
 fn assert_crop_pixels(source: &[u8], crop: &LosslessJpeg, rect: (u32, u32, u32, u32)) {
     let (src_width, src_pixels) = decode_rgb(source);
     let (crop_width, crop_pixels) = decode_rgb(&crop.data);
@@ -259,6 +267,11 @@ fn crop_origin_snaps_down_to_the_mcu_grid_and_far_edges_clamp() {
     let edge = crop_or_whole(source.clone(), (64, 48, 64, 64), BUDGET).unwrap();
     assert_eq!((edge.width, edge.height), (36, 28));
     assert_eq!(edge.tile_region, (0, 0, 36, 28));
+    assert!(matches!(
+        edge.into_raw_tile((64, 64)),
+        Err(WsiError::Unsupported { reason })
+            if reason.starts_with("JPEG crop covers 36x28, not the 64x64 tile")
+    ));
 }
 
 #[test]
@@ -300,18 +313,37 @@ fn progressive_and_multi_scan_sources_reemit_as_baseline() {
         encode_with(WIDTH, HEIGHT, ColorType::Luma, SamplingFactor::F_1_1, |e| {
             e.set_progressive(true)
         });
+    let progressive_restart = encode_progressive_restart(ColorType::Rgb, SamplingFactor::F_2_2);
+    let gray_progressive_restart =
+        encode_progressive_restart(ColorType::Luma, SamplingFactor::F_1_1);
+    // Restart markers split the entropy data without changing coefficients.
+    for (restart, plain) in [
+        (&progressive_restart, &progressive),
+        (&gray_progressive_restart, &gray_progressive),
+    ] {
+        let restart = dct(restart);
+        assert_eq!(restart.coding_mode, JpegDctCodingMode::Progressive);
+        assert_eq!(restart.components, dct(plain).components);
+    }
 
     for (label, source) in [
         ("progressive", &progressive),
         ("multi-scan", &multi_scan),
         ("gray progressive", &gray_progressive),
+        ("progressive restart", &progressive_restart),
+        ("gray progressive restart", &gray_progressive_restart),
     ] {
         for rect in RECTS {
             assert_crop_matches(source, rect, label);
         }
     }
-    let crop = assert_crop_matches(&gray_progressive, (5, 9, 40, 30), "gray progressive");
-    assert_crop_pixels(&gray_progressive, &crop, (5, 9, 40, 30));
+    for (label, source) in [
+        ("gray progressive", &gray_progressive),
+        ("gray progressive restart", &gray_progressive_restart),
+    ] {
+        let crop = assert_crop_matches(source, (5, 9, 40, 30), label);
+        assert_crop_pixels(source, &crop, (5, 9, 40, 30));
+    }
 }
 
 #[test]
@@ -464,7 +496,6 @@ fn distinct_cb_and_cr_quant_tables_survive() {
     }
 }
 
-/// One image stored as standalone JPEGs of `heights` rows, top to bottom.
 fn stacked_parts(width: u32, heights: &[u32], sampling: SamplingFactor) -> (Vec<Vec<u8>>, Vec<u8>) {
     let total: u32 = heights.iter().sum();
     let pixels = texture(width, total, 3);
@@ -490,8 +521,8 @@ fn stacked_parts(width: u32, heights: &[u32], sampling: SamplingFactor) -> (Vec<
     (parts, pixels)
 }
 
-/// The stack's coefficient planes as one image: every part but the last is
-/// a whole number of MCU rows, so the block grids concatenate.
+/// Block grids concatenate because every part but the last is a whole number of
+/// MCU rows.
 fn stacked_dct(parts: &[Vec<u8>]) -> JpegDctImage {
     let images = parts.iter().map(|part| dct(part)).collect::<Vec<_>>();
     let first = &images[0];
@@ -581,14 +612,12 @@ fn stacked_4_4_4_crop_spanning_parts_decodes_to_the_source_pixels() {
     );
 }
 
-/// Keep the header and the first entropy bytes, then end the image.
 fn with_truncated_scan(jpeg: &[u8]) -> Vec<u8> {
     let mut out = jpeg[..first_scan_start(jpeg) + 4].to_vec();
     out.extend_from_slice(&[0xFF, 0xD9]);
     out
 }
 
-/// Offset of the first entropy-coded byte: the end of the first SOS header.
 fn first_scan_start(jpeg: &[u8]) -> usize {
     jpeg_segments_through_first_scan(jpeg)
         .pop()
@@ -637,8 +666,7 @@ fn stacked_parts_must_share_their_coding_profile() {
     let mut adobe = crate::test_support::jpeg_without_jfif(&parts[1]);
     adobe.splice(2..2, ADOBE_RGB);
 
-    // Frame headers are matched for every part; quant tables, which j2k-jpeg
-    // reports with extracted coefficients, for the parts a crop touches.
+    // Quant tables are matched only in touched parts, so that case crops into part 1.
     for (second, rect, expected) in [
         (
             &narrow,
@@ -686,9 +714,7 @@ fn stacked_part_headers_are_checked_before_any_part_is_decoded() {
         .find(|segment| segment.marker == 0xC0)
         .unwrap();
 
-    // The crop touches only part 0, yet every part's header is read first.
-    // A part j2k-jpeg cannot walk, or without a frame, is a JPEG error
-    // naming the part.
+    // The crop touches only part 0, yet every part's header is checked.
     for (second, expected) in [
         (
             [&parts[1][..sof.start], &parts[1][sof.end..]].concat(),
@@ -709,8 +735,6 @@ fn stacked_part_headers_are_checked_before_any_part_is_decoded() {
         }
     }
 
-    // Valid parts the crop does not cut, or that do not match part 0, are
-    // unsupported.
     let gray = encode_with(64, 32, ColorType::Luma, SamplingFactor::F_1_1, |_| {});
     for (second, expected) in [
         (
@@ -747,7 +771,6 @@ fn codec_errors_are_sorted_into_unavailable_crops_and_invalid_input() {
         CropFailure::Unavailable(err) => panic!("expected an invalid crop, got {err:?}"),
     };
 
-    // Working storage beyond the budget keeps its typed byte counts.
     assert!(matches!(
         unavailable(
             JpegError::MemoryCapExceeded {
@@ -776,7 +799,6 @@ fn codec_errors_are_sorted_into_unavailable_crops_and_invalid_input() {
             limit: 8
         }
     ));
-    // Valid JPEG the codec does not cut or cannot re-emit as baseline.
     for err in [
         LosslessCropError::from(JpegError::NotImplemented {
             sof: SofKind::Progressive12,
@@ -809,7 +831,6 @@ fn codec_errors_are_sorted_into_unavailable_crops_and_invalid_input() {
             other => panic!("expected Unsupported for {text}, got {other:?}"),
         }
     }
-    // Corrupt streams and codec failures are never an unavailable crop.
     for err in [
         LosslessCropError::from(JpegError::Truncated {
             offset: 10,
@@ -858,9 +879,6 @@ fn crop_rejects_rectangles_outside_the_source_or_empty() {
     }
 }
 
-/// Asserts `result` is `source` returned whole, with `rect`, clamped to the
-/// image as a crop clamps it, located inside.
-/// [`lossless_crop_or_whole_jpeg`] with no output limit.
 fn crop_or_whole(
     source: Vec<u8>,
     rect: (u32, u32, u32, u32),
@@ -923,7 +941,6 @@ fn assert_whole_jpeg(result: &LosslessJpeg, source: &[u8], rect: (u32, u32, u32,
     );
 }
 
-/// The MCU window a crop of `rect` extracts from `source`, from its headers.
 fn crop_mcu_window(source: &[u8], (x, y, w, h): (u32, u32, u32, u32)) -> McuRect {
     let info = j2k_jpeg::Decoder::inspect(source).unwrap();
     let mcu = info.mcu_geometry;
@@ -939,8 +956,6 @@ fn crop_mcu_window(source: &[u8], (x, y, w, h): (u32, u32, u32, u32)) -> McuRect
     }
 }
 
-/// The working set j2k-jpeg estimates, from `source`'s headers alone, for
-/// extracting the quantized blocks of `window`. It gates every crop.
 fn extraction_estimate(source: &[u8], window: McuRect) -> u64 {
     estimate_dct_windows(source, &[window], DctExtractOptions::quantized_only())
         .unwrap()
@@ -978,9 +993,7 @@ fn crop_over_its_coefficient_budget_returns_the_whole_jpeg_before_decoding() {
     let crop = crop_or_whole(progressive, rect, needed).unwrap();
     assert_eq!((crop.width, crop.height), (32, 32));
 
-    // A truncated scan is never entropy-decoded when the budget is short:
-    // the headers alone return the stored JPEG. With the budget, the same
-    // scan is decoded and is an error.
+    // With a short budget the truncated scan is never decoded.
     let truncated = with_truncated_scan(&source);
     let needed = crop_estimate(&truncated, rect);
     for short in [0, needed - 1] {
@@ -993,8 +1006,7 @@ fn crop_over_its_coefficient_budget_returns_the_whole_jpeg_before_decoding() {
     ));
 }
 
-/// `jpeg`, a one-component baseline JPEG encoded 1x1, with its SOF declaring
-/// `sampling` (H in the high nibble, V in the low) instead.
+/// `sampling` packs H in the high nibble and V in the low.
 fn lone_component_declaring(mut jpeg: Vec<u8>, sampling: u8) -> Vec<u8> {
     let sof = jpeg
         .windows(2)
@@ -1006,37 +1018,8 @@ fn lone_component_declaring(mut jpeg: Vec<u8>, sampling: u8) -> Vec<u8> {
 }
 
 #[test]
-fn a_lone_component_crops_on_the_one_block_grid_whatever_it_declares() {
-    // A lone component's MCU is one 8x8 block whatever its sampling factors,
-    // so 2x2 codes the same image as 1x1. j2k-jpeg decodes it that way, and
-    // the crop snaps to that grid instead of handing the JPEG on whole.
-    let declared_1x1 = encode(ColorType::Luma, SamplingFactor::F_1_1);
-    let source = lone_component_declaring(declared_1x1.clone(), 0x22);
-    let rect = (21, 40, 30, 20);
-
-    let crop = crop_or_whole(source.clone(), rect, BUDGET).unwrap();
-    assert_ne!(crop.data, source, "the JPEG is cut, not handed on whole");
-    assert_eq!((crop.width, crop.height), (35, 20));
-    assert_eq!(crop.tile_region, (5, 0, 30, 20));
-    assert_eq!(
-        (crop.info.bits_allocated, crop.info.samples_per_pixel),
-        (8, 1)
-    );
-    assert_crop_pixels(&source, &crop, rect);
-    let reference = crop_or_whole(declared_1x1, rect, BUDGET).unwrap();
-    assert_eq!(crop.data, reference.data, "the same crop as the 1x1 source");
-
-    // Rectangles are still checked against the image.
-    let reason = unsupported_reason(crop_or_whole(source.clone(), (WIDTH, 0, 1, 1), BUDGET));
-    assert!(reason.contains("lies outside the 100x76 image"), "{reason}");
-    let reason = unsupported_reason(crop_or_whole(source, (0, 0, 0, 1), BUDGET));
-    assert!(reason.contains("nonzero rectangle"), "{reason}");
-}
-
-#[test]
 fn a_lone_component_declared_2x2_crops_as_1x1() {
-    // A lone component's MCU is one block whatever its sampling factors
-    // (T.81 A.2.2), so 2x2 codes the same image as 1x1 and crops the same.
+    // 2x2 codes the same image as 1x1 for a lone component (T.81 A.2.2).
     let plain = encode(ColorType::Luma, SamplingFactor::F_1_1);
     let source = lone_component_declaring(plain.clone(), 0x22);
 
@@ -1050,46 +1033,86 @@ fn a_lone_component_declared_2x2_crops_as_1x1() {
 }
 
 #[test]
-fn valid_jpegs_the_crop_cannot_handle_return_whole() {
-    // j2k-jpeg has no restart index for a progressive stream, so it extracts
-    // no coefficients from this one; the stored JPEG is still a valid answer.
-    let source = encode_with(WIDTH, HEIGHT, ColorType::Luma, SamplingFactor::F_1_1, |e| {
-        e.set_progressive(true);
-        e.set_restart_interval(2);
+fn progressive_restart_sources_return_whole_only_over_budget() {
+    for (color, sampling, samples_per_pixel, rect) in [
+        (ColorType::Luma, SamplingFactor::F_1_1, 1, (21, 40, 30, 20)),
+        (ColorType::Rgb, SamplingFactor::F_2_2, 3, (8, 8, 16, 16)),
+    ] {
+        let source = encode_progressive_restart(color, sampling);
+        let needed = crop_estimate(&source, rect);
+        let crop = crop_or_whole(source.clone(), rect, needed).expect("exact budget suffices");
+        assert_ne!(crop.data, source, "the JPEG is cut, not handed on whole");
+
+        let whole = crop_or_whole(source.clone(), rect, needed - 1).unwrap();
+        assert_whole_jpeg(&whole, &source, rect);
+        assert_eq!((whole.width, whole.height), (WIDTH, HEIGHT));
+        assert_eq!(whole.tile_region, rect);
+        assert_eq!(
+            (whole.info.bits_allocated, whole.info.samples_per_pixel),
+            (8, samples_per_pixel)
+        );
+        let (x, y, w, h) = rect;
+        let raw = whole.into_raw_tile((w, h)).unwrap();
+        assert_eq!(raw.tile_region(), PixelRect::new(x, y, w, h));
+        assert_eq!(raw.data(), source.as_slice());
+
+        for (invalid, expected) in [
+            ((WIDTH, 0, 1, 1), "lies outside the 100x76 image"),
+            ((0, 0, 0, 1), "nonzero rectangle"),
+        ] {
+            for budget in [0, BUDGET] {
+                let reason = unsupported_reason(crop_or_whole(source.clone(), invalid, budget));
+                assert!(reason.contains(expected), "{reason}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_quant_value_baseline_cannot_hold_returns_the_whole_jpeg() {
+    use j2k_jpeg::transcode::{lossless_crop, LosslessCropError, LosslessCropOptions};
+    use j2k_jpeg::JpegEncodeError;
+
+    let plain = encode_with(WIDTH, HEIGHT, ColorType::Luma, SamplingFactor::F_1_1, |e| {
+        e.set_progressive(true)
     });
-    assert!(matches!(
-        extract_dct_blocks(&source, DctExtractOptions::quantized_only()),
-        Err(j2k_jpeg::JpegError::NotImplemented { .. })
-    ));
+    let dqt = jpeg_segments_through_first_scan(&plain)
+        .into_iter()
+        .find(|segment| segment.marker == 0xDB && segment.payload[0] == 0)
+        .expect("no 8-bit quantization table 0");
+    assert_eq!(dqt.payload.len(), 65, "the segment holds one table");
+    // T.81 pairs 16-bit tables with 12-bit samples, but libjpeg and j2k-jpeg
+    // also read them with 8-bit samples.
+    let mut wide = vec![0xFF, 0xDB, 0, 131, 0x10];
+    for &entry in &dqt.payload[1..64] {
+        wide.extend_from_slice(&u16::from(entry).to_be_bytes());
+    }
+    wide.extend_from_slice(&256_u16.to_be_bytes());
+    let mut source = plain.clone();
+    source.splice(dqt.start..dqt.end, wide);
+    assert_eq!(dct(&source).components[0].quant_table[63], 256);
+
     let rect = (21, 40, 30, 20);
-
+    let (x, y, w, h) = rect;
+    let Err(LosslessCropError::Encode(err)) = lossless_crop(
+        &source,
+        j2k_jpeg::Rect { x, y, w, h },
+        LosslessCropOptions::default(),
+    ) else {
+        panic!("the crop must fail when it is re-emitted");
+    };
+    assert!(
+        matches!(err, JpegEncodeError::InvalidDctImage { .. }),
+        "{err:?}"
+    );
     let whole = crop_or_whole(source.clone(), rect, BUDGET).unwrap();
-    assert_eq!(whole.data, source);
-    assert_eq!((whole.width, whole.height), (WIDTH, HEIGHT));
-    assert_eq!(whole.tile_region, rect);
-    assert_eq!(
-        (whole.info.bits_allocated, whole.info.samples_per_pixel),
-        (8, 1)
-    );
-    let raw = whole.into_raw_tile((30, 20)).unwrap();
-    assert_eq!(
-        raw.tile_region(),
-        crate::core::types::PixelRect::new(21, 40, 30, 20)
-    );
-    assert_eq!(raw.data(), source.as_slice());
-
-    // Rectangles are still checked against the image.
-    let reason = unsupported_reason(crop_or_whole(source.clone(), (WIDTH, 0, 1, 1), BUDGET));
-    assert!(reason.contains("lies outside the 100x76 image"), "{reason}");
-    let reason = unsupported_reason(crop_or_whole(source, (0, 0, 0, 1), BUDGET));
-    assert!(reason.contains("nonzero rectangle"), "{reason}");
+    assert_whole_jpeg(&whole, &source, rect);
 }
 
 #[test]
 fn stacked_lone_component_parts_crop_on_the_one_block_grid_whatever_they_declare() {
-    // 24- and 8-row parts are whole rows of 8x8 MCUs, though not of the
-    // 16-row MCUs a declared 2x2 would make; the parts' declared factors also
-    // differ, which a lone component's MCU does not depend on.
+    // The 24- and 8-row parts are whole 8-row MCU rows, but not the 16-row MCUs a
+    // declared 2x2 would make.
     let (width, heights, declared) = (64, [24, 8, 13], [0x22, 0x11, 0x41]);
     let total: u32 = heights.iter().sum();
     let pixels = texture(width, total, 1);
@@ -1139,7 +1162,6 @@ fn malformed_jpegs_are_errors_not_whole_fallbacks() {
             "duplicate scan component id 1",
         ),
     ] {
-        // Neither a short budget nor a full one hands these on whole.
         for budget in [0, BUDGET] {
             match crop_or_whole(input.clone(), (8, 8, 16, 16), budget) {
                 Err(WsiError::Jpeg(reason)) => assert!(reason.contains(expected), "{reason}"),
@@ -1151,9 +1173,8 @@ fn malformed_jpegs_are_errors_not_whole_fallbacks() {
         }
     }
 
-    // More blocks per MCU than JPEG allows: j2k-jpeg parses these headers,
-    // and does not extract the second, whose factors do not divide evenly.
-    // A short budget must not return either whole.
+    // j2k-jpeg parses both headers but does not extract the second, whose factors
+    // do not divide evenly.
     for (luma, chroma, blocks) in [(0x44, 0x11, 18), (0x22, 0x33, 22)] {
         let mut oversized = patched_sof(&source, None, Some((7, luma)));
         oversized = patched_sof(&oversized, None, Some((10, chroma)));
@@ -1206,7 +1227,6 @@ fn whole_jpeg_fallback_reports_the_crop_frame_and_color() {
         assert_eq!(whole.tile_region, (21, 40, width, height));
     }
 
-    // The rectangle is validated as for a crop.
     let source = encode(ColorType::Rgb, SamplingFactor::F_2_2);
     for rect in [(0, 0, 0, 8), (WIDTH, 0, 1, 1), (10, 0, u32::MAX, 1)] {
         assert!(matches!(
@@ -1220,9 +1240,7 @@ fn whole_jpeg_fallback_reports_the_crop_frame_and_color() {
 fn stacked_crops_over_their_coefficient_budget_fail_before_decoding() {
     let (mut parts, _) = stacked_parts(64, &[32, 32, 32], SamplingFactor::F_2_2);
     let rect = (0, 16, 64, 32);
-    // The crop takes MCU row 1 of part 0 and MCU row 0 of part 1. A stack is
-    // bounded by the cropped window's blocks plus the extraction of its
-    // largest touched part, not the sum of the parts'.
+    // The crop takes MCU row 1 of part 0 and MCU row 0 of part 1.
     let window = 4 * 2 * 6 * 128;
     let part_window = |row| McuRect {
         x: 0,
@@ -1252,8 +1270,7 @@ fn stacked_crops_over_their_coefficient_budget_fail_before_decoding() {
     };
     over_budget(&parts).expect("one part at a time");
 
-    // The headers decide: a corrupt scan in a touched part is reached only
-    // once the budget admits the crop.
+    // A corrupt scan is reached only once the budget admits the crop.
     parts[1] = with_truncated_scan(&parts[1]);
     let err = over_budget(&parts).unwrap_err();
     assert!(
@@ -1291,7 +1308,6 @@ fn crop_rejects_truncated_and_garbage_input() {
     }
 }
 
-/// Overwrite the SOF marker byte, or the byte at `payload_offset` inside SOF.
 fn patched_sof(jpeg: &[u8], marker: Option<u8>, payload_byte: Option<(usize, u8)>) -> Vec<u8> {
     let mut out = jpeg.to_vec();
     let sof = jpeg_segments_through_first_scan(jpeg)
@@ -1311,7 +1327,6 @@ fn patched_sof(jpeg: &[u8], marker: Option<u8>, payload_byte: Option<(usize, u8)
 fn crop_rejects_unsupported_jpeg_processes_precisely() {
     let source = encode(ColorType::Rgb, SamplingFactor::F_2_2);
     let cmyk = encode_with(32, 32, ColorType::Cmyk, SamplingFactor::F_1_1, |_| {});
-    // The reason names the coding in j2k-jpeg's words.
     for (input, expected) in [
         (patched_sof(&source, Some(0xC1), None), "Extended8"),
         (patched_sof(&source, Some(0xC3), None), "lossless predictor"),
@@ -1332,7 +1347,6 @@ fn crop_rejects_unsupported_jpeg_processes_precisely() {
     }
 }
 
-/// Split a JPEG into a TIFF-style abbreviated tile and a tables stream.
 fn abbreviated(jpeg: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut tile = vec![0xFF, 0xD8];
     let mut tables = vec![0xFF, 0xD8];
@@ -1394,10 +1408,12 @@ fn coefficient_budget_sets_aside_the_source_its_marker_copies_and_the_output() {
         1_000_000 - 2 * 1_000 - output
     );
     assert_eq!(lossless_crop_coefficient_budget(output, 1_000, (64, 64)), 0);
+    let reservation = lossless_crop_reservation(1_000, (256, 256), (64, 64));
+    assert_eq!(
+        lossless_crop_coefficient_budget(reservation, 1_000, (64, 64)),
+        lossless_crop_coefficient_bound((256, 256), (64, 64))
+    );
 
-    // What remains is what j2k-jpeg's estimate is admitted against: a working
-    // set one byte short of the set-aside amounts plus the estimate returns
-    // the whole JPEG.
     let source = encode(ColorType::Rgb, SamplingFactor::F_2_2);
     let rect = PixelRect::new(16, 16, 32, 32);
     let source_len = source.len() as u64;
@@ -1413,14 +1429,15 @@ fn coefficient_budget_sets_aside_the_source_its_marker_copies_and_the_output() {
 
 #[test]
 fn reserved_coefficient_bound_covers_the_estimate_of_every_source_kind() {
-    // Admission reserves `lossless_crop_coefficient_bound` from the declared
-    // sizes before a source is read. The crop is then gated by j2k-jpeg's
-    // estimate from the source's headers, which must never exceed it.
     let restart = |e: &mut Encoder<&mut Vec<u8>>| e.set_restart_interval(1);
     let progressive = |e: &mut Encoder<&mut Vec<u8>>| e.set_progressive(true);
     let multi_scan = |e: &mut Encoder<&mut Vec<u8>>| e.set_optimized_huffman_tables(true);
+    let progressive_restart = |e: &mut Encoder<&mut Vec<u8>>| {
+        e.set_progressive(true);
+        e.set_restart_interval(1);
+    };
     type Configure = fn(&mut Encoder<&mut Vec<u8>>);
-    let kinds: [(&str, ColorType, SamplingFactor, Configure); 9] = [
+    let kinds: [(&str, ColorType, SamplingFactor, Configure); 10] = [
         (
             "baseline 4:4:4",
             ColorType::Rgb,
@@ -1475,6 +1492,13 @@ fn reserved_coefficient_bound_covers_the_estimate_of_every_source_kind() {
             SamplingFactor::F_1_1,
             multi_scan,
         ),
+        // Whole-image accumulation with a restart after every one-block MCU.
+        (
+            "progressive restart gray",
+            ColorType::Luma,
+            SamplingFactor::F_1_1,
+            progressive_restart,
+        ),
     ];
     for (label, color, sampling, configure) in kinds {
         for (width, height) in [(1, 1), (8, 8), (WIDTH, HEIGHT), (257, 131)] {
@@ -1494,47 +1518,15 @@ fn reserved_coefficient_bound_covers_the_estimate_of_every_source_kind() {
                     needed <= reserved,
                     "{label} {width}x{height} {rect:?}: estimate {needed} > reserved {reserved}"
                 );
-                // The reservation therefore always admits the crop.
                 let crop = crop_or_whole(source.clone(), rect, reserved).unwrap();
                 assert_ne!(crop.data, source, "{label} {width}x{height} {rect:?}");
             }
         }
     }
-
-    // The most j2k-jpeg estimates per block: a lone component, so one block
-    // per MCU, with whole-image accumulation and a restart index entry for
-    // every MCU. (It does not extract such a stream; the estimate still
-    // gates it.)
-    let dense = encode_with(257, 131, ColorType::Luma, SamplingFactor::F_1_1, |e| {
-        e.set_progressive(true);
-        e.set_restart_interval(1);
-    });
-    for rect in [(0, 0, 1, 1), (0, 0, 257, 131), (128, 64, 257, 131)] {
-        let reserved = lossless_crop_coefficient_bound((257, 131), (rect.2, rect.3));
-        let needed = crop_estimate(&dense, rect);
-        assert!(needed <= reserved, "{rect:?}: {needed} > {reserved}");
-    }
 }
 
 #[test]
-fn valid_sources_the_crop_cannot_cut_return_whole_and_corrupt_ones_fail() {
-    let rect = (8, 8, 16, 16);
-    // j2k-jpeg has no restart index for a progressive stream, so its
-    // coefficients are not extracted; the stored JPEG is still a valid answer.
-    let progressive_restart =
-        encode_with(WIDTH, HEIGHT, ColorType::Rgb, SamplingFactor::F_2_2, |e| {
-            e.set_progressive(true);
-            e.set_restart_interval(2);
-        });
-    assert!(matches!(
-        extract_dct_blocks(&progressive_restart, DctExtractOptions::quantized_only()),
-        Err(j2k_jpeg::JpegError::NotImplemented { .. })
-    ));
-    let whole = crop_or_whole(progressive_restart.clone(), rect, BUDGET).unwrap();
-    assert_whole_jpeg_headers(&whole, &progressive_restart, rect);
-
-    // The same classification never lets a corrupt stream through: with the
-    // budget to decode it, it is an error.
+fn corrupt_entropy_data_is_an_error_not_a_whole_fallback() {
     let source = encode(ColorType::Rgb, SamplingFactor::F_2_2);
     let mut corrupt = source[..source.len() / 2].to_vec();
     corrupt.extend_from_slice(&[0xFF, 0xD9]);
@@ -1543,27 +1535,5 @@ fn valid_sources_the_crop_cannot_cut_return_whole_and_corrupt_ones_fail() {
         matches!(result, Err(WsiError::Jpeg(_))),
         "{:?}",
         result.map(|jpeg| jpeg.tile_region)
-    );
-}
-
-/// [`assert_whole_jpeg`] for a source whose coefficients j2k-jpeg does not
-/// extract: the expected frame comes from its headers.
-fn assert_whole_jpeg_headers(result: &LosslessJpeg, source: &[u8], rect: (u32, u32, u32, u32)) {
-    let info = j2k_jpeg::Decoder::inspect(source).unwrap();
-    let (x, y, w, h) = rect;
-    assert_eq!(result.data, source, "the stored JPEG comes back unchanged");
-    assert_eq!((result.width, result.height), info.dimensions);
-    assert_eq!(
-        result.tile_region,
-        (
-            x,
-            y,
-            (x + w).min(info.dimensions.0) - x,
-            (y + h).min(info.dimensions.1) - y
-        )
-    );
-    assert_eq!(
-        usize::from(result.info.samples_per_pixel),
-        info.sampling.len()
     );
 }

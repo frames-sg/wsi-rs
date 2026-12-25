@@ -4,9 +4,6 @@ use super::*;
 
 mod parse;
 
-type LevelImageCache = Mutex<PrivateCache<(usize, usize), Arc<CpuTile>>>;
-
-/// Subblock headers read to estimate one level's compression ratio.
 const ENCODING_SAMPLE_SUBBLOCKS: usize = 64;
 type LocalTileCache = Mutex<PrivateCache<(usize, usize, i64, i64), CpuTile>>;
 
@@ -53,6 +50,10 @@ impl SlideReader for ZeissReader {
     }
 
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
+        // `read_tile` and its cache key carry no plane.
+        self.slide
+            .dataset
+            .level_at_plane(req.scene, req.series, req.level, req.plane)?;
         self.slide.read_tile(
             req.scene.get(),
             req.series.get(),
@@ -62,13 +63,11 @@ impl SlideReader for ZeissReader {
         )
     }
 
-    /// See `ZeissSlide::read_raw_tile`.
     fn read_raw_compressed_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
         self.slide
             .read_raw_tile(req, self.slide.limits.lossless_crop_bytes())
     }
 
-    /// The lossless-crop limit for tiles cropped from one JPEG subblock.
     fn raw_compressed_tile_reservation_hint(&self, req: &TileRequest) -> Result<u64, WsiError> {
         self.slide.raw_tile_reservation_hint(req)
     }
@@ -127,7 +126,6 @@ pub(super) struct ZeissSlide {
     pub(super) dataset: Dataset,
     pub(super) czi: Mutex<CziContainer>,
     pub(super) preflight_file: Mutex<File>,
-    pub(super) level_cache: LevelImageCache,
     pub(super) tile_cache: LocalTileCache,
     /// Decoded subblocks by file position.
     pub(super) subblock_cache: SourceBlockCache<u64>,
@@ -136,12 +134,28 @@ pub(super) struct ZeissSlide {
     pub(super) subblock_origin: (i32, i32),
     pub(super) canvas_level_subblocks: Vec<Vec<usize>>,
     pub(super) canvas_level_tile_subblocks: Vec<CanvasTileSubblockMap>,
-    /// Data part of each subblock, in directory order, from the open-time
-    /// preflight of every subblock header.
+    /// Data range of each subblock in directory order, validated at open.
     pub(super) subblock_data: Vec<ByteRange>,
 }
 
+pub(super) fn checked_subblock(
+    czi: &CziContainer,
+    index: usize,
+) -> Result<&DirectorySubBlockInfo, WsiError> {
+    czi.subblocks().get(index).ok_or_else(|| {
+        WsiError::DisplayConversion(format!("Zeiss subblock index {index} out of range"))
+    })
+}
+
 impl ZeissSlide {
+    /// Directory indices of the subblocks mapped to a tile, empty when there are none.
+    pub(super) fn tile_candidates(&self, level: u32, col: i64, row: i64) -> &[usize] {
+        self.canvas_level_tile_subblocks
+            .get(level as usize)
+            .and_then(|tiles| tiles.get(&(col, row)))
+            .map_or(&[][..], Vec::as_slice)
+    }
+
     pub(super) fn validate_wsi_pixels(&self) -> Result<(), WsiError> {
         let czi = self.czi.lock().unwrap_or_else(|e| e.into_inner());
         if czi.subblocks().iter().any(|info| {
@@ -160,7 +174,7 @@ impl ZeissSlide {
             return None;
         }
         let indices = self.canvas_level_subblocks.get(level)?;
-        let mut czi = self.czi.lock().unwrap_or_else(|e| e.into_inner());
+        let czi = self.czi.lock().unwrap_or_else(|e| e.into_inner());
         let codec = czi.subblocks().get(*indices.first()?)?.compression;
         if indices
             .iter()
@@ -177,7 +191,7 @@ impl ZeissSlide {
             decoded = decoded.checked_add(
                 pixels.checked_mul(u64::try_from(info.pixel_type.bytes_per_pixel()).ok()?)?,
             )?;
-            encoded = encoded.checked_add(czi.subblock_data_size(index).ok()?)?;
+            encoded = encoded.checked_add(self.subblock_data.get(index)?.length)?;
         }
         Some(SourceEncoding::new(codec.compression()).with_sizes(decoded, encoded))
     }
@@ -208,8 +222,7 @@ impl ZeissSlide {
             })
     }
 
-    /// Codec and sizes of an associated attachment; its stored size includes
-    /// any embedded-CZI container overhead, so the ratio is a lower bound.
+    /// Stored size includes embedded-CZI container overhead, so the ratio is a lower bound.
     pub(super) fn associated_encoding(&self, name: &str) -> Option<SourceEncoding> {
         let attachment = self.associated_sources.get(name)?;
         let decoded = self.dataset.associated_images.get(name)?.decoded_bytes()?;
@@ -217,7 +230,12 @@ impl ZeissSlide {
             Compression::Jpeg
         } else if attachment.content_file_type.eq_ignore_ascii_case("CZI") {
             let mut czi = self.czi.lock().unwrap_or_else(|e| e.into_inner());
-            super::attachments::embedded_czi_compression(&mut czi, attachment, self.limits)?
+            super::attachments::embedded_czi_compression(
+                &self.source_path,
+                &mut czi,
+                attachment,
+                self.limits,
+            )?
         } else {
             return None;
         };
@@ -239,8 +257,9 @@ impl ZeissSlide {
         )?;
         let buffer = {
             let mut czi = self.czi.lock().unwrap_or_else(|e| e.into_inner());
-            let (_, buffer) = decode_associated_attachment(&mut czi, attachment, self.limits)?
-                .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
+            let (_, buffer) =
+                decode_associated_attachment(&self.source_path, &mut czi, attachment, self.limits)?
+                    .ok_or_else(|| WsiError::AssociatedImageNotFound(name.into()))?;
             buffer
         };
         Ok(self.associated_cache.insert(name, buffer))

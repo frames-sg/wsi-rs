@@ -13,8 +13,6 @@ fn svcache_tile_selection_constructor_defaults_to_origin_plane() {
     assert_eq!(selection.plane.get(), PlaneSelection::new(6, 7, 8));
 }
 
-/// A complete build stores a level's planes in the order it enumerates them,
-/// and a read finds a plane by its index, so the two must agree.
 #[test]
 fn planes_are_enumerated_in_plane_index_order() {
     let axes = AxesMeta { z: 2, c: 3, t: 4 };
@@ -263,19 +261,7 @@ fn svcache_policy_parsing_and_legacy_metadata_default_are_stable() {
     );
 
     let source = tempfile::NamedTempFile::new().unwrap();
-    let metadata = SvcacheMetadata {
-        metadata_sha256: None,
-        schema_version: SCHEMA_VERSION,
-        complete: true,
-        source: fingerprint_source(source.path()).unwrap(),
-        source_dependencies: Vec::new(),
-        properties: Vec::new(),
-        scenes: Vec::new(),
-        associated: Vec::new(),
-        icc_profile_blobs: Vec::new(),
-        icc_profiles: Vec::new(),
-        source_icc_profiles: Vec::new(),
-    };
+    let metadata = empty_svcache_metadata(source.path(), true);
     let mut value = serde_json::to_value(metadata).unwrap();
     value.as_object_mut().unwrap().remove("complete");
     let legacy: SvcacheMetadata = serde_json::from_value(value).unwrap();

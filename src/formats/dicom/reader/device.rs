@@ -8,8 +8,8 @@ use crate::decode::jp2k::Jp2kDecodeJob;
 use crate::error::WsiError;
 
 use super::batch_plan::{
-    attach_encapsulated_frame_bytes, DicomBatchPlanMode, DicomBatchPlanner, DicomFrameBatchKind,
-    DicomFrameBytes, DicomResolvedBatchPlanEntry,
+    attach_encapsulated_frame_bytes, DicomBatchPlanMode, DicomBatchPlanner, DicomFrameBytes,
+    DicomResolvedBatchPlanEntry,
 };
 use super::DicomReader;
 use crate::formats::dicom::decode::jp2k_photometric_is_ycbcr;
@@ -24,13 +24,7 @@ impl DicomReader {
         if reqs.is_empty() {
             return Ok(Vec::new());
         }
-        let planner = DicomBatchPlanner::new(
-            &self.slide,
-            control,
-            DicomBatchPlanMode::Device {
-                requires_device: true,
-            },
-        );
+        let planner = DicomBatchPlanner::new(&self.slide, control, DicomBatchPlanMode::Device);
         let mut frames = Vec::with_capacity(reqs.len());
         for (slot, request) in reqs.iter().enumerate() {
             let resolved = planner.resolve(slot, request, |image| {
@@ -52,8 +46,7 @@ impl DicomReader {
                 }
             }
         }
-        let frames =
-            attach_encapsulated_frame_bytes(frames, true, control, DicomFrameBatchKind::Device)?;
+        let frames = attach_encapsulated_frame_bytes(frames, control, DicomBatchPlanMode::Device)?;
         crate::core::batch::expect_exact_count(frames, reqs.len(), "DICOM device frame batch")
     }
 
@@ -74,12 +67,11 @@ impl DicomReader {
         sessions: &crate::output::metal::MetalBackendSessions,
         context: &crate::core::limits::ReadExecutionContext<'_>,
     ) -> Result<Vec<crate::output::metal::MetalDeviceTile>, WsiError> {
-        // The ordinary reservation already covers these retained frame inputs.
-        // Charge native ownership from their actual sizes, not the conservative
-        // encoded-unit ceiling used before the lazy frame index was available.
+        // The ordinary reservation covers these frames. The native copies are
+        // charged at actual size, not the encoded-unit ceiling.
         let frames = self.strict_jp2k_frames(reqs, context.control)?;
-        let copy_bytes = frames.iter().fold(0_u64, |sum, (_, bytes)| {
-            sum.saturating_add(bytes.len() as u64)
+        let copy_bytes = frames.iter().fold(0_u64, |sum, frame| {
+            sum.saturating_add(frame.bytes.len() as u64)
         });
         let extra = context.try_extra(copy_bytes)?;
         self.decode_metal_frames(reqs, &frames, sessions, extra.is_some())
@@ -124,19 +116,19 @@ impl DicomReader {
     }
 }
 
-/// JP2K decode jobs for strict device frames. Jobs carry each tile's actual,
-/// edge-clipped extent, so decoded edge frames are cropped to the logical tile.
+/// Jobs carry edge-clipped extents so decoded edge frames are cropped to the
+/// logical tile.
 pub(super) fn jp2k_jobs(
     frames: &[DicomFrameBytes],
     backend: BackendRequest,
 ) -> Vec<Jp2kDecodeJob<'_>> {
     frames
         .iter()
-        .map(|(frame, bytes)| Jp2kDecodeJob {
+        .map(|DicomFrameBytes { meta, bytes, .. }| Jp2kDecodeJob {
             data: Cow::Borrowed(bytes.as_slice()),
-            expected_width: frame.actual_width,
-            expected_height: frame.actual_height,
-            rgb_color_space: !jp2k_photometric_is_ycbcr(&frame.image.photometric_interpretation),
+            expected_width: meta.actual_width,
+            expected_height: meta.actual_height,
+            rgb_color_space: !jp2k_photometric_is_ycbcr(&meta.image.photometric_interpretation),
             backend,
         })
         .collect()

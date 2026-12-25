@@ -72,10 +72,7 @@ fn ets_index_batches_reads_and_padding_skips_without_changing_tiles() {
         assert_eq!(tile.offset, 1024 * 36);
         assert_eq!(tile.byte_count, 1);
     }
-    assert_eq!(
-        index.axes(Path::new("frame_t.ets")).unwrap(),
-        AxesShape::default()
-    );
+    assert_eq!(index.axes(), AxesShape::default());
     assert!(input.largest_read <= 8192);
     assert!(input.reads <= 8, "{} underlying reads", input.reads);
     assert!(input.seeks <= 2, "{} underlying seeks", input.seeks);

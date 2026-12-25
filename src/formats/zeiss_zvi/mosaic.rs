@@ -39,7 +39,7 @@ pub(super) fn build_mosaic_grid(
 
     let row_positions = dedup_positions(tile_offsets.values().map(|(_, y)| *y).collect::<Vec<_>>());
     let advance_y = median_step(&row_positions).unwrap_or(tile_height as f64);
-    let mut row_columns: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut row_columns: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     for (x, y) in tile_offsets.values() {
         let row = nearest_position_index(&row_positions, *y) as i64;
         row_columns.entry(row).or_default().push(*x);
@@ -49,8 +49,7 @@ pub(super) fn build_mosaic_grid(
     }
     let advance_x = row_columns
         .values()
-        .filter_map(|columns| median_step(columns))
-        .next()
+        .find_map(|columns| median_step(columns))
         .unwrap_or(tile_width as f64);
 
     let mut tile_key_by_index = HashMap::<i32, (i64, i64)>::new();
@@ -79,7 +78,7 @@ pub(super) fn build_mosaic_grid(
     }
 
     for plane in planes {
-        plane.grid_key = tile_key_by_index.get(&plane.tile_index).copied();
+        plane.grid_key = tile_key_by_index[&plane.tile_index];
     }
 
     MosaicGrid {

@@ -43,8 +43,7 @@ def uid(name):
 
 
 def source_rgb(x, y):
-    # Smooth ramps across the full 12-bit range plus fine detail, so that
-    # truncating to 8 bits or dropping low bits changes the decoded samples.
+    # Full-range ramps plus fine detail expose truncation to 8 bits or dropped low bits.
     red = x * MAX_SAMPLE // (TILES_ACROSS * TILE - 1)
     green = y * MAX_SAMPLE // (TILES_DOWN * TILE - 1)
     blue = ((x + y) * 97 + (x * y) % 251) % (MAX_SAMPLE + 1)

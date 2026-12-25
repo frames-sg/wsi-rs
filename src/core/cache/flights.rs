@@ -14,8 +14,8 @@ impl<K: Hash + Eq> TileFlights<K> {
     pub(crate) fn new(cache_bytes: u64) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            // Only active operations own these records. Bound coordination even
-            // for arbitrarily large request batches; disabled caches bypass it.
+            // Bounds records for arbitrarily large batches. Disabled caches get zero
+            // and skip coalescing.
             limit: (cache_bytes / 128).min(128) as usize,
         }
     }
@@ -29,6 +29,13 @@ pub(crate) enum TileClaim<'a, K: Hash + Eq = CacheKey> {
 }
 
 impl<K: Hash + Eq> TileClaim<'_, K> {
+    /// Whether the decode already falls to the caller. A batch must complete
+    /// these claims before it settles the rest: settling a waiter blocks, and
+    /// its producer may be waiting for this batch.
+    pub(crate) fn needs_decode(&self) -> bool {
+        matches!(self, Self::Producer(_) | Self::Uncoalesced)
+    }
+
     /// Settles the claim without decoding when its tile is cached or another
     /// reader produces it. `Err` hands the claim back: the caller decodes the
     /// tile and passes it to [`Self::complete`].
@@ -42,8 +49,7 @@ impl<K: Hash + Eq> TileClaim<'_, K> {
         }
     }
 
-    /// Hands the decoded `tile` to the readers waiting on a producer's
-    /// claim. Any other claim has no waiters.
+    /// Publishes `tile` to waiters. Only a producer's claim has any.
     pub(crate) fn complete(self, tile: &Arc<CpuTile>) {
         if let Self::Producer(producer) = self {
             producer.complete(tile.clone());
@@ -85,8 +91,7 @@ impl<K: Hash + Eq> TileProducer<'_, K> {
 
 impl<K: Hash + Eq> Drop for TileProducer<'_, K> {
     fn drop(&mut self) {
-        // Also release waiters when a read fails or unwinds. Failed reads are
-        // retried by each caller so its original typed error is preserved.
+        // Also releases waiters when a read fails or unwinds.
         self.flight
             .result
             .lock()

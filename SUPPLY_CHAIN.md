@@ -26,11 +26,8 @@ hardware and software paths agree. Building on macOS needs the system C toolchai
 
 J2K ([frames-sg/j2k](https://github.com/frames-sg/j2k)) and JXR
 ([frames-sg/jxr](https://github.com/frames-sg/jxr)) are first-party. wsi-rs depends on their
-crates.io releases, J2K 0.15 and JXR 0.5.3, and `Cargo.lock` pins them like every other dependency:
-every CI job builds with `--locked` from the committed lockfile. JXR 0.5.3 is built on `j2k-core`
-0.14, so a build compiles `j2k-core` twice, 0.14 for JXR and 0.15 for everything else, until JXR
-moves to J2K 0.15. wsi-rs reaches JXR's copy only through JXR's own re-exports, so the two never
-meet in one type, and cargo-deny reports the duplicate as a warning.
+crates.io releases, starting at J2K 0.15.1 and JXR 0.6.0. Both codecs use the same
+`j2k-core` types. CI builds with `--locked` from the committed lockfiles.
 
 cargo-vet exempts the locked J2K and JXR versions in `supply-chain/config.toml`; they are reviewed
 in their own repositories.
@@ -42,8 +39,7 @@ The DICOM crates are the only Git dependency. They come from
 0.9 with its date and time types moved from Chrono, which is unmaintained, to Jiff. wsi-rs uses no
 DICOM date or time API, so it builds against the fork and the crates.io release alike. The
 published crate resolves the crates.io release, which still depends on Chrono. cargo-vet checks the
-fork's packages as crates.io packages, exempted at the locked commit like the crates.io release
-before them.
+fork's packages as crates.io packages, exempted at the locked commit.
 
 To identify the Git revision in a released C library, use its accompanying SBOM. SPDX records the
 revision in the package's `downloadLocation`, and CycloneDX records it in the package URL's

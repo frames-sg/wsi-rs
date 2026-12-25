@@ -6,6 +6,7 @@ use std::time::Instant;
 use tracing::debug;
 
 use crate::core::limits::{ensure_within, entry_bytes};
+use crate::core::positioned_file::PositionedFile;
 use crate::core::registry::OpenBudget;
 
 use super::super::error::{optional_tag, IfdId, TiffParseError};
@@ -26,23 +27,16 @@ const MAX_TOTAL_IFD_ENTRIES: u64 = 2_000_000;
 const MAX_TAG_PAYLOAD: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_TAG_PAYLOAD: u64 = 128 * 1024 * 1024;
 
-// ── ParseReader (used only during open()) ──────────────────────────
-
-/// Sequential reader used during TiffContainer::open().
-/// Wraps a BufReader and provides endian-aware reading.
-/// Dropped when open() returns; not stored on TiffContainer.
 pub(super) struct ParseReader {
     reader: std::io::BufReader<std::fs::File>,
     endian: Endian,
-    bigtiff: bool,
 }
 
 impl ParseReader {
-    pub(super) fn new(file: std::fs::File, endian: Endian, bigtiff: bool) -> Self {
+    pub(super) fn new(file: std::fs::File, endian: Endian) -> Self {
         ParseReader {
             reader: std::io::BufReader::new(file),
             endian,
-            bigtiff,
         }
     }
 
@@ -90,7 +84,6 @@ impl TiffContainer {
         let metadata = file.metadata()?;
         let file_len = metadata.len();
 
-        // We need at least 8 bytes for a classic TIFF header
         if file_len < 8 {
             return Err(TiffParseError::Structure(format!(
                 "file too small for TIFF header: {} bytes",
@@ -98,10 +91,8 @@ impl TiffContainer {
             )));
         }
 
-        // Parse header with a sequential reader
-        let mut reader = ParseReader::new(file, Endian::Little, false); // endian TBD
+        let mut reader = ParseReader::new(file, Endian::Little);
 
-        // Read byte order mark
         let bom = reader.read_bytes(2)?;
         let endian = match (bom[0], bom[1]) {
             (b'I', b'I') => Endian::Little,
@@ -115,7 +106,6 @@ impl TiffContainer {
         };
         reader.endian = endian;
 
-        // Read magic number
         let magic = reader.read_u16()?;
         let bigtiff = match magic {
             42 => false,
@@ -127,9 +117,7 @@ impl TiffContainer {
                 )));
             }
         };
-        reader.bigtiff = bigtiff;
 
-        // BigTIFF: validate offset size and reserved field
         if bigtiff {
             let offset_size = reader.read_u16()?;
             if offset_size != 8 {
@@ -149,7 +137,6 @@ impl TiffContainer {
 
         let initial_ndpi = is_ndpi_extension(path);
 
-        // Read first IFD offset
         let raw_first_ifd_offset = if bigtiff {
             reader.read_u64()?
         } else {
@@ -163,16 +150,13 @@ impl TiffContainer {
 
         let path_arc = Arc::new(path.to_path_buf());
 
-        // Re-open a dedicated handle for pread (the parse reader consumes
-        // its File and we don't want to share seek state).
-        let pread_file = std::fs::File::open(path)?;
+        // The parse reader owns its File, and sharing it would share seek state.
+        let pread_file = PositionedFile::new(std::fs::File::open(path)?);
 
         let mut container = TiffContainer {
             path: path_arc,
             file_len,
             file: pread_file,
-            #[cfg(windows)]
-            pread_lock: std::sync::Mutex::new(()),
             endian,
             bigtiff,
             ndpi: initial_ndpi,
@@ -184,7 +168,6 @@ impl TiffContainer {
             open_budget,
         };
 
-        // Walk the IFD chain
         container.walk_ifd_chain(&mut reader, first_ifd_offset)?;
         // NDPI never uses SubIFDs, and its offset fixups do not apply to them.
         if !container.ndpi {
@@ -205,8 +188,6 @@ impl TiffContainer {
         Ok(container)
     }
 
-    // ── IFD chain walking ──────────────────────────────────────
-
     fn walk_ifd_chain(
         &mut self,
         reader: &mut ParseReader,
@@ -218,7 +199,6 @@ impl TiffContainer {
         while ifd_offset != 0 {
             check_ifd_count(self.ifds.len())?;
 
-            // Main-chain loop detection
             let ifd_id = IfdId(ifd_offset);
             if self.ifds.contains_key(&ifd_id) {
                 return Err(TiffParseError::Structure(format!(
@@ -249,9 +229,8 @@ impl TiffContainer {
         Ok(())
     }
 
-    /// Parse the SubIFDs (tag 330) of every top-level IFD. Only one level is
-    /// followed: SubIFDs of SubIFDs and next-IFD pointers inside SubIFDs are
-    /// ignored, matching how pyramidal OME-TIFF writers use the tag.
+    /// Follow SubIFDs (tag 330) one level deep, as in pyramidal OME-TIFF.
+    /// Ignore nested SubIFDs and next-IFD pointers inside SubIFDs.
     fn walk_sub_ifds(&mut self, reader: &mut ParseReader) -> Result<(), TiffParseError> {
         for parent in self.top_ifds.clone() {
             let Some(offsets) = optional_tag(self.get_u64_array(parent, tags::SUB_IFDS))? else {
@@ -287,7 +266,6 @@ impl TiffContainer {
         Ok(())
     }
 
-    /// Charge one IFD arena slot to the open budget and reserve it.
     /// Returns the bytes charged so callers can report further reservations.
     fn reserve_ifd_slot(&mut self) -> Result<u64, TiffParseError> {
         let ifd_owner_bytes =
@@ -300,8 +278,6 @@ impl TiffContainer {
         Ok(ifd_owner_bytes)
     }
 
-    /// The error for a failed allocation of `requested` bytes of `resource`,
-    /// which the open budget had admitted.
     fn index_allocation_failed(&self, resource: &'static str, requested: u64) -> TiffParseError {
         TiffParseError::ResourceLimit {
             resource,
@@ -310,7 +286,6 @@ impl TiffContainer {
         }
     }
 
-    /// Parse a single IFD at the given offset. Returns the Ifd and the next-IFD offset.
     fn parse_ifd(
         &mut self,
         reader: &mut ParseReader,
@@ -318,7 +293,6 @@ impl TiffContainer {
     ) -> Result<(Ifd, u64), TiffParseError> {
         reader.seek(offset)?;
 
-        // Read entry count
         let entry_count: u64 = if self.bigtiff {
             reader.read_u64()?
         } else {
@@ -363,14 +337,11 @@ impl TiffContainer {
                 reader.read_u32()? as u64
             };
 
-            // Read the value/offset slot as raw bytes
             let slot_bytes = reader.read_bytes(slot_size as usize)?;
 
-            // Try to interpret the type
             let tiff_type = match TiffType::from_u16(type_id) {
                 Some(t) => t,
                 None => {
-                    // Unknown type: skip this entry
                     continue;
                 }
             };
@@ -423,18 +394,15 @@ impl TiffContainer {
             }
 
             let entry = if total_bytes <= slot_size {
-                // Inline
                 if tag_id == tags::STRIP_BYTE_COUNTS && tiff_type == TiffType::Long && count == 1 {
                     strip_byte_count_low = Some((index, read_u32(self.endian, &slot_bytes)));
                 }
                 TagEntry::new_inline(tiff_type, count, &slot_bytes[..total_bytes as usize])
             } else {
-                // Out-of-line: interpret slot as offset
                 let data_offset = if self.bigtiff {
                     read_u64(self.endian, &slot_bytes)
                 } else {
                     let off = read_u32(self.endian, &slot_bytes) as u64;
-                    // Apply NDPI fixup for out-of-line classic TIFF offsets
                     if self.ndpi {
                         fix_offset_ndpi(offset, off)
                     } else {
@@ -448,7 +416,7 @@ impl TiffContainer {
             tags_map.insert(tag_id, entry);
         }
 
-        // Read next IFD offset. NDPI stores 8-byte pointers even in classic TIFF.
+        // NDPI stores 8-byte next-IFD pointers even in classic TIFF.
         let next_offset = if self.bigtiff || self.ndpi {
             reader.read_u64()?
         } else {
@@ -474,7 +442,6 @@ impl TiffContainer {
         }
 
         let ifd = Ifd {
-            id: IfdId(offset),
             offset,
             tags: tags_map,
         };
@@ -482,11 +449,9 @@ impl TiffContainer {
         Ok((ifd, next_offset))
     }
 
-    /// The byte count of an NDPI strip longer than 4 GiB. NDPI follows each
-    /// directory with one 32-bit word per entry, the high half of that
-    /// entry's value, so the entry itself holds only the `low` half of such a
-    /// count. `None` when the directory has no word at `high_word`, the word
-    /// is zero, or the count it makes does not fit in the file.
+    /// NDPI strip byte count above 4 GiB, combining `low` with the upper 32 bits
+    /// at [`ndpi_value_high_word_offset`]. `None` for a missing or zero high word
+    /// or a count larger than the file.
     fn ndpi_long_strip_byte_count(
         &self,
         reader: &mut ParseReader,

@@ -1,9 +1,5 @@
-//! Leica SCN layout interpreter.
-//!
-//! SCN files can contain multiple acquisition scenes, fluorescence channels,
-//! z-planes, and overview images. This interpreter exposes those semantics
-//! directly through the normalized scene/series/plane model instead of
-//! flattening the file into a single brightfield-only view.
+//! Leica SCN layout. Each main image becomes a scene with its channels and
+//! z-planes, and macro images become associated images.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,9 +11,10 @@ use crate::formats::tiff_family::icc::attach_source_icc_profile;
 use crate::properties::Properties;
 
 use super::common::{
-    associated_channels, compression_from_tag, level_area, unique_associated_name,
+    associated_channels, compression_from_tag, level_area, regular_tiff_level,
+    unique_associated_name,
 };
-use super::ifd::{jpeg_tables, lenient_stripped_source, saturating_dimensions, tiled_source};
+use super::ifd::{associated_source, saturating_dimensions, tiled_source};
 use super::metadata::{base64_text, parsed_attr};
 use super::{
     compute_tiff_dataset_identity, DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey,
@@ -137,11 +134,16 @@ impl TiffLayoutInterpreter for LeicaInterpreter {
                 name.clone(),
                 AssociatedImage::new(
                     saturating_dimensions((best.width, best.height)),
-                    sample_type_for_ifd(container, ifd_id),
+                    sample_type_for_ifd(container, ifd_id)?,
                     associated_channels(container, ifd_id),
                 ),
             );
-            associated_sources.insert(name, self.associated_source_for_ifd(container, ifd_id));
+            let compression = compression_or_jpeg(container, ifd_id);
+            let tiled = container.get_u32(ifd_id, tags::TILE_WIDTH).is_ok();
+            associated_sources.insert(
+                name,
+                associated_source(container, ifd_id, compression, tiled),
+            );
         }
 
         let main_images = parsed_images
@@ -206,6 +208,7 @@ impl TiffLayoutInterpreter for LeicaInterpreter {
                 .level0_dimension()
                 .and_then(|level| top_ifds.get(level.ifd_index).copied())
                 .map(|ifd_id| sample_type_for_ifd(container, ifd_id))
+                .transpose()?
                 .unwrap_or(SampleType::Uint8);
 
             for dim in &image.ifd_levels {
@@ -316,29 +319,22 @@ impl LeicaInterpreter {
             let tile_height = container
                 .get_u32(ifd_id, tags::TILE_LENGTH)
                 .map_err(not_tiled)?;
-            if tile_width == 0 || tile_height == 0 {
-                return Err(TiffParseError::Structure(format!(
-                    "Leica SCN: invalid tile size {}x{} at level {}",
-                    tile_width, tile_height, level_index
-                )));
-            }
 
             let width = dims.iter().map(|dim| dim.width).max().unwrap_or(0);
             let height = dims.iter().map(|dim| dim.height).max().unwrap_or(0);
-            levels.push(Level {
-                dimensions: (width, height),
-                downsample: if level_index == 0 {
-                    1.0
-                } else {
-                    level0.width as f64 / width as f64
-                },
-                tile_layout: TileLayout::Regular {
-                    tile_width,
-                    tile_height,
-                    tiles_across: width.div_ceil(tile_width as u64),
-                    tiles_down: height.div_ceil(tile_height as u64),
-                },
-            });
+            let downsample = if level_index == 0 {
+                1.0
+            } else {
+                level0.width as f64 / width as f64
+            };
+            levels.push(regular_tiff_level(
+                &format!("Leica SCN level {level_index}"),
+                width,
+                height,
+                tile_width,
+                tile_height,
+                downsample,
+            )?);
             level_index_by_r.insert(*r, level_index as u32);
         }
 
@@ -458,16 +454,6 @@ impl LeicaInterpreter {
         }))
     }
 
-    fn associated_source_for_ifd(&self, container: &TiffContainer, ifd_id: IfdId) -> TileSource {
-        let compression = compression_or_jpeg(container, ifd_id);
-        if container.get_u32(ifd_id, tags::TILE_WIDTH).is_ok() {
-            tiled_source(container, ifd_id, compression)
-        } else {
-            let tables = jpeg_tables(container, ifd_id);
-            lenient_stripped_source(container, ifd_id, compression, tables)
-        }
-    }
-
     fn parse_public_properties(
         &self,
         collection: &xml::XmlNode,
@@ -532,14 +518,9 @@ impl LeicaInterpreter {
                 format!("leica.scene[{idx}].offset-y"),
                 image.view_offset.1.to_string(),
             );
-            let level0 = image
-                .ifd_levels
-                .iter()
-                .find(|level| level.z == 0 && level.c == 0 && level.r == 0)
-                .or_else(|| image.level0_dimension())
-                .ok_or_else(|| {
-                    TiffParseError::Structure("Leica SCN image missing level 0 bounds".into())
-                })?;
+            let level0 = image.level0_dimension().ok_or_else(|| {
+                TiffParseError::Structure("Leica SCN image missing level 0 bounds".into())
+            })?;
             let x = (image.view_offset.0 as f64 / level0_cpp_x).floor() as i64;
             let y = (image.view_offset.1 as f64 / level0_cpp_y).floor() as i64;
             let w = i64::try_from(level0.width).unwrap_or(i64::MAX);
@@ -632,9 +613,9 @@ impl LeicaImageInfo {
     }
 }
 
-/// The dimension OpenSlide hashes for `openslide.quickhash-1`: with one main
-/// image, which is brightfield, and at most one macro image, the main image's
-/// smallest z-plane-0 level; otherwise the brightfield macro image's.
+/// The dimension OpenSlide hashes for `openslide.quickhash-1`. A sole
+/// brightfield main image with at most one macro uses its smallest z=0 level.
+/// Otherwise the brightfield macro's smallest z=0 level is used.
 fn quickhash_dimension(images: &[LeicaImageInfo]) -> Option<&ParsedDimension> {
     let is_brightfield =
         |image: &LeicaImageInfo| image.illumination_source.as_deref() == Some("brightfield");
@@ -686,7 +667,6 @@ fn attach_source_icc_profiles_for_main_images(
     Ok(())
 }
 
-/// Compression of an SCN IFD, JPEG when the tag is missing or unreadable.
 fn compression_or_jpeg(container: &TiffContainer, ifd_id: IfdId) -> Compression {
     container
         .get_u32(ifd_id, tags::COMPRESSION)
@@ -694,8 +674,6 @@ fn compression_or_jpeg(container: &TiffContainer, ifd_id: IfdId) -> Compression 
         .unwrap_or(Compression::Jpeg)
 }
 
-/// Text of the element reached from `node` through the first child named by
-/// each tag of `path` in turn.
 fn descendant_text(node: &xml::XmlNode, path: &[&str]) -> Option<String> {
     path.iter()
         .try_fold(node, |node, tag| node.find(tag))?
@@ -703,16 +681,17 @@ fn descendant_text(node: &xml::XmlNode, path: &[&str]) -> Option<String> {
         .clone()
 }
 
-fn sample_type_for_ifd(container: &TiffContainer, ifd_id: IfdId) -> SampleType {
-    let bits_per_sample = container
-        .get_u32(ifd_id, tags::BITS_PER_SAMPLE)
-        .unwrap_or(8);
-    let sample_format = container.get_u32(ifd_id, tags::SAMPLE_FORMAT).unwrap_or(1);
-    match (bits_per_sample, sample_format) {
+fn sample_type_for_ifd(
+    container: &TiffContainer,
+    ifd_id: IfdId,
+) -> Result<SampleType, TiffParseError> {
+    let bits_per_sample = container.bits_per_sample(ifd_id)?;
+    let sample_format = container.sample_format(ifd_id)?;
+    Ok(match (bits_per_sample, sample_format) {
         (16, _) => SampleType::Uint16,
         (32, 3) => SampleType::Float32,
         _ => SampleType::Uint8,
-    }
+    })
 }
 
 fn parse_channel_settings(image_node: &xml::XmlNode) -> Vec<ParsedChannel> {
@@ -740,7 +719,6 @@ fn parse_channel_settings(image_node: &xml::XmlNode) -> Vec<ParsedChannel> {
         .collect()
 }
 
-/// Parses a channel color written as `RRGGBB` with an optional leading `#`.
 fn parse_rgb_hex(value: &str) -> Option<[u8; 3]> {
     crate::properties::parse_rgb_hex(value.strip_prefix('#').unwrap_or(value))
 }

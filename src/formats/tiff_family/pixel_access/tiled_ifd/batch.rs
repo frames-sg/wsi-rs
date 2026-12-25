@@ -26,10 +26,8 @@ impl TiffPixelReader {
     pub(in super::super) fn decode_tiled_ifd_mixed_batch(
         &self,
         reqs: &[TileRequest],
-        backend: BackendRequest,
     ) -> Result<Option<Vec<CpuTile>>, WsiError> {
-        // Decide whether the whole batch is supported before reading payloads;
-        // otherwise a late missing tile makes the fallback read them again.
+        // Check the whole batch first so a late fallback does not reread payloads.
         let mut spans = Vec::with_capacity(reqs.len());
         for req in reqs {
             let source = self.tile_source_for(req)?;
@@ -68,6 +66,7 @@ impl TiffPixelReader {
                     ))
                 }
                 Compression::Jp2kRgb | Compression::Jp2kYcbcr => {
+                    let backend = BackendRequest::Cpu;
                     CodecBatchJob::Jp2k(tiled_jp2k_job(data, span, compression, backend))
                 }
                 _ => unreachable!("filtered above"),
@@ -81,7 +80,6 @@ impl TiffPixelReader {
     pub(in super::super) fn decode_tiled_ifd_jpeg_batch(
         &self,
         reqs: &[TileRequest],
-        _backend: BackendRequest,
     ) -> Result<Vec<CpuTile>, WsiError> {
         let started = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         let result = self.decode_tiled_ifd_jpeg_jobs(reqs);
@@ -183,11 +181,9 @@ impl TiffPixelReader {
         &self,
         reqs: &[TileRequest],
         backend: BackendRequest,
-        control: Option<&crate::ReadControl>,
     ) -> Result<Vec<Jp2kDecodeJob<'static>>, WsiError> {
         let mut jobs = Vec::with_capacity(reqs.len());
         for req in reqs {
-            crate::core::read_control::check_cancelled_opt(control)?;
             let source = self.tile_source_for(req)?;
             let TileSource::TiledIfd {
                 ifd_id,
@@ -228,7 +224,7 @@ impl TiffPixelReader {
         reqs: &[TileRequest],
         sessions: &crate::output::metal::MetalBackendSessions,
     ) -> Result<Vec<crate::output::metal::MetalDeviceTile>, WsiError> {
-        let jobs = self.collect_tiled_ifd_jp2k_jobs(reqs, BackendRequest::Metal, None)?;
+        let jobs = self.collect_tiled_ifd_jp2k_jobs(reqs, BackendRequest::Metal)?;
         crate::core::batch::map_tile_results(
             crate::decode::jp2k::decode_batch_jp2k_metal(&jobs, sessions),
             reqs,
@@ -241,7 +237,7 @@ impl TiffPixelReader {
         reqs: &[TileRequest],
         sessions: &crate::output::cuda::CudaBackendSessions,
     ) -> Result<Vec<crate::output::cuda::CudaDeviceTile>, WsiError> {
-        let jobs = self.collect_tiled_ifd_jp2k_jobs(reqs, BackendRequest::Cuda, None)?;
+        let jobs = self.collect_tiled_ifd_jp2k_jobs(reqs, BackendRequest::Cuda)?;
         crate::core::batch::map_tile_results(
             crate::decode::jp2k::decode_batch_jp2k_cuda(&jobs, sessions),
             reqs,
@@ -249,7 +245,6 @@ impl TiffPixelReader {
     }
 }
 
-/// Whether the batch decoders take `compression`: JPEG or JPEG 2000.
 fn is_batch_codec(compression: Compression) -> bool {
     matches!(
         compression,
@@ -257,8 +252,6 @@ fn is_batch_codec(compression: Compression) -> bool {
     )
 }
 
-/// The decode job for `data`, the JPEG 2000 tile stored at `span` of an IFD
-/// with `compression`.
 fn tiled_jp2k_job(
     data: Vec<u8>,
     span: TiledIfdTileSpan,
@@ -274,7 +267,6 @@ fn tiled_jp2k_job(
     }
 }
 
-/// One tiled-IFD JPEG tile with its encoded bytes already read.
 struct TiledJpegJob {
     data: Vec<u8>,
     tables: Option<std::sync::Arc<[u8]>>,

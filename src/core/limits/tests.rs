@@ -139,9 +139,7 @@ fn every_slide_limit_builder_accepts_positive_values_and_rejects_zero() {
 fn default_lossless_crop_working_set_fits_one_operation_beside_the_encoded_unit_limit() {
     let limits = SlideLimits::default();
     assert_eq!(limits.lossless_crop_bytes(), 256 * MIB);
-    // A dedicated limit: compressed units keep their own cap.
     assert_eq!(limits.encoded_unit_bytes(), 128 * MIB);
-    // Raw reads that may crop reserve the working set as transient work.
     assert!(limits.lossless_crop_bytes() <= limits.operation_transient_bytes());
     assert!(ReadWork::new(limits.lossless_crop_bytes(), 0)
         .encoded_only_bytes(limits.operation_transient_bytes())

@@ -3,25 +3,11 @@ use std::fs;
 use super::super::*;
 use super::fixtures::VmsFixture;
 use crate::core::registry::Slide;
+use crate::test_support::locations::assembled;
 
 fn single_unit(slide: &Slide, req: &TileRequest) -> EncodedUnit {
-    let TileLocation::Stored(stored) = slide.tile_location(req).expect("VMS tile location") else {
-        panic!("VMS tile {req:?} must be stored");
-    };
-    stored
-        .single_unit()
-        .expect("a VMS tile is one restart interval")
-        .clone()
-}
-
-fn assembled(unit: &EncodedUnit) -> Vec<u8> {
-    let file = fs::read(unit.path()).expect("read VMS JPEG");
-    unit.assemble(
-        unit.segments()
-            .iter()
-            .map(|range| &file[range.offset as usize..range.end().unwrap() as usize]),
-    )
-    .expect("assemble VMS tile")
+    let location = slide.tile_location(req).expect("VMS tile location");
+    crate::test_support::locations::single_unit(&location).clone()
 }
 
 #[test]
@@ -41,12 +27,11 @@ fn full_resolution_tiles_are_prefixed_restart_intervals() {
             assert_eq!(unit.stored_size(), (64, 8));
             assert_eq!(unit.suffix(), [0xFF, 0xD9]);
 
-            // The segment ends just before the interval's RSTn or EOI marker.
             let file = fs::read(unit.path()).unwrap();
             let end = unit.segments()[0].end().unwrap() as usize;
             assert_eq!(file[end], 0xFF);
             assert!(matches!(file[end + 1], 0xD0..=0xD7 | 0xD9));
-            // The derived header keeps no restart interval.
+            // DRI stays in the header with a zero restart interval.
             assert!(unit
                 .prefix()
                 .windows(6)
@@ -120,7 +105,6 @@ fn wrong_optimisation_offsets_are_recovered_and_truncated_scans_fail() {
     let expected = single_unit(&reference, &TileRequest::new(0, 0, 0, 0, 1));
     drop(reference);
 
-    // Row starts past the file end are ignored in favour of a marker scan.
     let mut opt = fs::read(&fixture.opt_path).unwrap();
     for record in opt.chunks_mut(40) {
         record[..8].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -133,7 +117,6 @@ fn wrong_optimisation_offsets_are_recovered_and_truncated_scans_fail() {
     );
     drop(slide);
 
-    // A scan that cannot find the next restart marker is an error.
     let image = fs::read(&fixture.image_paths[1]).unwrap();
     let header_len = super::super::jpeg::read_vms_jpeg_header(&fixture.image_paths[1])
         .unwrap()

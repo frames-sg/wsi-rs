@@ -11,24 +11,11 @@ pub(super) fn preflight_czi_file_with_limits(
     let mut file = File::open(path).map_err(|source| WsiError::io_with_path(path, source))?;
     let identity = FileIdentity::from_open_file(path, &file)?;
     let file_len = file.metadata()?.len();
-    preflight_czi_reader_with_limits(&mut file, file_len, limits).map_err(|error| match error {
-        WsiError::ResourceLimit { .. } => error,
-        error => WsiError::invalid_slide(path, error.to_string()),
-    })?;
+    preflight_czi_reader_with_limits(&mut file, file_len, limits)
+        .map_err(|error| with_slide_path(path, error))?;
     Ok(identity)
 }
 
-pub(super) fn preflight_czi_subblock_with_limits(
-    path: &Path,
-    offset: u64,
-    limits: crate::SlideLimits,
-) -> Result<FileIdentity, WsiError> {
-    let mut file = File::open(path).map_err(|source| WsiError::io_with_path(path, source))?;
-    preflight_czi_open_subblock_extent(path, &mut file, offset, limits)
-        .map(|(identity, _)| identity)
-}
-
-/// Validates the subblock segment at `offset` and reports its layout.
 pub(super) fn preflight_czi_open_subblock_extent(
     path: &Path,
     file: &mut File,
@@ -38,24 +25,19 @@ pub(super) fn preflight_czi_open_subblock_extent(
     let identity = FileIdentity::from_open_file(path, file)?;
     let file_len = file.metadata()?.len();
     let extent = preflight_czi_subblock_reader_with_limits(file, file_len, offset, limits)
-        .map_err(|error| match error {
-            WsiError::ResourceLimit { .. } => error,
-            error => WsiError::invalid_slide(path, error.to_string()),
-        })?;
+        .map_err(|error| with_slide_path(path, error))?;
     Ok((identity, extent))
 }
 
-/// Byte layout of one validated subblock segment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct SubblockExtent {
-    /// Header, metadata, data and attachment bytes the segment uses.
-    pub(super) used_bytes: u64,
-    /// The data part: the stored image stream alone, without the segment
-    /// header, the subblock XML metadata or the attachment.
-    pub(super) data: ByteRange,
+/// Names the slide in a preflight error. A `ResourceLimit` stays typed.
+pub(super) fn with_slide_path(path: &Path, error: WsiError) -> WsiError {
+    match error {
+        WsiError::ResourceLimit { .. } => error,
+        error => WsiError::invalid_slide(path, error.to_string()),
+    }
 }
 
-fn preflight_czi_reader_with_limits(
+pub(super) fn preflight_czi_reader_with_limits(
     reader: &mut (impl Read + Seek),
     file_len: u64,
     limits: crate::SlideLimits,
@@ -196,82 +178,34 @@ fn preflight_attachment_directory(
     Ok(())
 }
 
-fn preflight_czi_subblock_reader_with_limits(
+pub(super) fn preflight_czi_subblock_reader_with_limits(
     reader: &mut (impl Read + Seek),
     file_len: u64,
     offset: u64,
     limits: crate::SlideLimits,
 ) -> Result<SubblockExtent, WsiError> {
-    let segment = read_segment(
-        reader,
-        file_len,
-        offset,
-        SUBBLOCK_MAGIC,
-        SUBBLOCK_FIXED_BYTES,
-        "subblock",
-    )?;
-    let fixed = &segment.fixed;
-    let metadata_bytes = u64::from(read_u32(fixed, 0, "subblock metadata length")?);
-    let attachment_bytes = u64::from(read_u32(fixed, 4, "subblock attachment length")?);
-    let data_bytes = read_u64(fixed, 8, "subblock data length")?;
+    let header = read_subblock_header(reader, file_len, offset)?;
+    // Configured budgets come first so exceeding one stays a `ResourceLimit`.
     for (resource, requested, limit) in [
         (
             "CZI subblock metadata",
-            metadata_bytes,
+            header.metadata_bytes,
             limits.metadata_value_bytes(),
         ),
         (
             "CZI subblock attachment",
-            attachment_bytes,
+            header.attachment_bytes,
             limits.metadata_value_bytes(),
         ),
-        ("CZI subblock data", data_bytes, limits.encoded_unit_bytes()),
+        (
+            "CZI subblock data",
+            header.data_bytes,
+            limits.encoded_unit_bytes(),
+        ),
     ] {
         ensure_within(resource, requested, limit)?;
     }
-    if metadata_bytes > MAX_SUBBLOCK_SIDE_DATA_BYTES {
-        return Err(preflight_error(format!(
-            "CZI subblock metadata declares {metadata_bytes} bytes, exceeding the {MAX_SUBBLOCK_SIDE_DATA_BYTES}-byte safety limit"
-        )));
-    }
-    if attachment_bytes > MAX_SUBBLOCK_SIDE_DATA_BYTES {
-        return Err(preflight_error(format!(
-            "CZI subblock attachment declares {attachment_bytes} bytes, exceeding the {MAX_SUBBLOCK_SIDE_DATA_BYTES}-byte safety limit"
-        )));
-    }
-    if data_bytes > crate::core::limits::MAX_COMPRESSED_INPUT_BYTES {
-        return Err(preflight_error(format!(
-            "CZI subblock data declares {data_bytes} bytes, exceeding the {}-byte safety limit",
-            crate::core::limits::MAX_COMPRESSED_INPUT_BYTES
-        )));
-    }
-    if fixed.get(16..18) != Some(b"DV".as_slice()) {
-        return Err(preflight_error("unsupported CZI subblock schema"));
-    }
-    let dimension_count = u64::from(read_u32(fixed, 44, "subblock dimension count")?);
-    if dimension_count > 1_024 {
-        return Err(preflight_error(format!(
-            "CZI subblock dimension count {dimension_count} exceeds the 1024-dimension safety limit"
-        )));
-    }
-    let header_bytes = subblock_header_bytes(dimension_count)?;
-    let actual_bytes = header_bytes
-        .checked_add(metadata_bytes)
-        .and_then(|value| value.checked_add(data_bytes))
-        .and_then(|value| value.checked_add(attachment_bytes))
-        .ok_or_else(|| preflight_error("CZI subblock total size overflows"))?;
-    if actual_bytes > segment.size {
-        return Err(preflight_error(format!(
-            "CZI subblock requires {actual_bytes} bytes, exceeding its {}-byte segment",
-            segment.size
-        )));
-    }
-    // The segment fits the file, so the data offset cannot overflow.
-    let data_offset = segment.fixed_offset + header_bytes + metadata_bytes;
-    Ok(SubblockExtent {
-        used_bytes: actual_bytes,
-        data: ByteRange::new(data_offset, data_bytes),
-    })
+    header.extent()
 }
 
 #[cfg(test)]

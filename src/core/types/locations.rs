@@ -1,9 +1,5 @@
-//! Where tiles' encoded bytes are stored in a slide's files.
-//!
-//! A location answers "which bytes of which file hold this tile" without
-//! reading or decoding the tile. Callers can copy the bytes unchanged, crop
-//! JPEGs losslessly with external tools, or build byte-range references
-//! (Zarr, kerchunk) that decode the original stream.
+//! Tile byte locations that callers can copy, crop losslessly or reference
+//! from Zarr and kerchunk without decoding pixels.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -391,8 +387,7 @@ impl EncodedUnit {
             StoredFraming::Prefixed => (&self.prefix[..], &self.suffix[..]),
             _ => (&[][..], &[][..]),
         };
-        // One buffer for prefix, segments and suffix, so a framed stream holds
-        // the payload once beside the caller's bytes.
+        // One allocation holds the payload once beside the caller's bytes.
         let capacity = usize::try_from(expected)
             .ok()
             .and_then(|len| len.checked_add(prefix.len() + suffix.len()))
@@ -631,8 +626,6 @@ pub enum TileLocation {
 }
 
 impl TileLocation {
-    /// A stored tile of `tile_width` x `tile_height` pixels that is the one
-    /// `unit`.
     pub(crate) fn stored_unit(
         tile_width: u32,
         tile_height: u32,

@@ -1,35 +1,29 @@
-//! Codec descriptions of stored TIFF tiles and strips, from IFD tags.
+//! Codec descriptions of stored TIFF tiles and strips, from IFD tags and JPEG
+//! color markers.
 
 use super::*;
-use crate::decode::jpeg::frame::jpeg_sof_color_hint;
+use crate::decode::jpeg::frame::{jpeg_adobe_color_hint, jpeg_sof_color_hint};
 use crate::decode::jpeg::is_sof_marker;
 
-/// Bytes of a stored JPEG unit one positioned read takes while its marker
-/// segments are walked to the color markers; a longer segment is skipped by
-/// its stated length.
+/// Minimum read size while walking JPEG marker segments to the color markers.
 const JPEG_MARKER_READ_BYTES: u64 = 1024;
 /// Adobe APP14 payload bytes through the color transform flag.
 const ADOBE_APP14_COLOR_BYTES: u64 = 12;
-/// SOF payload bytes through the third component, all of a frame header
-/// that [`jpeg_sof_color_hint`] reads.
+/// SOF payload bytes through the third component, all [`jpeg_sof_color_hint`] reads.
 const SOF_COLOR_BYTES: u64 = 6 + 3 * 3;
 
-/// How every stored unit of one TIFF image is encoded and framed.
 pub(in super::super) struct UnitCodec {
     pub(in super::super) codec: EncodedCodec,
     pub(in super::super) framing: StoredFraming,
     /// Units per pixel: `SamplesPerPixel` when each sample plane is stored
     /// separately (`PlanarConfiguration` 2), otherwise 1.
     pub(in super::super) planes: u64,
-    /// The stored tile grid, for tiled images.
     pub(in super::super) tiled: Option<TiledGeometry>,
-    /// Set when the IFD's tags leave each JPEG unit's color to its own
-    /// markers; `codec` then describes units whose markers do not decide.
-    /// See [`TiffPixelReader::unit_codec`].
+    /// Set when each JPEG unit's markers decide its color. `codec` then describes
+    /// units whose markers leave it undecided.
     pub(in super::super) marker_color: Option<MarkerColorCodecs>,
 }
 
-/// The two codecs a unit's color markers choose between.
 pub(in super::super) struct MarkerColorCodecs {
     rgb: EncodedCodec,
     ycbcr: EncodedCodec,
@@ -40,19 +34,15 @@ pub(in super::super) struct TiledGeometry {
     /// Stored (padded) tile size, `TileWidth` x `TileLength`.
     pub(in super::super) tile_width: u32,
     pub(in super::super) tile_height: u32,
-    /// Tiles in one sample plane of the image.
     pub(in super::super) tiles_per_plane: u64,
 }
 
-/// Whether a raw tile of `codec`'s stored bytes is fully described by
-/// [`RawCompressedTile`]'s compression, bits, samples and photometric
-/// interpretation: no predictor, chunky samples in this machine's byte
-/// order, and no subsampled YCbCr packing.
+/// Whether [`RawCompressedTile`] can describe `codec`'s stored bytes. It cannot
+/// state predictors, planar or foreign-endian samples, or subsampled YCbCr.
 pub(in super::super) fn bare_payload_is_self_describing(codec: &UnitCodec) -> bool {
     codec.planes == 1 && bare_codec_is_self_describing(&codec.codec)
 }
 
-/// [`bare_payload_is_self_describing`] for one unit's codec.
 pub(in super::super) fn bare_codec_is_self_describing(codec: &EncodedCodec) -> bool {
     let native = if cfg!(target_endian = "little") {
         ByteOrder::LittleEndian
@@ -65,17 +55,14 @@ pub(in super::super) fn bare_codec_is_self_describing(codec: &EncodedCodec) -> b
         && !ycbcr_is_subsampled(codec)
 }
 
-/// Whether `codec` stores YCbCr samples in TIFF's subsampled packing, which
-/// [`RawCompressedTile`] cannot describe.
 pub(in super::super) fn ycbcr_is_subsampled(codec: &EncodedCodec) -> bool {
     codec.photometric_interpretation() == EncodedTilePhotometricInterpretation::YbrFull422
         && codec.chroma_subsampling() != Some((1, 1))
 }
 
 impl TiffPixelReader {
-    /// The codec, framing and plane layout of `ifd_id`'s stored units.
-    /// `jpeg_tables` are the tables the reader decodes the IFD with, which
-    /// may be inherited from another level.
+    /// `jpeg_tables` are the tables the reader decodes the IFD with, possibly
+    /// inherited from another level.
     pub(in super::super) fn tiff_unit_codec(
         &self,
         ifd_id: IfdId,
@@ -145,7 +132,7 @@ impl TiffPixelReader {
                     });
                 }
                 let photometric =
-                    self.tiff_jpeg_location_photometric(photometric_tag, samples, tables_hint)?;
+                    self.tiff_jpeg_photometric(photometric_tag, samples, tables_hint)?;
                 let framing = if tables.is_some() {
                     StoredFraming::JpegTables
                 } else {
@@ -184,8 +171,7 @@ impl TiffPixelReader {
                     };
                     let mut codec = codec.with_predictor(predictor).with_byte_order(byte_order);
                     if photometric == EncodedTilePhotometricInterpretation::YbrFull422 {
-                        // Raw YCbCr samples are packed by their subsampling,
-                        // which TIFF defaults to 2x2.
+                        // TIFF packs raw YCbCr samples by their subsampling, 2x2 by default.
                         let (horizontal, vertical) =
                             self.ycbcr_subsampling(ifd_id).unwrap_or((2, 2));
                         codec = codec.with_chroma_subsampling(horizontal, vertical);
@@ -206,12 +192,9 @@ impl TiffPixelReader {
         })
     }
 
-    /// Whether each JPEG unit's color markers decide its photometric
-    /// interpretation: three chunky samples under an RGB (or absent)
-    /// Photometric tag, which a unit's chroma subsampling or Adobe APP14
-    /// marker overrides, or any Philips IFD, whose tags never describe the
-    /// color transform. Shared tables that decide the color decide it for
-    /// every unit.
+    /// Chroma subsampling or an Adobe APP14 marker overrides an RGB or absent
+    /// Photometric tag, and Philips tags never describe the color transform.
+    /// Shared tables that decide the color decide it for every unit.
     fn jpeg_color_is_left_to_markers(
         &self,
         photometric_tag: Option<u32>,
@@ -248,15 +231,15 @@ impl TiffPixelReader {
             return Ok(codec.codec.clone());
         };
         let hint = self.jpeg_unit_color_hint(req, range)?;
-        Ok(match self.tiff_jpeg_location_photometric(None, 3, hint)? {
+        Ok(match self.tiff_jpeg_photometric(None, 3, hint)? {
             EncodedTilePhotometricInterpretation::Rgb => marker_color.rgb.clone(),
             _ => marker_color.ycbcr.clone(),
         })
     }
 
-    /// The color hint of the JPEG stored at `range`, as
-    /// [`jpeg_bitstream_color_hint`] reads the whole stream: its first Adobe
-    /// APP14 segment or SOF decides.
+    /// Like [`jpeg_bitstream_color_hint`] on the whole stream, the first Adobe
+    /// APP14 or SOF segment decides, but stray header bytes are refused, not
+    /// skipped.
     fn jpeg_unit_color_hint(
         &self,
         req: &TileRequest,
@@ -322,30 +305,24 @@ impl TiffPixelReader {
             }
             if marker == 0xEE && payload_len >= ADOBE_APP14_COLOR_BYTES {
                 let payload = window.get(pos + 4, ADOBE_APP14_COLOR_BYTES)?;
-                if payload.starts_with(b"Adobe") {
-                    return Ok(match payload[11] {
-                        0 => JpegBitstreamColorHint::Rgb,
-                        1 => JpegBitstreamColorHint::YCbCr,
-                        _ => JpegBitstreamColorHint::Unknown,
-                    });
+                if let Some(hint) = jpeg_adobe_color_hint(payload) {
+                    return Ok(hint);
                 }
             }
             pos = end;
         }
     }
 
-    /// The photometric interpretation a TIFF JPEG unit decodes with, from
-    /// its color markers' `hint` and the container tags, as raw reads
-    /// resolve it.
-    fn tiff_jpeg_location_photometric(
+    /// The color of a TIFF JPEG for raw reads and locations alike, from its color
+    /// markers' `hint` and the Photometric tag, which defaults to RGB.
+    pub(in super::super) fn tiff_jpeg_photometric(
         &self,
         photometric: Option<u32>,
         samples: u32,
         hint: JpegBitstreamColorHint,
     ) -> Result<EncodedTilePhotometricInterpretation, WsiError> {
         if self.layout.dataset.properties.vendor() == Some("philips") {
-            // Philips tags do not describe the JPEG color transform; its
-            // decoder follows the bitstream, which defaults to YCbCr.
+            // The Philips decoder follows the bitstream, which defaults to YCbCr.
             return Ok(match (samples, hint) {
                 (1, _) => EncodedTilePhotometricInterpretation::Monochrome2,
                 (_, JpegBitstreamColorHint::Rgb) => EncodedTilePhotometricInterpretation::Rgb,
@@ -355,33 +332,26 @@ impl TiffPixelReader {
         tiff_jpeg_encoded_photometric_interpretation(photometric.unwrap_or(2), samples, hint)
     }
 
-    /// `BitsPerSample`, which must be equal for every sample; 8 when absent.
+    /// Defaults to 8 when `BitsPerSample` is absent.
     fn uniform_bits_per_sample(&self, ifd_id: IfdId) -> Result<u16, String> {
-        let bits = match self.container.get_u64_array(ifd_id, tags::BITS_PER_SAMPLE) {
-            Ok(values) => values,
-            Err(_) => return Ok(8),
-        };
-        let Some(&first) = bits.first() else {
-            return Ok(8);
-        };
-        if bits.iter().any(|&value| value != first) {
-            return Err(format!("mixed BitsPerSample {bits:?}"));
-        }
-        u16::try_from(first)
+        let bits = self
+            .container
+            .bits_per_sample(ifd_id)
+            .map_err(|err| format!("mixed or invalid BitsPerSample: {err}"))?;
+        u16::try_from(bits)
             .ok()
             .filter(|&bits| bits > 0)
-            .ok_or_else(|| format!("unsupported BitsPerSample {first}"))
+            .ok_or_else(|| format!("unsupported BitsPerSample {bits}"))
     }
 
-    /// Fails for signed or floating-point samples, which [`EncodedCodec`]
-    /// cannot describe.
     fn require_unsigned_samples(&self, ifd_id: IfdId) -> Result<(), String> {
-        match self.container.get_u64_array(ifd_id, tags::SAMPLE_FORMAT) {
-            Ok(formats) if formats.iter().any(|&format| format != 1) => Err(format!(
-                "SampleFormat {formats:?} is not unsigned integer, which encoded codec \
+        match self.container.sample_format(ifd_id) {
+            Ok(1) => Ok(()),
+            Ok(format) => Err(format!(
+                "SampleFormat {format} is not unsigned integer, which encoded codec \
                  descriptions cannot state"
             )),
-            _ => Ok(()),
+            Err(err) => Err(format!("mixed or invalid SampleFormat: {err}")),
         }
     }
 
@@ -399,7 +369,7 @@ impl TiffPixelReader {
         }
     }
 
-    /// The stored tile grid of a tiled IFD; `None` for strip images.
+    /// Returns `None` for strip images.
     fn tiled_geometry(&self, ifd_id: IfdId, planes: u64) -> Result<Option<TiledGeometry>, String> {
         let (Ok(tile_width), Ok(tile_height)) = (
             self.container.get_u32(ifd_id, tags::TILE_WIDTH),
@@ -440,9 +410,7 @@ struct UnitWindow<'a> {
 }
 
 impl UnitWindow<'_> {
-    /// Up to `len` bytes at unit offset `at`, fewer where the unit ends. A
-    /// span outside the last read is read anew, at least
-    /// [`JPEG_MARKER_READ_BYTES`] of it where the unit has them.
+    /// Up to `len` bytes at unit offset `at`, fewer where the unit ends.
     fn get(&mut self, at: u64, len: u64) -> Result<&[u8], WsiError> {
         let len = len.min(self.range.length.saturating_sub(at));
         if len == 0 {
@@ -462,8 +430,7 @@ impl UnitWindow<'_> {
     }
 }
 
-/// The photometric interpretation of uncompressed-style samples (bare
-/// payloads and JPEG XR), as the TIFF raw-sample decoder reads them.
+/// Matches the TIFF raw-sample decoder for bare payloads and JPEG XR.
 fn bare_photometric(
     photometric: Option<u32>,
     samples: u32,

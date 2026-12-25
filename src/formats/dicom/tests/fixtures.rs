@@ -60,8 +60,6 @@ impl TestDicomOptions {
         }
     }
 
-    /// The native fixture with its Pixel Data replaced by one encapsulated
-    /// frame of `transfer_syntax`.
     pub(super) fn encapsulated(transfer_syntax: &'static str, frame: Vec<u8>) -> Self {
         Self {
             transfer_syntax,
@@ -70,7 +68,6 @@ impl TestDicomOptions {
         }
     }
 
-    /// The native fixture with unsigned samples in 16-bit words.
     pub(super) fn uint16(pixel_data: TestPixelData) -> Self {
         Self {
             bits_allocated: 16,
@@ -81,7 +78,6 @@ impl TestDicomOptions {
         }
     }
 
-    /// A single-frame 16x16 DICOM with 12-bit JPEG Extended samples.
     pub(super) fn jpeg_12bit(frame: Vec<u8>, photometric_interpretation: &'static str) -> Self {
         let samples_per_pixel = if photometric_interpretation.starts_with("MONOCHROME") {
             1
@@ -106,10 +102,8 @@ impl TestDicomOptions {
     }
 }
 
-/// Encoded frames of a committed 12-bit fixture in `tests/fixtures/dicom_12bit`.
-///
-/// The reader's frame index extracts them because the DICOM object parser does
-/// not register the retired progressive transfer syntaxes.
+/// Uses the reader's frame index because the DICOM object parser does not
+/// register the retired progressive transfer syntaxes.
 pub(super) fn twelve_bit_fixture_frames(name: &str) -> Vec<Vec<u8>> {
     fixture_frames(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -118,19 +112,15 @@ pub(super) fn twelve_bit_fixture_frames(name: &str) -> Vec<Vec<u8>> {
     )
 }
 
-/// Encoded frames of the first image in a committed DICOM fixture.
 pub(super) fn fixture_frames(path: &Path) -> Vec<Vec<u8>> {
     let slide = DicomSlide::parse(path).expect("open DICOM fixture");
     let image = &slide.levels[0].parts[0];
     (0..image.number_of_frames)
         .map(|frame_index| {
-            let mut frame = image
+            let frame = image
                 .extract_encapsulated_frame(frame_index, 0, 0, 0, false)
-                .expect("fixture frame")
-                .as_ref()
-                .clone();
-            trim_encapsulated_frame_padding(&mut frame);
-            frame
+                .expect("fixture frame");
+            encapsulated_frame_without_padding(&frame).to_vec()
         })
         .collect()
 }

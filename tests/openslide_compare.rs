@@ -1,20 +1,22 @@
-mod openslide_test_support;
 mod support;
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 
-use openslide_test_support::OpenSlide;
 use support::compare::{compare_rgba, Tolerance};
 use wsi_rs::{PlaneSelection, Slide};
+use wsi_rs_test_support::openslide::OpenSlide;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PixelCompareMode {
-    Exact,
-    JpegTolerance,
-    Jp2kTolerance,
-}
+const JPEG_TOLERANCE: Tolerance = Tolerance {
+    max_abs: 12,
+    mean_abs: 2.0,
+};
+
+const JP2K_TOLERANCE: Tolerance = Tolerance {
+    max_abs: 50,
+    mean_abs: 16.0,
+};
 
 #[derive(Clone, Copy)]
 struct RegionCase {
@@ -71,9 +73,9 @@ fn aperio_jpeg_rgb_pyramid_levels_match_openslide() {
             .unwrap_or_else(|err| panic!("wsi_rs read level {level} failed: {err}"))
             .into_raw();
         let theirs = openslide
-            .read_region_rgba(0, 0, level as i32, 240, 240)
+            .read_region(0, 0, level as u32, 240, 240)
             .unwrap_or_else(|err| panic!("OpenSlide read level {level} failed: {err}"));
-        assert_rgba_with_tolerance(
+        assert_rgba(
             &path,
             RegionCase {
                 label: "aperio_jpeg_rgb_top_left",
@@ -84,9 +86,7 @@ fn aperio_jpeg_rgb_pyramid_levels_match_openslide() {
             },
             &ours,
             &theirs,
-            12,
-            200,
-            "Aperio JPEG/RGB pyramid",
+            JPEG_TOLERANCE,
         );
     }
 }
@@ -112,47 +112,38 @@ fn resolve_compare_path(path: PathBuf) -> PathBuf {
 }
 
 #[test]
-fn pixel_compare_mode_uses_jpeg_tolerance_for_public_generic_tiff() {
+fn pixel_tolerance_uses_jpeg_limits_for_public_generic_tiff() {
     let path = Path::new("downloads/openslide-testdata/Generic-TIFF/CMU-1.tiff");
     let props = BTreeMap::from([("openslide.vendor".to_string(), "generic-tiff".to_string())]);
 
-    assert_eq!(
-        pixel_compare_mode(path, &props),
-        PixelCompareMode::JpegTolerance
-    );
+    assert_eq!(pixel_tolerance(path, &props), JPEG_TOLERANCE);
 }
 
 #[test]
-fn pixel_compare_mode_keeps_jp2k_separate_from_jpeg_tiff_rules() {
+fn pixel_tolerance_keeps_jp2k_separate_from_jpeg_tiff_rules() {
     let path = Path::new("downloads/openslide-testdata/Aperio/JP2K-33003-1.svs");
     let props = BTreeMap::from([(
         "openslide.comment".to_string(),
         "Aperio Image Library v12.0.11 JPEG2000/RGB".to_string(),
     )]);
 
-    assert_eq!(
-        pixel_compare_mode(path, &props),
-        PixelCompareMode::Jp2kTolerance
-    );
+    assert_eq!(pixel_tolerance(path, &props), JP2K_TOLERANCE);
 }
 
 #[test]
-fn pixel_compare_mode_uses_jpeg_tolerance_for_mirax() {
+fn pixel_tolerance_uses_jpeg_limits_for_mirax() {
     let path = Path::new("downloads/openslide-testdata/Mirax/Mirax2.2-1.mrxs");
     let props = BTreeMap::from([("openslide.vendor".to_string(), "mirax".to_string())]);
 
-    assert_eq!(
-        pixel_compare_mode(path, &props),
-        PixelCompareMode::JpegTolerance
-    );
+    assert_eq!(pixel_tolerance(path, &props), JPEG_TOLERANCE);
 }
 
 #[test]
-fn pixel_compare_mode_keeps_exact_for_unclassified_tiff() {
+fn pixel_tolerance_is_exact_for_unclassified_tiff() {
     let path = Path::new("custom-slide.tiff");
     let props = BTreeMap::new();
 
-    assert_eq!(pixel_compare_mode(path, &props), PixelCompareMode::Exact);
+    assert_eq!(pixel_tolerance(path, &props), Tolerance::EXACT);
 }
 
 fn compare_slide(path: &Path) {
@@ -272,7 +263,7 @@ fn compare_level0_regions(
     openslide_props: &BTreeMap<String, String>,
 ) {
     let level0 = &handle.dataset().scenes[0].series[0].levels[0];
-    let mode = pixel_compare_mode(path, openslide_props);
+    let tolerance = pixel_tolerance(path, openslide_props);
     for region in representative_regions(level0.dimensions) {
         let req = support::region_request(
             0,
@@ -295,7 +286,7 @@ fn compare_level0_regions(
             })
             .into_raw();
         let theirs = openslide
-            .read_region_rgba(region.x, region.y, 0, region.w, region.h)
+            .read_region(region.x, region.y, 0, region.w, region.h)
             .unwrap_or_else(|err| {
                 panic!(
                     "OpenSlide read_region failed for {} {}: {err}",
@@ -304,28 +295,18 @@ fn compare_level0_regions(
                 )
             });
 
-        match mode {
-            PixelCompareMode::Exact => {
-                assert_rgba_exact(path, region, &ours, &theirs);
-            }
-            PixelCompareMode::JpegTolerance => {
-                assert_rgba_with_tolerance(path, region, &ours, &theirs, 12, 200, "JPEG")
-            }
-            PixelCompareMode::Jp2kTolerance => {
-                assert_rgba_with_tolerance(path, region, &ours, &theirs, 50, 1600, "JP2K")
-            }
-        }
+        assert_rgba(path, region, &ours, &theirs, tolerance);
     }
 }
 
-fn pixel_compare_mode(path: &Path, openslide_props: &BTreeMap<String, String>) -> PixelCompareMode {
+fn pixel_tolerance(path: &Path, openslide_props: &BTreeMap<String, String>) -> Tolerance {
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     if is_jp2k_slide(openslide_props) {
-        return PixelCompareMode::Jp2kTolerance;
+        return JP2K_TOLERANCE;
     }
     if openslide_props
         .get("openslide.vendor")
@@ -335,19 +316,16 @@ fn pixel_compare_mode(path: &Path, openslide_props: &BTreeMap<String, String>) -
             .get("dicom.TransferSyntaxUID")
             .map(String::as_str)
         {
-            Some("1.2.840.10008.1.2.4.50") => PixelCompareMode::JpegTolerance,
-            Some("1.2.840.10008.1.2.4.90" | "1.2.840.10008.1.2.4.91") => {
-                PixelCompareMode::Jp2kTolerance
-            }
-            _ => PixelCompareMode::Exact,
+            Some("1.2.840.10008.1.2.4.50") => JPEG_TOLERANCE,
+            Some("1.2.840.10008.1.2.4.90" | "1.2.840.10008.1.2.4.91") => JP2K_TOLERANCE,
+            _ => Tolerance::EXACT,
         };
     }
-    if extension == "ndpi" || extension == "vms" || extension == "vmu" || extension == "mrxs" {
-        return PixelCompareMode::JpegTolerance;
-    }
-
-    if extension == "svs" || extension == "scn" || extension == "bif" {
-        return PixelCompareMode::JpegTolerance;
+    if matches!(
+        extension.as_str(),
+        "ndpi" | "vms" | "mrxs" | "svs" | "scn" | "bif"
+    ) {
+        return JPEG_TOLERANCE;
     }
 
     if (extension == "tif" || extension == "tiff")
@@ -355,10 +333,10 @@ fn pixel_compare_mode(path: &Path, openslide_props: &BTreeMap<String, String>) -
             .get("openslide.vendor")
             .is_some_and(|vendor| matches!(vendor.as_str(), "generic-tiff" | "philips" | "trestle"))
     {
-        return PixelCompareMode::JpegTolerance;
+        return JPEG_TOLERANCE;
     }
 
-    PixelCompareMode::Exact
+    Tolerance::EXACT
 }
 
 fn is_jp2k_slide(openslide_props: &BTreeMap<String, String>) -> bool {
@@ -407,39 +385,11 @@ fn representative_regions(dimensions: (u64, u64)) -> Vec<RegionCase> {
     out
 }
 
-fn assert_rgba_with_tolerance(
-    path: &Path,
-    region: RegionCase,
-    ours: &[u8],
-    theirs: &[u8],
-    max_allowed_delta: u8,
-    avg_allowed_delta_x100: u64,
-    label: &str,
-) {
-    let report = compare_rgba(
-        ours,
-        theirs,
-        Tolerance {
-            max_abs: max_allowed_delta,
-            mean_abs: avg_allowed_delta_x100 as f64 / 100.0,
-        },
-    );
+fn assert_rgba(path: &Path, region: RegionCase, ours: &[u8], theirs: &[u8], tolerance: Tolerance) {
+    let report = compare_rgba(ours, theirs, tolerance);
     assert!(
         report.passed,
-        "{label} pixel mismatch for {} region {}: max_abs={} mean_abs={} alpha_exact={}",
-        path.display(),
-        region.label,
-        report.max_abs,
-        report.mean_abs,
-        report.alpha_exact
-    );
-}
-
-fn assert_rgba_exact(path: &Path, region: RegionCase, ours: &[u8], theirs: &[u8]) {
-    let report = compare_rgba(ours, theirs, Tolerance::EXACT);
-    assert!(
-        report.passed,
-        "pixel mismatch for {} region {} at ({}, {}) {}x{}: {report:?}",
+        "pixel mismatch for {} region {} at ({}, {}) {}x{} with {tolerance:?}: {report:?}",
         path.display(),
         region.label,
         region.x,
@@ -506,12 +456,10 @@ fn region_parity_rejects_coverage_mismatch_even_when_rgb_matches() {
     };
     let opaque = [10, 20, 30, 255];
     let transparent = [10, 20, 30, 0];
-    assert!(std::panic::catch_unwind(|| {
-        assert_rgba_with_tolerance(path, region, &opaque, &transparent, 4, 100, "coverage");
-    })
-    .is_err());
-    assert!(std::panic::catch_unwind(|| {
-        assert_rgba_exact(path, region, &opaque, &transparent);
-    })
-    .is_err());
+    for tolerance in [Tolerance::EXACT, Tolerance::TOLERANT] {
+        assert!(std::panic::catch_unwind(|| {
+            assert_rgba(path, region, &opaque, &transparent, tolerance);
+        })
+        .is_err());
+    }
 }

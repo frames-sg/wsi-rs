@@ -2,10 +2,12 @@ use crate::test_support::locations::assembled;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 
+use super::super::locations::jpeg_frame;
 use super::super::sectors::CfbSectorMap;
 use super::super::*;
 use super::fixtures::*;
 use crate::core::registry::Slide;
+use crate::decode::jpeg::decode_standalone_jpeg;
 
 fn stored(slide: &Slide, req: &TileRequest) -> StoredTile {
     crate::test_support::locations::stored_tile(&slide.tile_location(req).unwrap()).clone()
@@ -87,21 +89,173 @@ fn assert_whole_planes_round_trip(fixture: &ZviFixture) {
                     .unwrap();
                 inflated
             }
-            _ => crate::core::batch::exactly_one(
-                crate::decode::jpeg::decode_batch_jpeg(&[JpegDecodeJob::with_expected(
-                    &bytes, 8, 4,
-                )]),
-                "located ZVI JPEG",
-            )
-            .unwrap()
-            .unwrap()
-            .as_u8()
-            .unwrap()
-            .to_vec(),
+            _ => decode_standalone_jpeg(&bytes)
+                .unwrap()
+                .as_u8()
+                .unwrap()
+                .to_vec(),
         };
         assert_eq!(
             Some(decoded.as_slice()),
             slide.read_tile(&req).unwrap().as_u8()
+        );
+    }
+}
+
+fn assert_located_as_read(slide: &Slide, req: &TileRequest, raw: &RawCompressedTile) {
+    let tile = stored(slide, req);
+    let unit = tile.single_unit().unwrap();
+    assert_eq!(unit.framing(), StoredFraming::Standalone);
+    assert_eq!(assembled(unit), raw.data());
+    assert_eq!(unit.source_region(), raw.tile_region());
+    assert_eq!(unit.stored_size(), (raw.width(), raw.height()));
+    assert_eq!(
+        *unit.codec(),
+        EncodedCodec::new(
+            raw.compression(),
+            raw.bits_allocated(),
+            raw.samples_per_pixel(),
+            raw.photometric_interpretation(),
+        )
+    );
+}
+
+#[test]
+fn whole_color_jpeg_planes_report_the_samples_and_photometric_of_the_stream() {
+    let (width, height) = (16u32, 16u32);
+    let samples = (0..width * height)
+        .flat_map(|value| [value as u8, 64, 192])
+        .collect::<Vec<_>>();
+    let jpeg = encode_color_jpeg(width, height, &samples);
+    // Decoded reads repair a missing EOI and a zero frame size. Five comments of
+    // maximum length put the frame header past the first header reads of a location.
+    let sof = jpeg
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xC0])
+        .unwrap();
+    let mut damaged = jpeg[..jpeg.len() - 2].to_vec();
+    damaged[sof + 5..sof + 9].fill(0);
+    let comments = [&[0xFFu8, 0xFE, 0xFF, 0xFF][..], &[0; 65_533][..]]
+        .concat()
+        .repeat(5);
+    damaged.splice(sof..sof, comments);
+    let expected = decode_standalone_jpeg(&jpeg).unwrap();
+
+    for stream in [&jpeg, &damaged] {
+        let fixture = ZviFixture::write(
+            &[PlaneSpec {
+                encoding: PlaneEncoding::Jpeg(stream.clone()),
+                ..PlaneSpec::raw_u8(width, height, Vec::new())
+            }],
+            &whole_level_tags(width, height),
+            None,
+        );
+        let slide = Slide::open(&fixture.path).unwrap();
+        let req = plane_request(0, 0);
+
+        let raw = slide.read_raw_compressed_tile(&req).unwrap();
+        assert_eq!(raw.compression(), Compression::Jpeg);
+        assert_eq!(raw.data(), stream.as_slice());
+        assert_eq!(
+            (raw.width(), raw.height(), raw.bits_allocated()),
+            (width, height, 8)
+        );
+        assert_eq!(
+            (raw.samples_per_pixel(), raw.photometric_interpretation()),
+            (3, EncodedTilePhotometricInterpretation::YbrFull422)
+        );
+        assert_eq!(slide.read_tile(&req).unwrap().as_u8(), expected.as_u8());
+        assert_located_as_read(&slide, &req, &raw);
+    }
+}
+
+#[test]
+fn whole_jpeg_planes_smaller_than_their_frame_are_located_in_it() {
+    let samples = (0..=255u8).collect::<Vec<_>>();
+    let jpeg = encode_gray_jpeg(16, 16, &samples);
+    let open = |width, height| {
+        let fixture = ZviFixture::write(
+            &[PlaneSpec {
+                encoding: PlaneEncoding::Jpeg(jpeg.clone()),
+                ..PlaneSpec::raw_u8(width, height, Vec::new())
+            }],
+            &whole_level_tags(width, height),
+            None,
+        );
+        let slide = Slide::open(&fixture.path).unwrap();
+        (fixture, slide)
+    };
+    let req = plane_request(0, 0);
+
+    let (_fixture, slide) = open(10, 12);
+    let raw = slide.read_raw_compressed_tile(&req).unwrap();
+    assert_eq!(raw.data(), jpeg);
+    assert_eq!((raw.width(), raw.height()), (16, 16));
+    assert_eq!(raw.tile_region(), PixelRect::new(0, 0, 10, 12));
+    let frame = decode_standalone_jpeg(&jpeg).unwrap();
+    let expected = frame
+        .as_u8()
+        .unwrap()
+        .as_chunks::<{ 16 * 3 }>()
+        .0
+        .iter()
+        .take(12)
+        .flat_map(|row| row[..10 * 3].to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        slide.read_tile(&req).unwrap().as_u8(),
+        Some(expected.as_slice())
+    );
+    assert_located_as_read(&slide, &req, &raw);
+
+    let (_fixture, slide) = open(32, 16);
+    assert!(matches!(
+        slide.read_raw_compressed_tile(&req),
+        Err(WsiError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        slide.tile_location(&req),
+        Err(WsiError::Unsupported { .. })
+    ));
+    assert!(slide.read_tile(&req).is_err());
+}
+
+#[test]
+fn only_truncated_jpeg_headers_ask_for_more_of_the_payload() {
+    let fixture = ZviFixture::whole_u8();
+    let slide =
+        ZviSlide::parse_with_config(&fixture.path, BackendOpenConfig::deterministic()).unwrap();
+    let plane = &slide.planes[2];
+    let jpeg = slide.read_plane_payload(plane).unwrap();
+    let sos = jpeg
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xDA])
+        .unwrap();
+    // The marker and header of a one-component scan take ten bytes.
+    let header_len = sos + 10;
+    for len in 2..header_len {
+        assert!(
+            jpeg_frame(&jpeg[..len], plane).unwrap().is_none(),
+            "{len} of {header_len} header bytes"
+        );
+    }
+    assert!(jpeg_frame(&jpeg[..header_len], plane).unwrap().is_some());
+
+    let malformed: [&[u8]; 4] = [
+        b"not-jpeg",
+        // A stray byte, a segment length below two, and an EOI before any scan.
+        &[0xFF, 0xD8, 0x00, 0x00],
+        &[0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x01],
+        &[0xFF, 0xD8, 0xFF, 0xD9],
+    ];
+    for head in malformed {
+        assert!(
+            matches!(
+                jpeg_frame(head, plane),
+                Err(WsiError::Unsupported { reason })
+                    if reason == "ZVI JPEG plane has no scan header"
+            ),
+            "{head:?}"
         );
     }
 }
@@ -213,6 +367,11 @@ fn zlib_windows_are_exact_samples_and_jpeg_windows_are_cropped_losslessly() {
         .map(|value| (value % 251) as u8)
         .collect::<Vec<_>>();
     let jpeg = encode_gray_jpeg(width, height, &samples);
+    let rgb = samples
+        .iter()
+        .flat_map(|&value| [value, 64, 192])
+        .collect::<Vec<_>>();
+    let color_jpeg = encode_color_jpeg(width, height, &rgb);
     let fixture = ZviFixture::write(
         &[
             PlaneSpec {
@@ -222,6 +381,11 @@ fn zlib_windows_are_exact_samples_and_jpeg_windows_are_cropped_losslessly() {
             PlaneSpec {
                 c: 1,
                 encoding: PlaneEncoding::Jpeg(jpeg.clone()),
+                ..PlaneSpec::raw_u8(width, height, Vec::new())
+            },
+            PlaneSpec {
+                c: 2,
+                encoding: PlaneEncoding::Jpeg(color_jpeg.clone()),
                 ..PlaneSpec::raw_u8(width, height, Vec::new())
             },
         ],
@@ -250,17 +414,7 @@ fn zlib_windows_are_exact_samples_and_jpeg_windows_are_cropped_losslessly() {
     let unit = tile.single_unit().unwrap();
     assert_eq!(assembled(unit), jpeg);
     assert_eq!(unit.source_region(), PixelRect::new(256, 0, 44, 8));
-    let decode = |data: &[u8], width, height| {
-        crate::core::batch::exactly_one(
-            crate::decode::jpeg::decode_batch_jpeg(&[JpegDecodeJob::with_expected(
-                data, width, height,
-            )]),
-            "ZVI JPEG",
-        )
-        .unwrap()
-        .unwrap()
-    };
-    let whole = decode(&jpeg, width, height);
+    let whole = decode_standalone_jpeg(&jpeg).unwrap();
     let channels = whole.channels() as usize;
     let whole = whole.as_u8().unwrap();
     let expected = (0..height as usize)
@@ -269,10 +423,34 @@ fn zlib_windows_are_exact_samples_and_jpeg_windows_are_cropped_losslessly() {
             whole[start..start + 44 * channels].to_vec()
         })
         .collect::<Vec<_>>();
-    assert_eq!(decode(raw.data(), 44, 8).as_u8(), Some(expected.as_slice()));
+    assert_eq!(
+        decode_standalone_jpeg(raw.data()).unwrap().as_u8(),
+        Some(expected.as_slice())
+    );
     assert_eq!(
         slide.read_tile(&jpeg_req).unwrap().as_u8(),
         Some(expected.as_slice())
+    );
+
+    let color_req = plane_request(1, 2);
+    let raw = slide.read_raw_compressed_tile(&color_req).unwrap();
+    assert_eq!(
+        (raw.samples_per_pixel(), raw.photometric_interpretation()),
+        (3, EncodedTilePhotometricInterpretation::YbrFull422)
+    );
+    let tile = stored(&slide, &color_req);
+    let unit = tile.single_unit().unwrap();
+    assert_eq!(assembled(unit), color_jpeg);
+    assert_eq!(unit.stored_size(), (width, height));
+    assert_eq!(unit.source_region(), PixelRect::new(256, 0, 44, 8));
+    assert_eq!(
+        *unit.codec(),
+        EncodedCodec::new(
+            Compression::Jpeg,
+            8,
+            3,
+            EncodedTilePhotometricInterpretation::YbrFull422,
+        )
     );
 }
 
@@ -362,8 +540,19 @@ fn malformed_sector_chains_and_lengths_are_errors() {
         .is_some_and(|error| error.contains("entry limit")));
     drop(file);
 
-    // Point the stream's first sector at itself in the FAT.
+    // Cut one byte off the payload, which leaves only its last sector partial.
     let mut bytes = fs::read(&fixture.path).unwrap();
+    let cut = fixture.path.with_file_name("cut.zvi");
+    let cut_len = ranges.last().unwrap().end().unwrap() - 1;
+    fs::write(&cut, &bytes[..cut_len as usize]).unwrap();
+    let file = fs::File::open(&cut).unwrap();
+    let mut map = CfbSectorMap::read(&file, cut_len, 1024, 1 << 20).unwrap();
+    assert!(map
+        .stream_ranges(path, stream_len, 94, 12_000)
+        .unwrap_err()
+        .contains("extends past the end of the file"));
+
+    // Point the stream's first sector at itself in the FAT.
     let sector_len = 1u64 << u16::from_le_bytes([bytes[0x1e], bytes[0x1f]]);
     let first_sector = (ranges[0].offset / sector_len - 1) as u32;
     let fat_sector = u32::from_le_bytes(bytes[0x4c..0x50].try_into().unwrap());
@@ -377,15 +566,6 @@ fn malformed_sector_chains_and_lengths_are_errors() {
         .stream_ranges(path, stream_len, 94, 12_000)
         .unwrap_err()
         .contains("repeated sector"));
-
-    // A file cut inside the payload leaves sectors past its end.
-    let cut = fixture.path.with_file_name("cut.zvi");
-    fs::write(&cut, &bytes[..ranges.last().unwrap().offset as usize + 8]).unwrap();
-    let file = fs::File::open(&cut).unwrap();
-    let cut_len = file.metadata().unwrap().len();
-    if let Ok(mut map) = CfbSectorMap::read(&file, cut_len, 1024, 1 << 20) {
-        assert!(map.stream_ranges(path, stream_len, 94, 12_000).is_err());
-    }
 }
 
 #[test]
@@ -408,8 +588,7 @@ fn deep_storage_chains_index_each_name_once_within_a_byte_budget() {
     let file = fs::File::open(&path).unwrap();
     let file_len = file.metadata().unwrap().len();
 
-    // A budget linear in the entry count is enough: names are kept once,
-    // not once per ancestor path.
+    // A budget linear in the entry count suffices because names are kept once.
     let mut map = CfbSectorMap::read(&file, file_len, 1 << 20, (depth + 64) * 256).unwrap();
     let ranges = map
         .stream_ranges(&stream_path, payload.len() as u64, 0, payload.len() as u64)
@@ -431,8 +610,7 @@ fn deep_storage_chains_index_each_name_once_within_a_byte_budget() {
     assert!(error.contains("byte limit"), "{error}");
 }
 
-/// A 300x8 grayscale JPEG plane in channel 0, whose tile (1, 0) is its
-/// columns 256..300, and the same samples uncompressed in channel 1.
+/// Channel 0 is JPEG, channel 1 the same samples raw. Tile (1, 0) spans x 256..300.
 fn jpeg_plane_fixture() -> (ZviFixture, Vec<u8>) {
     let (width, height) = (300u32, 8u32);
     let samples = (0..width * height)
@@ -492,12 +670,7 @@ fn jpeg_crops_over_the_lossless_crop_limit_return_the_whole_plane() {
         raw.photometric_interpretation(),
         EncodedTilePhotometricInterpretation::Monochrome2
     );
-    let decoded = crate::core::batch::exactly_one(
-        crate::decode::jpeg::decode_batch_jpeg(&[JpegDecodeJob::with_expected(raw.data(), 300, 8)]),
-        "ZVI JPEG",
-    )
-    .unwrap()
-    .unwrap();
+    let decoded = decode_standalone_jpeg(raw.data()).unwrap();
     let channels = decoded.channels() as usize;
     let decoded = decoded.as_u8().unwrap();
     let region = raw.tile_region();
@@ -512,7 +685,6 @@ fn jpeg_crops_over_the_lossless_crop_limit_return_the_whole_plane() {
         Some(expected.as_slice())
     );
 
-    // Under the default limit the same tile is cropped.
     let raw = Slide::open(&fixture.path)
         .unwrap()
         .read_raw_compressed_tile(&req)

@@ -1,5 +1,5 @@
 use super::super::*;
-use super::fixtures::MiraxFixture;
+use super::fixtures::{encode_raster, read_u32, set_i32, with_comment_segments, MiraxFixture};
 use crate::core::registry::Slide;
 use crate::test_support::locations::assembled;
 
@@ -49,7 +49,6 @@ fn cropped_png_and_bmp_tiles_locate_their_source_regions() {
     ] {
         let (stored, unit) = stored_unit(&slide, &req);
         assert_eq!(stored.tile_size(), (source.width, source.height));
-        // complete() stores level 1 as PNG and level 2 as BMP.
         let compression = match req.level.get() {
             1 => Compression::Png,
             _ => Compression::Bmp,
@@ -62,7 +61,6 @@ fn cropped_png_and_bmp_tiles_locate_their_source_regions() {
             PixelRect::new(0, 0, source.width, source.height)
         );
 
-        // The record is a complete image file; crop it to get the tile.
         let record = image::load_from_memory(&assembled(&unit))
             .unwrap()
             .into_rgb8();
@@ -156,7 +154,6 @@ fn cropped_jpeg_tiles_are_cut_losslessly_from_the_stored_jpeg() {
             Some(expected.as_slice())
         );
 
-        // Quantized coefficients are copied from the stored JPEG unchanged.
         let stored = extract_dct_blocks(&assembled(&unit), DctExtractOptions::default()).unwrap();
         let cropped = extract_dct_blocks(raw.data(), DctExtractOptions::default()).unwrap();
         let (block_x, block_y) = (
@@ -226,14 +223,11 @@ fn fractional_subtiles_are_not_addressable() {
 fn record_past_the_data_file_end_is_an_error() {
     let fixture = MiraxFixture::complete();
     let mut index = fixture.read_index();
-    let read_u32 = |bytes: &[u8], offset: usize| {
-        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
-    };
     let hierarchy_table = read_u32(&index, 14);
     let level0_head = read_u32(&index, hierarchy_table);
     let level0_page = read_u32(&index, level0_head + 4);
     // First level-0 record: image index, offset, length, file number.
-    index[level0_page + 16..level0_page + 20].copy_from_slice(&i32::MAX.to_le_bytes());
+    set_i32(&mut index, level0_page + 16, i32::MAX);
     fixture.write_index(&index);
 
     let slide = Slide::open(&fixture.path).unwrap();
@@ -246,39 +240,44 @@ fn record_past_the_data_file_end_is_an_error() {
         .is_err());
 }
 
-/// Appends `record` to the data file and points the first level-1 record at
-/// it, leaving the declared image size unchanged.
+/// Leaves the declared image size unchanged.
 fn replace_first_level1_record(fixture: &MiraxFixture, record: &[u8]) {
-    let mut data = std::fs::read(&fixture.data_path).unwrap();
-    let offset = i32::try_from(data.len()).unwrap();
-    data.extend_from_slice(record);
-    super::fixtures::write_bytes(&fixture.data_path, &data);
-    let mut index = fixture.read_index();
-    let read_u32 = |bytes: &[u8], offset: usize| {
-        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
-    };
+    let index = fixture.read_index();
     let hierarchy_table = read_u32(&index, 14);
     let level1_head = read_u32(&index, hierarchy_table + 4);
     let level1_page = read_u32(&index, level1_head + 4);
-    // First level-1 record: image index, offset, length, file number.
-    index[level1_page + 12..level1_page + 16].copy_from_slice(&offset.to_le_bytes());
-    index[level1_page + 16..level1_page + 20]
-        .copy_from_slice(&i32::try_from(record.len()).unwrap().to_le_bytes());
-    fixture.write_index(&index);
+    fixture.repoint_record(level1_page + 12, record);
+}
+
+#[test]
+fn raster_records_larger_than_declared_are_rejected_before_decoding() {
+    for (name, format) in [
+        ("PNG", image::ImageFormat::Png),
+        ("BMP24", image::ImageFormat::Bmp),
+    ] {
+        let fixture = MiraxFixture::with_formats(["JPEG", name, "JPEG"]);
+        let mut oversized = encode_raster(format, 64, 64, 7);
+        // Decoding the truncated pixels would report a different error.
+        oversized.truncate(oversized.len() - 24);
+        replace_first_level1_record(&fixture, &oversized);
+
+        let error = Slide::open(&fixture.path)
+            .unwrap()
+            .read_tile(&TileRequest::new(0, 0, 1, 0, 0))
+            .expect_err("a 64x64 record declared as 16x16 must not decode");
+        assert!(
+            error.to_string().contains("image dimensions mismatch"),
+            "{name}: {error}"
+        );
+    }
 }
 
 #[test]
 fn crop_of_a_declared_size_jpeg_with_large_marker_segments_fits_its_reservation() {
     let fixture = MiraxFixture::with_formats(["JPEG", "JPEG", "JPEG"]);
-    // Three maximum-length COM segments make the record far larger than its
-    // 16x16 image's coefficients; the reservation must still cover the crop.
-    let jpeg = super::fixtures::encode_jpeg(16, 16, 7);
-    let mut padded = jpeg[..2].to_vec();
-    for _ in 0..3 {
-        padded.extend_from_slice(&[0xFF, 0xFE, 0xFF, 0xFF]);
-        padded.extend(std::iter::repeat_n(b'x', 65533));
-    }
-    padded.extend_from_slice(&jpeg[2..]);
+    // Three maximum-length COM segments far outweigh the 16x16 image's
+    // coefficients.
+    let padded = with_comment_segments(&super::fixtures::encode_jpeg(16, 16, 7), 3);
     replace_first_level1_record(&fixture, &padded);
     let slide = Slide::open(&fixture.path).unwrap();
 
@@ -292,10 +291,8 @@ fn crop_of_a_declared_size_jpeg_with_large_marker_segments_fits_its_reservation(
 #[test]
 fn crop_of_a_jpeg_larger_than_declared_returns_the_whole_record() {
     let fixture = MiraxFixture::with_formats(["JPEG", "JPEG", "JPEG"]);
-    // Point the first level-1 record at a progressive 512x512 JPEG while
-    // Slidedat.ini still declares 16x16 images. A progressive crop
-    // accumulates the whole image's coefficients, which outgrow the bytes
-    // admission reserves for the tile.
+    // A progressive crop accumulates the whole image's coefficients, which
+    // outgrow the reservation for the declared 16x16 image.
     let mut large = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut large, 95);
     encoder.set_progressive(true);
@@ -375,7 +372,6 @@ fn jpeg_crops_over_the_lossless_crop_limit_return_the_whole_record() {
     assert_eq!(raw.data(), assembled(&unit));
     assert_eq!((raw.width(), raw.height()), (16, 16));
     assert_eq!(raw.tile_region(), unit.source_region());
-    // The record decodes to the tile at `tile_region`.
     let decoded = crate::decode::jpeg::decode_standalone_jpeg(raw.data()).unwrap();
     let decoded = decoded.as_u8().unwrap();
     let region = raw.tile_region();
@@ -390,7 +386,6 @@ fn jpeg_crops_over_the_lossless_crop_limit_return_the_whole_record() {
         Some(expected.as_slice())
     );
 
-    // Under the default limit the same tile is cropped, with the same color.
     let crop = Slide::open(&fixture.path)
         .unwrap()
         .read_raw_compressed_tile(&req)
@@ -424,9 +419,8 @@ fn only_raw_reads_of_jpeg_crop_tiles_reserve_the_crop_working_set() {
         decode
     );
 
-    // A raw read of a whole-record tile holds the record and a possible
-    // EOI-repaired copy, never the decoded pixels a decode reserves, so
-    // large stored JPEGs stay within the operation limit.
+    // Reserving no decoded pixels keeps large stored JPEGs within the
+    // operation limit.
     let whole = TileRequest::new(0, 0, 0, 1, 1);
     let (_, tile) = reader.tile_for_request(&whole).unwrap();
     let record = tile.image.record.len * 2 + 2;

@@ -70,7 +70,7 @@ fn ycbcr_address_plan_accounts_for_padded_pitch_and_last_pixel() {
     assert_eq!(plan.dst_pitch, 21);
     assert_eq!(plan.dst_len, 105);
     assert_eq!(YcbcrAddressPlan::max_byte(7, 5, plan.src_pitch), 276);
-    assert_eq!(YcbcrAddressPlan::max_byte(7, 5, plan.dst_pitch as u32), 104);
+    assert_eq!(YcbcrAddressPlan::max_byte(7, 5, plan.dst_pitch), 104);
 }
 
 #[test]

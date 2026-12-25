@@ -1,14 +1,10 @@
-//! Shared fixtures and helpers for the shim's ABI tests.
-
 // Each integration test compiles this module and uses only part of it.
 #![allow(dead_code)]
 
 use std::ffi::{CStr, CString};
 use std::path::Path;
 
-use wsi_rs_test_support::corpus::{
-    load_manifest, resolve_entry_path, selected_aliases, CorpusEntry,
-};
+use wsi_rs_test_support::corpus::{public_entry, resolve_entry_path, selected_aliases};
 
 fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -16,22 +12,18 @@ fn workspace_root() -> &'static Path {
         .expect("the shim is a workspace member")
 }
 
-/// A file under the repository's `tests/fixtures`.
 pub(crate) fn public_fixture(relative: &str) -> CString {
     let path = workspace_root().join("tests/fixtures").join(relative);
     CString::new(path.to_string_lossy().as_bytes()).expect("fixture path has no NUL")
 }
 
-/// The raw JPEG 2000 fixture the ABI contract tests open.
 pub(crate) fn rgb_nomct_fixture() -> CString {
     public_fixture("jp2k/rgb_nomct.j2k")
 }
 
-/// The public parity-corpus slide for `alias`, resolved like the root
-/// crate's corpus tests, or `None` when it is absent. Only an explicitly
-/// selected alias is required; the whole corpus is not.
+/// Returns `None` for an absent slide, or panics if `alias` was explicitly selected.
 pub(crate) fn fixture_path(alias: &str) -> Option<CString> {
-    let entry = public_entry(alias);
+    let entry = public_entry(alias).unwrap_or_else(|error| panic!("{error}"));
     if let Some(path) = resolve_entry_path(&entry, workspace_root()) {
         return Some(
             CString::new(path.to_string_lossy().as_bytes()).expect("fixture path has no NUL"),
@@ -40,17 +32,6 @@ pub(crate) fn fixture_path(alias: &str) -> Option<CString> {
     let required = selected_aliases().is_some_and(|aliases| aliases.contains(alias));
     assert!(!required, "required parity fixture is missing: {alias}");
     None
-}
-
-fn public_entry(alias: &str) -> CorpusEntry {
-    let manifest =
-        load_manifest(&workspace_root().join("tests/fixtures/parity_corpus.public.toml"))
-            .expect("load the public parity manifest");
-    manifest
-        .slides
-        .into_iter()
-        .find(|entry| entry.alias == alias)
-        .unwrap_or_else(|| panic!("{alias} is not in the public parity manifest"))
 }
 
 /// Copy a C string the shim returned.

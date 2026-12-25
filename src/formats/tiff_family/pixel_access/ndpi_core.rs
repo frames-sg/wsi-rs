@@ -1,21 +1,44 @@
 use super::*;
 use crate::core::execution_telemetry::{record, Event};
 
-/// Relative offsets already live in the validated TIFF tag allocation. Only
-/// high-word combination or file-absolute normalization needs a separate table.
+/// Borrows the TIFF arrays because a tile needs at most two adjacent offsets.
 #[derive(Debug)]
-pub(super) enum NdpiMcuStarts<'a> {
-    Borrowed(&'a [u64]),
-    Normalized(Arc<Vec<u64>>),
+pub(super) struct NdpiMcuStarts<'a> {
+    pub(super) low: &'a [u64],
+    high: Option<&'a [u64]>,
+    base: u64,
 }
 
 impl NdpiMcuStarts<'_> {
-    pub(super) fn as_slice(&self) -> &[u64] {
-        match self {
-            Self::Borrowed(starts) => starts,
-            Self::Normalized(starts) => starts.as_slice(),
-        }
+    fn offset(&self, idx: usize) -> u64 {
+        let low = self.low[idx];
+        let start = match self.high {
+            Some(high) => low | (high[idx] << 32),
+            None => low,
+        };
+        // A nonzero base is selected only if every start is at least that large.
+        start - self.base
     }
+
+    pub(super) fn get(&self, idx: usize) -> Option<u64> {
+        (idx < self.low.len()).then(|| self.offset(idx))
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..self.low.len()).map(|idx| self.offset(idx))
+    }
+}
+
+/// The fields of a [`TileSource::NdpiJpeg`] level.
+#[derive(Clone, Copy)]
+pub(super) struct NdpiJpegSource<'a> {
+    pub(super) ifd_id: IfdId,
+    pub(super) jpeg_header: &'a [u8],
+    pub(super) tiles_across: u32,
+    pub(super) tiles_down: u32,
+    pub(super) restart_interval: u16,
+    pub(super) strip_offset: u64,
+    pub(super) strip_byte_count: u64,
 }
 
 impl TiffPixelReader {
@@ -23,68 +46,65 @@ impl TiffPixelReader {
         self.ndpi_strip_cache.get(&strip_key)
     }
 
-    pub(super) fn clamp_ndpi_strip_crop(
-        src_x: u32,
-        src_y: u32,
-        width: u32,
-        height: u32,
-        strip_width: u32,
-        strip_height: u32,
-    ) -> Option<(u32, u32)> {
-        if src_x >= strip_width || src_y >= strip_height {
-            return None;
+    /// Locates a tile in its level's virtual grid without reading the file.
+    pub(super) fn ndpi_virtual_tile(
+        &self,
+        req: &TileRequest,
+        invalid_layout_reason: &'static str,
+    ) -> Result<RegularTile, WsiError> {
+        let (level_w, level_h, vtw, vth) = self.ndpi_whole_level_geometry(
+            req.scene,
+            req.series,
+            req.level,
+            req.col,
+            req.row,
+            invalid_layout_reason,
+        )?;
+        if vtw == 0 || vth == 0 {
+            return Err(WsiError::tile_read(req, "tile has zero dimensions"));
         }
-
-        let clamped_width = width.min(strip_width - src_x);
-        let clamped_height = height.min(strip_height - src_y);
-        if clamped_width == 0 || clamped_height == 0 {
-            return None;
-        }
-
-        Some((clamped_width, clamped_height))
+        let (col, row) = checked_grid_tile(
+            req,
+            level_w.div_ceil(u64::from(vtw)),
+            level_h.div_ceil(u64::from(vth)),
+        )?;
+        let (x, y) = (col * u64::from(vtw), row * u64::from(vth));
+        Ok(RegularTile {
+            x,
+            y,
+            width: (level_w - x).min(u64::from(vtw)) as u32,
+            height: (level_h - y).min(u64::from(vth)) as u32,
+        })
     }
 
-    /// Locates `strip_key`'s restart segment. The outer error means the
-    /// MCU-starts table failed to load; the inner one that the table cannot
-    /// locate the segment.
+    /// The outer error means the MCU-starts table failed to load, the inner one that it
+    /// cannot locate the segment.
     pub(super) fn ndpi_restart_segment(
         &self,
         ifd_id: IfdId,
-        mcu_starts_tag: u16,
         tiles_across: u32,
         strip_offset: u64,
         strip_byte_count: u64,
         strip_key: NdpiStripKey,
     ) -> Result<Result<(u64, u64), NdpiMcuSegmentError>, WsiError> {
-        let mcu_starts =
-            self.ndpi_mcu_starts(ifd_id, mcu_starts_tag, strip_offset, strip_byte_count)?;
+        let mcu_starts = self.ndpi_mcu_starts(ifd_id, strip_offset, strip_byte_count)?;
         let idx =
             (strip_key.native_row as u64 * tiles_across as u64 + strip_key.col as u64) as usize;
-        Ok(ndpi_mcu_segment(
-            mcu_starts.as_slice(),
-            idx,
-            strip_byte_count,
-        ))
+        Ok(ndpi_mcu_segment(&mcu_starts, idx, strip_byte_count))
     }
 
-    /// Whether the MCU-starts table loads but cannot locate `strip_key`'s
-    /// restart segment, so only a full strip decode can serve the tile.
+    /// False when the MCU-starts table itself fails to load, so that error surfaces.
     pub(super) fn ndpi_restart_segment_is_unlocatable(
         &self,
-        ifd_id: IfdId,
-        mcu_starts_tag: u16,
-        tiles_across: u32,
-        strip_offset: u64,
-        strip_byte_count: u64,
+        source: NdpiJpegSource<'_>,
         strip_key: NdpiStripKey,
     ) -> bool {
         matches!(
             self.ndpi_restart_segment(
-                ifd_id,
-                mcu_starts_tag,
-                tiles_across,
-                strip_offset,
-                strip_byte_count,
+                source.ifd_id,
+                source.tiles_across,
+                source.strip_offset,
+                source.strip_byte_count,
                 strip_key,
             ),
             Ok(Err(_))
@@ -92,17 +112,17 @@ impl TiffPixelReader {
     }
 
     fn ndpi_mcu_starts_are_file_absolute(
-        starts: &[u64],
+        starts: impl Iterator<Item = u64>,
         strip_offset: u64,
         strip_byte_count: u64,
     ) -> bool {
-        if starts.is_empty() || strip_offset == 0 {
+        if strip_offset == 0 {
             return false;
         }
 
         let mut any_outside_relative_strip = false;
         let mut any_normalized_inside_strip = false;
-        for &start in starts {
+        for start in starts {
             if start < strip_offset {
                 return false;
             }
@@ -120,83 +140,65 @@ impl TiffPixelReader {
     pub(super) fn ndpi_mcu_starts(
         &self,
         ifd_id: IfdId,
-        mcu_starts_tag: u16,
         strip_offset: u64,
         strip_byte_count: u64,
     ) -> Result<NdpiMcuStarts<'_>, WsiError> {
-        let cache_key = (ifd_id, mcu_starts_tag, strip_offset, strip_byte_count);
-        if let Some(starts) = self
+        let read_tag = |tag| {
+            self.container
+                .get_u64_array(ifd_id, tag)
+                .map_err(|e| e.into_wsi_error(self.container.path()))
+        };
+        let low = read_tag(tags::NDPI_MCU_STARTS)?;
+        let high = if self
+            .container
+            .ifd_by_id(ifd_id)
+            .map_err(|e| e.into_wsi_error(self.container.path()))?
+            .tags
+            .contains_key(&tags::NDPI_MCU_STARTS_HIGH)
+        {
+            Some(read_tag(tags::NDPI_MCU_STARTS_HIGH)?)
+        } else {
+            None
+        };
+        let cache_key = (ifd_id, strip_offset, strip_byte_count);
+        if let Some(base) = self
             .ndpi_mcu_starts_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&cache_key)
         {
-            return match starts {
-                NdpiMcuStartsEntry::Relative => self
-                    .container
-                    .get_u64_array(ifd_id, mcu_starts_tag)
-                    .map(NdpiMcuStarts::Borrowed)
-                    .map_err(|e| e.into_wsi_error(self.container.path())),
-                NdpiMcuStartsEntry::Normalized(starts) => Ok(NdpiMcuStarts::Normalized(starts)),
-            };
+            return Ok(NdpiMcuStarts { low, high, base });
         }
 
-        let raw_starts = self
-            .container
-            .get_u64_array(ifd_id, mcu_starts_tag)
-            .map_err(|e| e.into_wsi_error(self.container.path()))?;
-        let has_high_words = mcu_starts_tag == tags::NDPI_MCU_STARTS
-            && self
-                .container
-                .ifd_by_id(ifd_id)
-                .map_err(|e| e.into_wsi_error(self.container.path()))?
-                .tags
-                .contains_key(&tags::NDPI_MCU_STARTS_HIGH);
-        let file_absolute = !has_high_words
-            && Self::ndpi_mcu_starts_are_file_absolute(raw_starts, strip_offset, strip_byte_count);
-        if !has_high_words && !file_absolute {
-            self.ndpi_mcu_starts_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put_relative(cache_key);
-            return Ok(NdpiMcuStarts::Borrowed(raw_starts));
-        }
-        let mut starts = raw_starts.to_vec();
-        if has_high_words {
-            let high = self
-                .container
-                .get_u64_array(ifd_id, tags::NDPI_MCU_STARTS_HIGH)
-                .map_err(|e| e.into_wsi_error(self.container.path()))?;
-            if high.len() != starts.len() {
+        // Validate the entire immutable pair before caching its addressing mode,
+        // even if the first offset already proves it is strip-relative.
+        if let Some(high) = high {
+            if high.len() != low.len() {
                 return Err(WsiError::UnsupportedFormat(format!(
                     "NDPI high MCU-start count {} does not match low MCU-start count {}",
                     high.len(),
-                    starts.len()
+                    low.len()
                 )));
             }
-            for (low, &high) in starts.iter_mut().zip(high) {
-                if *low > u64::from(u32::MAX) || high > u64::from(u32::MAX) {
-                    return Err(WsiError::UnsupportedFormat(
-                        "NDPI MCU-start words must fit in 32 bits".into(),
-                    ));
-                }
-                *low |= high << 32;
+            if low
+                .iter()
+                .chain(high)
+                .any(|&word| word > u64::from(u32::MAX))
+            {
+                return Err(WsiError::UnsupportedFormat(
+                    "NDPI MCU-start words must fit in 32 bits".into(),
+                ));
             }
         }
-        if file_absolute
-            || (has_high_words
-                && Self::ndpi_mcu_starts_are_file_absolute(&starts, strip_offset, strip_byte_count))
-        {
-            for start in &mut starts {
-                *start = start.saturating_sub(strip_offset);
-            }
+        let mut starts = NdpiMcuStarts { low, high, base: 0 };
+        if Self::ndpi_mcu_starts_are_file_absolute(starts.iter(), strip_offset, strip_byte_count) {
+            starts.base = strip_offset;
         }
-        let starts = Arc::new(starts);
         self.ndpi_mcu_starts_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .put(cache_key, starts.clone());
-        Ok(NdpiMcuStarts::Normalized(starts))
+            .put(cache_key, starts.base);
+        Ok(starts)
     }
 
     pub(super) fn decode_ndpi_full_image(
@@ -216,14 +218,13 @@ impl TiffPixelReader {
             strip_offset,
             strip_byte_count,
             J2kDownscale::None,
-            Some((level_w as u32, level_h as u32)),
+            Some((saturating_u32(level_w), saturating_u32(level_h))),
         )?;
 
         Ok(Arc::new(decoded))
     }
 
-    /// Decodes a whole-image NDPI JPEG at `scale` to RGB8. With `crop_to`, an
-    /// output larger than `(width, height)` is cropped to it from the origin.
+    /// `crop_to` crops a larger output to `(width, height)` from the origin.
     pub(super) fn decode_ndpi_full_jpeg(
         &self,
         ifd_id: IfdId,
@@ -242,14 +243,12 @@ impl TiffPixelReader {
         );
         let view = J2kJpegView::parse_with_options(&data, options)
             .map_err(|err| WsiError::Jpeg(err.to_string()))?;
-        let decoder =
-            J2kJpegDecoder::from_view(view).map_err(|err| WsiError::Jpeg(err.to_string()))?;
-        let (source_w, source_h) = decoder.info().dimensions;
+        let (source_w, source_h) = view.info().dimensions;
         let scale_denom = scale.denominator();
-        let (pixels, outcome) = decoder
-            .decode_request(J2kJpegDecodeRequest::scaled(J2kPixelFormat::Rgb8, scale))
-            .map_err(|err| WsiError::Jpeg(err.to_string()))?;
-        crate::decode::jpeg::log_recovered_jpeg(&outcome);
+        let (pixels, _) = crate::decode::jpeg::decode_jpeg_view(
+            view,
+            J2kJpegDecodeRequest::scaled(J2kPixelFormat::Rgb8, scale),
+        )?;
         let decoded = cpu_tile_from_rgb_pixels(
             source_w.div_ceil(scale_denom),
             source_h.div_ceil(scale_denom),
@@ -263,17 +262,10 @@ impl TiffPixelReader {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_ndpi_display_tile(
         &self,
         req: &TileViewRequest,
-        ifd_id: IfdId,
-        jpeg_header: &[u8],
-        mcu_starts_tag: u16,
-        tiles_across: u32,
-        tiles_down: u32,
-        strip_offset: u64,
-        strip_byte_count: u64,
+        source: NdpiJpegSource<'_>,
     ) -> Result<CpuTile, WsiError> {
         let (level_w, level_h, vtw, vth) = self.ndpi_whole_level_geometry(
             req.scene,
@@ -284,31 +276,18 @@ impl TiffPixelReader {
             "NdpiJpeg display tile expects WholeLevel layout",
         )?;
 
-        let tile_origin_x = req.col.saturating_mul(i64::from(req.tile_width));
-        let tile_origin_y = req.row.saturating_mul(i64::from(req.tile_height));
-        let level_w = level_w as i64;
-        let level_h = level_h as i64;
-        if tile_origin_x < 0
-            || tile_origin_y < 0
-            || tile_origin_x >= level_w
-            || tile_origin_y >= level_h
-        {
-            return Err(WsiError::TileRead {
-                col: req.col,
-                row: req.row,
-                level: req.level.get(),
-                reason: "display tile origin out of bounds".into(),
-            });
-        }
-
-        let content_width = req.tile_width.min((level_w - tile_origin_x) as u32);
-        let content_height = req.tile_height.min((level_h - tile_origin_y) as u32);
-        let tile_end_x = tile_origin_x as u32 + content_width;
-        let tile_end_y = tile_origin_y as u32 + content_height;
-        let native_col_start = tile_origin_x as u32 / vtw;
+        let PixelRect {
+            x: tile_origin_x,
+            y: tile_origin_y,
+            width: content_width,
+            height: content_height,
+        } = ndpi_display_rect(req, (level_w, level_h))?;
+        let (level_w, level_h) = (saturating_u32(level_w), saturating_u32(level_h));
+        let tile_end_x = tile_origin_x + content_width;
+        let tile_end_y = tile_origin_y + content_height;
+        let native_col_start = tile_origin_x / vtw;
         let native_col_end = tile_end_x.saturating_sub(1) / vtw;
-        let tile_origin_y_u32 = tile_origin_y as u32;
-        let native_row_start = tile_origin_y_u32 / vth;
+        let native_row_start = tile_origin_y / vth;
         let native_row_end = tile_end_y.saturating_sub(1) / vth;
 
         struct NeededNdpiStrip {
@@ -329,37 +308,30 @@ impl TiffPixelReader {
 
             for native_col in native_col_start..=native_col_end {
                 let strip_origin_x = native_col * vtw;
-                let strip_width = vtw.min((level_w as u32).saturating_sub(strip_origin_x));
-                let strip_height = vth.min((level_h as u32).saturating_sub(strip_origin_y));
-                let copy_start_x = (tile_origin_x as u32).saturating_sub(strip_origin_x);
-                let copy_start_y = tile_origin_y_u32.saturating_sub(strip_origin_y);
+                let strip_width = vtw.min(level_w.saturating_sub(strip_origin_x));
+                let strip_height = vth.min(level_h.saturating_sub(strip_origin_y));
+                let copy_start_x = tile_origin_x.saturating_sub(strip_origin_x);
+                let copy_start_y = tile_origin_y.saturating_sub(strip_origin_y);
                 let copy_end_x = tile_end_x.min(strip_origin_x + strip_width);
                 let copy_end_y = tile_end_y.min(strip_origin_y + strip_height);
-                let desired_width = copy_end_x.saturating_sub(strip_origin_x + copy_start_x);
-                let desired_height = copy_end_y.saturating_sub(strip_origin_y + copy_start_y);
-                let Some((copy_width, copy_height)) = Self::clamp_ndpi_strip_crop(
-                    copy_start_x,
-                    copy_start_y,
-                    desired_width,
-                    desired_height,
-                    strip_width,
-                    strip_height,
-                ) else {
+                let copy_width = copy_end_x.saturating_sub(strip_origin_x + copy_start_x);
+                let copy_height = copy_end_y.saturating_sub(strip_origin_y + copy_start_y);
+                if copy_width == 0 || copy_height == 0 {
                     continue;
-                };
+                }
 
                 let strip_key = NdpiStripKey {
-                    ifd_id,
+                    ifd_id: source.ifd_id,
                     col: native_col,
                     native_row,
                     scale_denom: 1,
                 };
                 let dest_x = strip_origin_x
                     .saturating_add(copy_start_x)
-                    .saturating_sub(tile_origin_x as u32);
+                    .saturating_sub(tile_origin_x);
                 let dest_y = strip_origin_y
                     .saturating_add(copy_start_y)
-                    .saturating_sub(tile_origin_y as u32);
+                    .saturating_sub(tile_origin_y);
                 needed_strips.push(NeededNdpiStrip {
                     strip_key,
                     strip_req: TileRequest {
@@ -378,7 +350,13 @@ impl TiffPixelReader {
             }
         }
 
-        let mut tile_data = vec![255u8; (content_width * content_height * 3) as usize];
+        let tile_len = checked_product_to_usize(
+            &[u64::from(content_width), u64::from(content_height), 3],
+            self.container.limits().decoded_output_bytes(),
+            "NDPI display tile",
+        )
+        .map_err(|reason| WsiError::display_tile_read(req, reason))?;
+        let mut tile_data = vec![255u8; tile_len];
         let dst_stride = content_width as usize * 3;
 
         // Uncached strips decode in order on this thread; see `NdpiRegionReader`.
@@ -387,18 +365,10 @@ impl TiffPixelReader {
                 Some(strip) => strip,
                 None => self.get_or_decode_ndpi_strip(
                     &needed.strip_req,
-                    ifd_id,
-                    jpeg_header,
-                    mcu_starts_tag,
-                    tiles_across,
-                    tiles_down,
-                    strip_offset,
-                    strip_byte_count,
+                    source,
                     needed.strip_key,
-                    vtw,
-                    vth,
-                    level_w as u32,
-                    level_h as u32,
+                    (vtw, vth),
+                    (level_w, level_h),
                 )?,
             };
 
@@ -446,30 +416,21 @@ impl TiffPixelReader {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn ndpi_jpeg_tile_payload(
         &self,
         req: &TileRequest,
-        ifd_id: IfdId,
-        jpeg_header: &[u8],
-        mcu_starts_tag: u16,
-        tiles_across: u32,
-        tiles_down: u32,
-        strip_offset: u64,
-        strip_byte_count: u64,
+        source: NdpiJpegSource<'_>,
         strip_key: NdpiStripKey,
-        virtual_tile_width: u32,
-        virtual_tile_height: u32,
-        level_width: u32,
-        level_height: u32,
+        (virtual_tile_width, virtual_tile_height): (u32, u32),
+        (level_width, level_height): (u32, u32),
     ) -> Result<NdpiJpegTilePayload, WsiError> {
-        if strip_key.native_row >= tiles_down {
+        if strip_key.native_row >= source.tiles_down {
             return Err(WsiError::tile_read(
                 req,
                 format!("NDPI strip row {} out of range", strip_key.native_row),
             ));
         }
-        if strip_key.col >= tiles_across {
+        if strip_key.col >= source.tiles_across {
             return Err(WsiError::tile_read(
                 req,
                 format!("NDPI strip column {} out of range", strip_key.col),
@@ -483,20 +444,21 @@ impl TiffPixelReader {
 
         let (segment_start, segment_end) = self
             .ndpi_restart_segment(
-                ifd_id,
-                mcu_starts_tag,
-                tiles_across,
-                strip_offset,
-                strip_byte_count,
+                source.ifd_id,
+                source.tiles_across,
+                source.strip_offset,
+                source.strip_byte_count,
                 strip_key,
             )?
             .map_err(|err| WsiError::tile_read(req, err.to_string()))?;
+        let jpeg_header = source.jpeg_header;
         if jpeg_header.is_empty() {
             return Err(WsiError::tile_read(req, "NDPI JPEG header is empty"));
         }
 
         let segment_len = segment_end.saturating_sub(segment_start);
-        let read_offset = strip_offset
+        let read_offset = source
+            .strip_offset
             .checked_add(segment_start)
             .ok_or_else(|| WsiError::tile_read(req, "NDPI strip offset overflow"))?;
         let segment = self
@@ -519,41 +481,18 @@ impl TiffPixelReader {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_ndpi_strip(
         &self,
         req: &TileRequest,
-        ifd_id: IfdId,
-        jpeg_header: &[u8],
-        mcu_starts_tag: u16,
-        tiles_across: u32,
-        tiles_down: u32,
-        strip_offset: u64,
-        strip_byte_count: u64,
+        source: NdpiJpegSource<'_>,
         strip_key: NdpiStripKey,
-        virtual_tile_width: u32,
-        virtual_tile_height: u32,
-        level_width: u32,
-        level_height: u32,
+        virtual_tile: (u32, u32),
+        level: (u32, u32),
     ) -> Result<Arc<CpuTile>, WsiError> {
         record(Event::NdpiStripDecodes, 1);
-        let payload = self.ndpi_jpeg_tile_payload(
-            req,
-            ifd_id,
-            jpeg_header,
-            mcu_starts_tag,
-            tiles_across,
-            tiles_down,
-            strip_offset,
-            strip_byte_count,
-            strip_key,
-            virtual_tile_width,
-            virtual_tile_height,
-            level_width,
-            level_height,
-        )?;
+        let payload = self.ndpi_jpeg_tile_payload(req, source, strip_key, virtual_tile, level)?;
         let color_transform = self
-            .tiff_jpeg_decode_options_for_data(ifd_id, false, &payload.jpeg, None)
+            .tiff_jpeg_decode_options_for_data(source.ifd_id, false, &payload.jpeg, None)
             .color_transform;
         let decoded = if strip_key.scale_denom == 1 {
             decode_jpeg_rgb_with_size_override(
@@ -561,8 +500,6 @@ impl TiffPixelReader {
                 None,
                 payload.width,
                 payload.height,
-                None,
-                None,
                 color_transform,
             )?
         } else {
@@ -588,44 +525,54 @@ impl TiffPixelReader {
         Ok(Arc::new(decoded))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn get_or_decode_ndpi_strip(
         &self,
         req: &TileRequest,
-        ifd_id: IfdId,
-        jpeg_header: &[u8],
-        mcu_starts_tag: u16,
-        tiles_across: u32,
-        tiles_down: u32,
-        strip_offset: u64,
-        strip_byte_count: u64,
+        source: NdpiJpegSource<'_>,
         strip_key: NdpiStripKey,
-        virtual_tile_width: u32,
-        virtual_tile_height: u32,
-        level_width: u32,
-        level_height: u32,
+        virtual_tile: (u32, u32),
+        level: (u32, u32),
     ) -> Result<Arc<CpuTile>, WsiError> {
         self.ndpi_strip_cache
             .get_or_try_insert_with(strip_key, || {
-                self.decode_ndpi_strip(
-                    req,
-                    ifd_id,
-                    jpeg_header,
-                    mcu_starts_tag,
-                    tiles_across,
-                    tiles_down,
-                    strip_offset,
-                    strip_byte_count,
-                    strip_key,
-                    virtual_tile_width,
-                    virtual_tile_height,
-                    level_width,
-                    level_height,
-                )
-                .map_err(|err| err.to_string())
+                self.decode_ndpi_strip(req, source, strip_key, virtual_tile, level)
+                    .map_err(|err| err.to_string())
             })
             .map_err(|reason| WsiError::tile_read(req, reason))
     }
+}
+
+/// Strip and image coordinates are `u32`, so a larger level saturates instead of
+/// wrapping to a small one.
+pub(super) fn saturating_u32(extent: u64) -> u32 {
+    u32::try_from(extent).unwrap_or(u32::MAX)
+}
+
+/// Clips a display tile to its level, rejecting tiles that start left of or above it.
+/// Both ends of the returned rectangle fit in `u32`.
+pub(super) fn ndpi_display_rect(
+    req: &TileViewRequest,
+    level_dimensions: (u64, u64),
+) -> Result<PixelRect, WsiError> {
+    let region = clipped_display_region(req, level_dimensions)
+        .filter(|region| region.origin_px.0 >= 0 && region.origin_px.1 >= 0)
+        .ok_or_else(|| WsiError::display_tile_read(req, "display tile origin out of bounds"))?;
+    let (width, height) = region.size_px;
+    let bounded_origin = |origin: i64, extent: u32| {
+        u32::try_from(origin)
+            .ok()
+            .filter(|origin| origin.checked_add(extent).is_some())
+    };
+    let (Some(x), Some(y)) = (
+        bounded_origin(region.origin_px.0, width),
+        bounded_origin(region.origin_px.1, height),
+    ) else {
+        return Err(WsiError::display_tile_read(
+            req,
+            "NDPI display tile exceeds u32",
+        ));
+    };
+    Ok(PixelRect::new(x, y, width, height))
 }
 
 pub(super) fn ndpi_restart_segments_align_to_rows(
@@ -650,7 +597,6 @@ pub(super) fn ndpi_restart_segments_align_to_rows(
         .is_multiple_of(restart_interval)
 }
 
-/// Why the MCU-starts table cannot locate a strip's restart segment.
 #[derive(Debug)]
 pub(super) enum NdpiMcuSegmentError {
     IndexOutOfRange {
@@ -691,17 +637,17 @@ impl std::fmt::Display for NdpiMcuSegmentError {
 
 /// Strip-relative byte range of restart segment `idx`.
 fn ndpi_mcu_segment(
-    mcu_starts: &[u64],
+    mcu_starts: &NdpiMcuStarts<'_>,
     idx: usize,
     strip_byte_count: u64,
 ) -> Result<(u64, u64), NdpiMcuSegmentError> {
-    let Some(&start) = mcu_starts.get(idx) else {
+    let Some(start) = mcu_starts.get(idx) else {
         return Err(NdpiMcuSegmentError::IndexOutOfRange {
             idx,
-            len: mcu_starts.len(),
+            len: mcu_starts.low.len(),
         });
     };
-    let next = mcu_starts.get(idx + 1).copied();
+    let next = mcu_starts.get(idx + 1);
     if next.is_some_and(|next| next <= start) {
         return Err(NdpiMcuSegmentError::NotIncreasing { idx });
     }

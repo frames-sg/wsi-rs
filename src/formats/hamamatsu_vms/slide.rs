@@ -43,15 +43,13 @@ impl SlideReader for VmsReader {
 
     fn read_raw_compressed_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
         self.read_raw_jpeg_tile(req).map_err(|error| match error {
-            WsiError::TileRead { .. } | WsiError::Unsupported { .. } => error,
+            WsiError::TileRead { .. }
+            | WsiError::Unsupported { .. }
+            | WsiError::PlaneOutOfRange { .. } => error,
             other => WsiError::tile_read(req, other.to_string()),
         })
     }
 
-    /// Full-resolution tiles are one restart interval each, located as a
-    /// `Prefixed` unit whose prefix is the file header with SOF set to the
-    /// tile size and the restart interval removed. DCT-scaled levels report
-    /// `NotAddressable(SyntheticLevel)`.
     fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
         self.location(req)
     }
@@ -69,7 +67,6 @@ impl SlideReader for VmsReader {
     }
 
     fn associated_encoding(&self, name: &str) -> Result<Option<SourceEncoding>, WsiError> {
-        // VMS associated images are standalone JPEG files.
         let decoded = self
             .dataset()
             .associated_images
@@ -78,8 +75,6 @@ impl SlideReader for VmsReader {
         let (Some(file), Some(decoded)) = (self.slide.associated_files.get(name), decoded) else {
             return Ok(None);
         };
-        // Sized from the identity recorded at open, once the file still
-        // matches it; a replaced file is refused as in read_associated.
         file.identity
             .ensure_matches(&file.path, ASSOCIATED_FILE_CHANGED)?;
         Ok(Some(
@@ -108,7 +103,10 @@ impl SlideReader for VmsReader {
 
 impl VmsReader {
     pub(super) fn resolve_tile(&self, req: &TileRequest) -> Result<ResolvedVmsTile<'_>, WsiError> {
-        let (_, _, level_meta) = self.slide.dataset.level(req.scene, req.series, req.level)?;
+        let (_, level_meta) = self
+            .slide
+            .dataset
+            .level_at_plane(req.scene, req.series, req.level, req.plane)?;
         let level =
             self.slide
                 .levels

@@ -1,6 +1,3 @@
-//! ETS payload reads, codec dispatch, tile locations and sparse background
-//! tiles.
-
 use std::borrow::Cow;
 
 use j2k_core::BackendRequest;
@@ -13,21 +10,12 @@ use crate::core::types::{
     EncodedTilePhotometricInterpretation, EncodedUnit, PixelRect, RawCompressedTile, SampleType,
     StoredFraming, TileLocation,
 };
-use crate::decode::jp2k::{decode_batch_jp2k, Jp2kDecodeJob};
+use crate::decode::jp2k::Jp2kDecodeJob;
 use crate::error::WsiError;
 
 use super::scene::{EtsScene, EtsTile};
 
 impl EtsScene {
-    /// Decodes one stored tile on the CPU.
-    pub(super) fn decode_tile(&self, tile: &EtsTile) -> Result<CpuTile, WsiError> {
-        crate::core::batch::exactly_one(
-            decode_batch_jp2k(&[self.prepare_tile(tile)?]),
-            "Olympus ETS JP2K decode",
-        )?
-    }
-
-    /// A CPU decode job that owns the stored tile's codestream.
     pub(super) fn prepare_tile(&self, tile: &EtsTile) -> Result<Jp2kDecodeJob<'static>, WsiError> {
         Ok(Jp2kDecodeJob {
             data: Cow::Owned(self.read_payload(tile)?),
@@ -35,7 +23,7 @@ impl EtsScene {
         })
     }
 
-    /// Every ETS tile is a full-size RGB codestream; edges are cropped later.
+    /// Every ETS codestream is a full-size tile, including at level edges.
     pub(super) fn jp2k_job<'a>(
         &self,
         payload: &'a [u8],
@@ -79,9 +67,7 @@ impl EtsScene {
             .build()?)
     }
 
-    /// Where a stored tile's codestream is, from the ETS tile table. Every
-    /// codestream is a full-size RGB or grayscale tile; `width` x `height`
-    /// is the part of it inside the level.
+    /// `width` x `height` is the part of the stored tile inside the level.
     pub(super) fn tile_location(
         &self,
         tile: &EtsTile,
@@ -110,8 +96,7 @@ impl EtsScene {
         TileLocation::stored_unit(width, height, unit)
     }
 
-    /// Bits, samples and color of the stored codestreams, for the sample
-    /// formats J2K passthrough describes.
+    /// Bits allocated, samples per pixel and photometric interpretation.
     fn stored_sample_format(
         &self,
     ) -> Result<(u16, u16, EncodedTilePhotometricInterpretation), WsiError> {
@@ -142,29 +127,19 @@ impl EtsScene {
             "Olympus background tile",
         )
         .map_err(WsiError::DisplayConversion)?;
-        let pixel_count = checked_product_to_usize(
-            &[u64::from(width), u64::from(height)],
-            MAX_DECODED_IMAGE_BYTES.min(self.decoded_output_limit),
-            "Olympus background pixel count",
-        )
-        .map_err(WsiError::DisplayConversion)?;
-        let mut bytes = Vec::with_capacity(byte_len);
         let rgb = if self.samples_per_pixel >= 3 && self.background.len() >= 3 {
             [self.background[0], self.background[1], self.background[2]]
         } else {
             let gray = self.background.first().copied().unwrap_or(0);
             [gray, gray, gray]
         };
-        for _ in 0..pixel_count {
-            bytes.extend_from_slice(&rgb);
-        }
         CpuTile::new(
             width,
             height,
             3,
             ColorSpace::Rgb,
             CpuTileLayout::Interleaved,
-            CpuTileData::u8(bytes),
+            CpuTileData::u8(rgb.repeat(byte_len / 3)),
         )
     }
 }

@@ -1,7 +1,5 @@
-//! Header facts of stacked lossless-crop sources that are matched before any
-//! part is entropy-decoded, and the source markers a stacked crop carries
-//! over. j2k-jpeg walks the marker segments and parses the frame header; it
-//! does not report JFIF/Adobe signalling, which is read here.
+//! Header facts and color markers of stacked lossless-crop sources. JFIF/Adobe
+//! signalling is read here because j2k-jpeg does not report it.
 
 use j2k_jpeg::{
     is_sof_marker, iter_segments, parse_sof_info, JpegError, JpegSegment, JpegSofInfo,
@@ -11,7 +9,6 @@ use j2k_jpeg::{
 use super::{check_blocks_per_mcu, CropFailure};
 use crate::error::WsiError;
 
-/// Whether a segment is JFIF APP0 or Adobe APP14 color signalling.
 fn is_color_app_segment(segment: &JpegSegment<'_>) -> bool {
     match segment.marker {
         0xE0 => segment.payload.starts_with(b"JFIF\0"),
@@ -20,17 +17,15 @@ fn is_color_app_segment(segment: &JpegSegment<'_>) -> bool {
     }
 }
 
-/// Source markers that decide how decoders interpret the components.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ColorSignalling {
     pub(super) jfif: bool,
     pub(super) adobe_transform: Option<u8>,
 }
 
-/// The parts of one standalone JPEG header a stacked crop matches on.
 #[derive(Debug, Clone)]
 pub(super) struct SourceFrame {
-    /// The frame header before the first scan, as j2k-jpeg parses it.
+    /// The frame header, with a lone component's sampling normalized to 1x1.
     pub(super) sof: JpegSofInfo,
     pub(super) color: ColorSignalling,
 }
@@ -60,10 +55,8 @@ impl SourceFrame {
         let mut sof = sof.ok_or_else(|| {
             WsiError::Jpeg("lossless JPEG crop input has no frame before its first scan".into())
         })?;
-        // `parse_sof_info` reports the factors as declared, but j2k-jpeg
-        // decodes and extracts a lone component on the one-block MCU grid
-        // whatever they are (see `jpeg_mcu_dimensions`). The stack's MCU
-        // geometry, block counts and part matching follow that grid.
+        // `parse_sof_info` reports declared factors, but j2k-jpeg extracts a lone
+        // component on a one-block MCU grid (see `jpeg_mcu_dimensions`).
         if sof.component_ids.len() == 1 {
             sof.sampling = SamplingFactors::from_components(&[(1, 1)])
                 .map_err(|err| WsiError::Jpeg(err.to_string()))?;
@@ -83,8 +76,7 @@ impl SourceFrame {
         Ok(Self { sof, color })
     }
 
-    /// Copies of `data`'s complete JFIF APP0 and Adobe APP14 segments, in
-    /// source order, for the crop to carry over.
+    /// Complete JFIF APP0 and Adobe APP14 segments in source order.
     pub(super) fn color_app_segments(data: &[u8]) -> Result<Vec<u8>, WsiError> {
         let mut segments = Vec::new();
         for segment in iter_segments(data) {
@@ -108,7 +100,6 @@ impl SourceFrame {
         u32::from(self.sof.dimensions.1)
     }
 
-    /// MCU width and height in pixels.
     pub(super) fn mcu_dimensions(&self) -> (u32, u32) {
         let sampling = &self.sof.sampling;
         (u32::from(sampling.max_h) * 8, u32::from(sampling.max_v) * 8)

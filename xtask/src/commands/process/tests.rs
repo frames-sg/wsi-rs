@@ -31,6 +31,34 @@ fn clean_worktree_check_distinguishes_clean_dirty_and_non_repository_paths() {
 }
 
 #[test]
+fn tree_state_checks_report_untracked_files_hidden_by_git_config() {
+    let repository = tempfile::tempdir().unwrap();
+    git_in(repository.path(), &["init", "--quiet"]).unwrap();
+    // An explicit file keeps an inherited GIT_DIR from redirecting this write.
+    let config = repository.path().join(".git").join("config");
+    git_in(
+        repository.path(),
+        &[
+            "config",
+            "--file",
+            config.to_str().unwrap(),
+            "status.showUntrackedFiles",
+            "no",
+        ],
+    )
+    .unwrap();
+    fs::write(repository.path().join("untracked.txt"), "dirty").unwrap();
+    assert_eq!(
+        git_in(repository.path(), &["status", "--porcelain"]),
+        Ok(String::new())
+    );
+
+    let error = ensure_clean_worktree_at(repository.path()).unwrap_err();
+    assert!(error.contains("untracked.txt"), "{error}");
+    assert_eq!(git_dirty_in(repository.path()), Ok(true));
+}
+
+#[test]
 fn program_execution_reports_success_exit_failure_and_spawn_failure() {
     let cargo = cargo();
 

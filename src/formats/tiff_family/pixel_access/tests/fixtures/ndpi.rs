@@ -1,3 +1,4 @@
+use super::super::super::ndpi_core::NdpiJpegSource;
 use super::super::*;
 use super::layout::*;
 use super::tiff::*;
@@ -31,7 +32,6 @@ pub(in super::super) fn build_test_ndpi_reader_for_strip_cache(
             TileSource::NdpiJpeg {
                 ifd_id,
                 jpeg_header,
-                mcu_starts_tag: 65426,
                 tiles_across,
                 tiles_down,
                 restart_interval: 8,
@@ -185,9 +185,7 @@ pub(in super::super) enum TestMcuStartsMode {
     Relative,
     FileAbsolute,
     InvalidFileAbsolute,
-    /// Relative starts with the last strip's entry missing.
     Truncated,
-    /// Relative starts where strip 1 repeats strip 0's start.
     NotIncreasing,
 }
 
@@ -197,29 +195,13 @@ pub(in super::super) fn build_ndpi_scan_data_tiff_from_blobs(
     colors: &[[u8; 3]],
     zero_sof_dimensions: bool,
 ) -> (NamedTempFile, Vec<u8>, u64) {
-    build_ndpi_scan_data_tiff_from_blobs_with_mcu_mode(
-        width,
-        height,
-        colors,
-        zero_sof_dimensions,
-        TestMcuStartsMode::Relative,
-    )
-}
-
-pub(in super::super) fn build_ndpi_scan_data_tiff_from_blobs_with_mcu_mode(
-    width: u32,
-    height: u32,
-    colors: &[[u8; 3]],
-    zero_sof_dimensions: bool,
-    mcu_mode: TestMcuStartsMode,
-) -> (NamedTempFile, Vec<u8>, u64) {
     let (file, jpeg_header, strip_byte_count, _) =
         build_ndpi_scan_data_tiff_from_blobs_with_mcu_mode_and_offset(
             width,
             height,
             colors,
             zero_sof_dimensions,
-            mcu_mode,
+            TestMcuStartsMode::Relative,
         );
     (file, jpeg_header, strip_byte_count)
 }
@@ -308,40 +290,37 @@ pub(in super::super) fn build_ndpi_scan_data_tiff_from_blobs_with_mcu_mode_and_o
     )
 }
 
-// ── TiffPixelReader tests ─────────────────────────────────────
-
-/// The error of `req`'s restart-interval passthrough alone, before raw reads
-/// fall back to cropping the level JPEG.
-pub(in super::super) fn ndpi_restart_raw_error(
-    reader: &TiffPixelReader,
-    req: &TileRequest,
-) -> WsiError {
+pub(in super::super) fn ndpi_jpeg_source(source: &TileSource) -> NdpiJpegSource<'_> {
     let TileSource::NdpiJpeg {
         ifd_id,
         jpeg_header,
-        mcu_starts_tag,
         tiles_across,
         tiles_down,
         restart_interval,
         strip_offset,
         strip_byte_count,
-    } = reader.tile_source_for(req).unwrap()
+    } = source
     else {
-        panic!("{req:?} is not an NDPI restart-interval tile");
+        panic!("{source:?} is not an NDPI restart-interval level");
     };
-    reader
-        .read_ndpi_raw_jpeg_tile(
-            req,
-            *ifd_id,
-            jpeg_header,
-            *mcu_starts_tag,
-            *tiles_across,
-            *tiles_down,
-            *restart_interval,
-            *strip_offset,
-            *strip_byte_count,
-        )
-        .unwrap_err()
+    NdpiJpegSource {
+        ifd_id: *ifd_id,
+        jpeg_header,
+        tiles_across: *tiles_across,
+        tiles_down: *tiles_down,
+        restart_interval: *restart_interval,
+        strip_offset: *strip_offset,
+        strip_byte_count: *strip_byte_count,
+    }
+}
+
+/// Bypasses the raw-read fallback that crops the level JPEG.
+pub(in super::super) fn ndpi_restart_raw_error(
+    reader: &TiffPixelReader,
+    req: &TileRequest,
+) -> WsiError {
+    let source = ndpi_jpeg_source(reader.tile_source_for(req).unwrap());
+    reader.read_ndpi_raw_jpeg_tile(req, source).unwrap_err()
 }
 
 /// Decodes a raw NDPI JPEG tile as the TIFF reader decodes photometric 6.
@@ -351,8 +330,6 @@ pub(in super::super) fn decode_raw_ndpi_tile(raw: &RawCompressedTile) -> Vec<u8>
         None,
         raw.width(),
         raw.height(),
-        None,
-        None,
         tiff_jpeg_color_transform(6, 3, jpeg_bitstream_color_hint(raw.data(), None)),
     )
     .unwrap()

@@ -1,14 +1,13 @@
-//! Parity-corpus manifest loader.
-
 use std::path::{Path, PathBuf};
 
 #[allow(unused_imports)]
 pub(crate) use wsi_rs_test_support::corpus::{
-    alias_selected, apply_alias_filter, corpus_cache_dir, format_default_extension,
-    local_testdata_candidates, parse_aliases, parse_manifest, selected_aliases, CorpusEntry,
-    CorpusManifest,
+    alias_selected, apply_alias_filter, corpus_cache_dir, local_testdata_candidates, public_entry,
+    selected_aliases, CorpusEntry, CorpusManifest,
 };
-use wsi_rs_test_support::corpus::{load_manifest, resolve_entry_path as resolve_shared_entry};
+use wsi_rs_test_support::corpus::{
+    load_manifest, public_manifest_path, resolve_entry_path as resolve_shared_entry,
+};
 
 pub(crate) fn load_public() -> Result<CorpusManifest, String> {
     let mut manifest = load_public_unfiltered()?;
@@ -28,16 +27,11 @@ pub(crate) fn load_private() -> Result<Option<CorpusManifest>, String> {
 }
 
 pub(crate) fn resolve_entry_path(entry: &CorpusEntry) -> PathBuf {
-    resolve_shared_entry(entry, workspace_root()).unwrap_or_else(|| {
-        wsi_rs_test_support::corpus::cache_candidates(entry)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| corpus_cache_dir().join(&entry.alias))
-    })
+    resolve_shared_entry(entry, workspace_root())
+        .unwrap_or_else(|| corpus_cache_dir().join(&entry.alias))
 }
 
-/// The entry's slide, or `None` after recording it as missing in `failures`:
-/// corpus tests require every selected slide.
+/// Corpus tests require every selected slide, so a missing one is a failure.
 pub(crate) fn resolve_present(entry: &CorpusEntry, failures: &mut Vec<String>) -> Option<PathBuf> {
     let path = resolve_entry_path(entry);
     if path.is_file() {
@@ -51,18 +45,16 @@ pub(crate) fn resolve_present(entry: &CorpusEntry, failures: &mut Vec<String>) -
     None
 }
 
+/// Returns `None` for an absent slide, or panics if a manifest cannot be loaded.
 pub(crate) fn find_slide_by_alias(alias: &str) -> Option<PathBuf> {
-    load_public()
-        .into_iter()
-        .chain(load_private().ok().flatten())
+    let public = load_public().expect("load the public corpus manifest");
+    let private = load_private().expect("load the private corpus manifest");
+    std::iter::once(public)
+        .chain(private)
         .flat_map(|manifest| manifest.slides)
         .find(|entry| entry.alias == alias)
         .map(|entry| resolve_entry_path(&entry))
         .filter(|path| path.is_file())
-}
-
-pub(crate) fn public_manifest_path() -> PathBuf {
-    workspace_root().join("tests/fixtures/parity_corpus.public.toml")
 }
 
 fn private_manifest_path() -> PathBuf {

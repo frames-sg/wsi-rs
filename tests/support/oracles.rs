@@ -1,8 +1,6 @@
-//! J2k, reference, and OpenSlide oracle helpers.
-
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use jpeg_decoder::{Decoder as ReferenceJpegDecoder, PixelFormat as ReferenceJpegPixelFormat};
@@ -18,13 +16,10 @@ pub(crate) struct TileBuffer {
 }
 
 pub(crate) trait Oracle {
-    fn name(&self) -> &'static str;
     fn open(&self, slide_path: &Path) -> Result<OpenedSlide, String>;
 }
 
 pub(crate) struct OpenedSlide {
-    pub path: PathBuf,
-    pub oracle_name: &'static str,
     pub level_count: u32,
     pub level_dimensions: Vec<(u64, u64)>,
     pub tile_sizes: Vec<Option<(u32, u32)>>,
@@ -103,39 +98,27 @@ pub(crate) fn is_reference_oracle_unsupported(err: &str) -> bool {
 pub(crate) struct J2kOracle;
 
 impl Oracle for J2kOracle {
-    fn name(&self) -> &'static str {
-        "j2k"
-    }
-
     fn open(&self, slide_path: &Path) -> Result<OpenedSlide, String> {
-        open_via_wsi_rs(slide_path, "j2k", false)
+        open_via_wsi_rs(slide_path, false)
     }
 }
 
 pub(crate) struct ReferenceOracle;
 
 impl Oracle for ReferenceOracle {
-    fn name(&self) -> &'static str {
-        "reference"
-    }
-
     fn open(&self, slide_path: &Path) -> Result<OpenedSlide, String> {
-        open_via_wsi_rs(slide_path, "reference", true)
+        open_via_wsi_rs(slide_path, true)
     }
 }
 
-fn open_via_wsi_rs(
-    slide_path: &Path,
-    name: &'static str,
-    use_reference_jpeg: bool,
-) -> Result<OpenedSlide, String> {
+fn open_via_wsi_rs(slide_path: &Path, use_reference_jpeg: bool) -> Result<OpenedSlide, String> {
     let registry = FormatRegistry::builtin();
     let handle = Slide::open_with_cache_bytes(slide_path, &registry, 64 * 1024 * 1024)
         .map_err(|e| format!("wsi_rs::open_with({}): {e}", slide_path.display()))?;
     let levels = &handle.dataset().scenes[0].series[0].levels;
     let level_count = levels.len() as u32;
     let level_dimensions: Vec<(u64, u64)> = levels.iter().map(|level| level.dimensions).collect();
-    let tile_sizes = levels
+    let tile_sizes: Vec<Option<(u32, u32)>> = levels
         .iter()
         .map(|level| match &level.tile_layout {
             TileLayout::Regular {
@@ -148,7 +131,6 @@ fn open_via_wsi_rs(
                 virtual_tile_height,
                 ..
             } => Some((*virtual_tile_width, *virtual_tile_height)),
-            TileLayout::Irregular { .. } => None,
             _ => None,
         })
         .collect();
@@ -157,43 +139,19 @@ fn open_via_wsi_rs(
         .enumerate()
         .map(|(level, meta)| sparse_layout_probe(level as u32, &meta.tile_layout))
         .collect();
-    let path_owned = slide_path.to_path_buf();
-    let reader_path = path_owned.clone();
-    let region_path = path_owned.clone();
+    let reader_path = slide_path.to_path_buf();
+    let region_path = slide_path.to_path_buf();
     let reader_level_dimensions = level_dimensions.clone();
+    let reader_tile_sizes = tile_sizes.clone();
     let handle = Arc::new(handle);
 
     let reader_handle = Arc::clone(&handle);
     let reader: OracleReader = Box::new(move |level, x, y, width, height| {
-        let level_meta = reader_handle
-            .dataset()
-            .scenes
-            .first()
-            .and_then(|scene| scene.series.first())
-            .and_then(|series| series.levels.get(level as usize))
-            .ok_or_else(|| format!("oracle: level {level} out of range"))?;
-        let (tile_width, tile_height) = match &level_meta.tile_layout {
-            TileLayout::Regular {
-                tile_width,
-                tile_height,
-                ..
-            } => (*tile_width, *tile_height),
-            TileLayout::WholeLevel {
-                virtual_tile_width,
-                virtual_tile_height,
-                ..
-            } => (*virtual_tile_width, *virtual_tile_height),
-            TileLayout::Irregular { .. } => {
-                return Err(format!(
-                    "oracle: irregular tile layout at level {level} not supported"
-                ));
-            }
-            _ => {
-                return Err(format!(
-                    "oracle: future tile layout at level {level} not supported"
-                ));
-            }
-        };
+        let (tile_width, tile_height) = reader_tile_sizes
+            .get(level as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("oracle: level {level} is missing or has no tile grid"))?;
         if width != tile_width || height != tile_height {
             return Err(format!(
                 "oracle: read size ({width}x{height}) must match tile size ({tile_width}x{tile_height})"
@@ -252,8 +210,6 @@ fn open_via_wsi_rs(
     });
 
     Ok(OpenedSlide {
-        path: path_owned,
-        oracle_name: name,
         level_count,
         level_dimensions,
         tile_sizes,
@@ -920,28 +876,11 @@ pub(crate) fn comparable_openslide_level_dimensions(
         .collect()
 }
 
+/// Whether wsi-rs levels of this vendor cover OpenSlide's tissue bounds rather
+/// than its full canvas.
 #[cfg(feature = "parity-openslide")]
-pub(crate) fn openslide_level_dimensions_match(
-    wsi_rs_dimensions: (u64, u64),
-    openslide_dimensions: (u64, u64),
-    openslide_level_dimensions: &[(u64, u64)],
-    bounds: Option<super::openslide_shim::OpenSlideBounds>,
-) -> bool {
-    if wsi_rs_dimensions == openslide_dimensions {
-        return true;
-    }
-    let comparable = comparable_openslide_level_dimensions(openslide_level_dimensions, bounds);
-    comparable
-        .iter()
-        .any(|&dims| dimensions_within_one_pixel(wsi_rs_dimensions, dims))
-}
-
-#[cfg(feature = "parity-openslide")]
-pub(crate) fn openslide_comparison_bounds(
-    vendor: Option<&str>,
-    bounds: Option<super::openslide_shim::OpenSlideBounds>,
-) -> Option<super::openslide_shim::OpenSlideBounds> {
-    matches!(vendor, Some("leica")).then_some(bounds).flatten()
+pub(crate) fn openslide_compares_bounds_canvas(vendor: Option<&str>) -> bool {
+    vendor == Some("leica")
 }
 
 #[cfg(feature = "parity-openslide")]
@@ -981,53 +920,43 @@ pub(crate) fn dimensions_within_one_pixel(a: (u64, u64), b: (u64, u64)) -> bool 
 
 #[cfg(feature = "parity-openslide")]
 impl Oracle for OpenSlideOracle {
-    fn name(&self) -> &'static str {
-        "openslide"
-    }
-
     fn open(&self, slide_path: &Path) -> Result<OpenedSlide, String> {
         let osr = self.lib.open(slide_path)?;
-        let level_count = osr.level_count();
-        let raw_level_dimensions = (0..level_count)
-            .map(|level| osr.level_dimensions(level))
+        let raw_level_dimensions = osr
+            .levels()?
+            .into_iter()
+            .map(|level| (level.width, level.height))
             .collect::<Vec<_>>();
+        let level_count = raw_level_dimensions.len();
         let vendor = osr.property("openslide.vendor");
-        let bounds = openslide_comparison_bounds(vendor.as_deref(), osr.bounds());
+        let bounds = if openslide_compares_bounds_canvas(vendor.as_deref()) {
+            osr.level0_bounds()?
+        } else {
+            None
+        };
         let level_dimensions = comparable_openslide_level_dimensions(&raw_level_dimensions, bounds);
         let osr = Arc::new(osr);
-        let reader_osr = Arc::clone(&osr);
-        let reader_level_dimensions = raw_level_dimensions.clone();
-        let reader: OracleReader = Box::new(move |level, x, y, width, height| {
-            let (world_x, world_y) =
-                openslide_world_origin_for_probe(&reader_level_dimensions, bounds, level, x, y);
-            let pixels_rgba = reader_osr.read_region(world_x, world_y, level, width, height)?;
-            Ok(TileBuffer {
-                pixels_rgba,
-                width,
-                height,
+        let new_reader = || -> OracleReader {
+            let osr = Arc::clone(&osr);
+            let raw_level_dimensions = raw_level_dimensions.clone();
+            Box::new(move |level, x, y, width, height| {
+                let (world_x, world_y) =
+                    openslide_world_origin_for_probe(&raw_level_dimensions, bounds, level, x, y);
+                let pixels_rgba = osr.read_region(world_x, world_y, level, width, height)?;
+                Ok(TileBuffer {
+                    pixels_rgba,
+                    width,
+                    height,
+                })
             })
-        });
-        let region_osr = Arc::clone(&osr);
-        let region_level_dimensions = raw_level_dimensions;
-        let region_reader: OracleReader = Box::new(move |level, x, y, width, height| {
-            let (world_x, world_y) =
-                openslide_world_origin_for_probe(&region_level_dimensions, bounds, level, x, y);
-            let pixels_rgba = region_osr.read_region(world_x, world_y, level, width, height)?;
-            Ok(TileBuffer {
-                pixels_rgba,
-                width,
-                height,
-            })
-        });
+        };
         Ok(OpenedSlide {
-            path: slide_path.to_path_buf(),
-            oracle_name: "openslide",
-            level_count,
+            level_count: level_count as u32,
             level_dimensions,
-            tile_sizes: vec![None; level_count as usize],
-            probe_regions: vec![None; level_count as usize],
-            reader,
-            region_reader,
+            tile_sizes: vec![None; level_count],
+            probe_regions: vec![None; level_count],
+            reader: new_reader(),
+            region_reader: new_reader(),
         })
     }
 }

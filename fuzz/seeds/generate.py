@@ -151,7 +151,7 @@ def classic_tiled_rgb(
 
 
 def selector(index: int, payload: bytes) -> bytes:
-    # open_wsi_bytes maps selector modulo 13 onto its extension table.
+    # open_wsi_bytes maps this byte onto WSI_FUZZ_EXTENSIONS, modulo the table's length.
     assert 0 <= index < 14
     return bytes([index]) + payload
 
@@ -365,7 +365,6 @@ def main() -> None:
         "IMAGE_FORMAT=JPEG\nOVERLAP_X=0\nOVERLAP_Y=0\n"
     ).encode("ascii")
 
-    # Dedicated backend targets.
     write("open_jp2k_codestream_bytes", "rgb_nomct.j2k", jp2k)
     write("open_dicom_bytes", "native_rgb_wsi.dcm", dicom)
     write("open_svcache_bytes", "schema4-empty.svcache", svcache())
@@ -378,7 +377,6 @@ def main() -> None:
     (ROOT / "tests/fixtures/jxr/rgb.czi").write_bytes(czi)
     write("open_wsi_bytes", "czi-jpegxr.czi", selector(13, czi))
 
-    # TIFF interpreter and extension routing through open_wsi_bytes.
     write("open_wsi_bytes", "generic-partial-edge.tif", selector(4, partial_edge))
     write("open_wsi_bytes", "aperio.svs", selector(0, aperio))
     write("open_wsi_bytes", "argos.avs", selector(1, argos))
@@ -395,7 +393,6 @@ def main() -> None:
     write("open_wsi_bytes", "dicom-route.dcm", selector(11, dicom))
     write("open_wsi_bytes", "zvi-route.zvi", selector(12, zvi))
 
-    # Shared XML parser seeds include both newly added and exploit-class XML.
     write(
         "parse_xml_bytes",
         "argos-metadata.xml",

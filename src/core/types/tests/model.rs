@@ -30,8 +30,6 @@ fn minimal_dataset_for_tests() -> Dataset {
     }
 }
 
-// --- AxesShape ---
-
 #[test]
 fn axes_shape_default_is_2d() {
     let axes = AxesShape::default();
@@ -322,8 +320,6 @@ fn source_icc_profiles_for_series_filters_matching_profiles() {
     assert_eq!(profiles, vec![matching_scene_series, matching_channel]);
 }
 
-// --- Level::regular_tile ---
-
 #[test]
 fn regular_tile_clips_edge_tiles_and_rejects_tiles_outside_the_grid() {
     let level = Level::new(
@@ -345,8 +341,6 @@ fn regular_tile_clips_edge_tiles_and_rejects_tiles_outside_the_grid() {
             y: 128,
             width: 50,
             height: 2,
-            tile_width: 100,
-            tile_height: 64,
         })
     );
     for (col, row) in [(-1, 0), (0, -1), (3, 0), (0, 3)] {
@@ -433,13 +427,9 @@ fn native_display_tile_matches_only_one_native_tile_of_a_regular_grid() {
     );
 }
 
-// --- SampleType ---
-
 #[test]
 fn sample_type_byte_size() {
     assert_eq!(SampleType::Uint8.byte_size(), 1);
     assert_eq!(SampleType::Uint16.byte_size(), 2);
     assert_eq!(SampleType::Float32.byte_size(), 4);
 }
-
-// --- CpuTile display conversion ---

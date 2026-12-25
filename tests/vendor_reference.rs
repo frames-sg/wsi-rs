@@ -1,5 +1,3 @@
-//! Native-pixel comparisons against separately decoded public vendor samples.
-
 mod support;
 
 use std::{collections::BTreeSet, path::PathBuf};

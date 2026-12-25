@@ -64,10 +64,6 @@ impl SlideReader for GrayscaleSource {
             data: CpuTileData::u16(vec![7u16; 128 * 128]),
         })
     }
-
-    fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-        Err(WsiError::AssociatedImageNotFound(name.into()))
-    }
 }
 
 struct GridReader {
@@ -76,43 +72,19 @@ struct GridReader {
 
 impl GridReader {
     fn new() -> Self {
-        let level = Level {
-            dimensions: (8, 8),
-            downsample: 1.0,
-            tile_layout: TileLayout::Regular {
-                tile_width: 2,
-                tile_height: 2,
-                tiles_across: 4,
-                tiles_down: 4,
-            },
-        };
         Self {
-            ds: Dataset {
-                id: DatasetId::new(99),
-                scenes: vec![Scene {
-                    id: "scene".into(),
-                    name: None,
-                    series: vec![Series {
-                        id: "series".into(),
-                        axes: AxesShape::default(),
-                        levels: vec![level],
-                        sample_type: SampleType::Uint8,
-                        channels: vec![
-                            ChannelInfo {
-                                name: None,
-                                color: None,
-                                excitation_nm: None,
-                                emission_nm: None,
-                            };
-                            3
-                        ],
-                    }],
-                }],
-                associated_images: HashMap::new(),
-                properties: Properties::new(),
-                icc_profiles: HashMap::new(),
-                source_icc_profiles: Vec::new(),
-            },
+            ds: regular_rgb_dataset_for_test(
+                DatasetId::new(99),
+                "scene",
+                "series",
+                RegularLevelForTest {
+                    dimensions: (8, 8),
+                    tile_width: 2,
+                    tile_height: 2,
+                    tiles_across: 4,
+                    tiles_down: 4,
+                },
+            ),
         }
     }
 }
@@ -138,10 +110,6 @@ impl SlideReader for GridReader {
 
     fn read_tile_cpu(&self, _req: &TileRequest) -> Result<CpuTile, WsiError> {
         unimplemented!("GridReader tests exercise batch-primary read_region")
-    }
-
-    fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-        Err(WsiError::AssociatedImageNotFound(name.into()))
     }
 }
 
@@ -207,12 +175,10 @@ fn read_region_single_tile() {
     assert_eq!(buf.channels, 3);
     assert_eq!(buf.color_space, ColorSpace::Rgb);
 
-    // All pixels should be red (tile 0,0)
     let data = buf.data.as_u8().unwrap();
-    assert_eq!(data[0], 255); // R
-    assert_eq!(data[1], 0); // G
-    assert_eq!(data[2], 0); // B
-                            // Check last pixel too
+    assert_eq!(data[0], 255);
+    assert_eq!(data[1], 0);
+    assert_eq!(data[2], 0);
     let last = (100 * 100 - 1) * 3;
     assert_eq!(data[last], 255);
     assert_eq!(data[last + 1], 0);
@@ -225,7 +191,6 @@ fn read_region_multi_tile_compositing() {
     let cache = Arc::new(TileCache::new(64 * 1024 * 1024));
     let handle = Slide::from_source(source, cache);
 
-    // Request spanning all four tiles: full 512x512
     let req = region_request(0, 0, 0, PlaneSelection::default(), 0, 0, 512, 512);
     let buf = handle.read_region(&req).unwrap();
     assert_eq!(buf.width, 512);
@@ -233,18 +198,14 @@ fn read_region_multi_tile_compositing() {
 
     let data = buf.data.as_u8().unwrap();
 
-    // Top-left pixel (0,0) -> tile (0,0) -> red
     assert_eq!(&data[0..3], &[255, 0, 0]);
 
-    // Top-right pixel (511,0) -> tile (1,0) -> green
     let idx = 511 * 3;
     assert_eq!(&data[idx..idx + 3], &[0, 255, 0]);
 
-    // Bottom-left pixel (0,511) -> tile (0,1) -> blue
     let idx = (511 * 512) * 3;
     assert_eq!(&data[idx..idx + 3], &[0, 0, 255]);
 
-    // Bottom-right pixel (511,511) -> tile (1,1) -> white
     let idx = (511 * 512 + 511) * 3;
     assert_eq!(&data[idx..idx + 3], &[255, 255, 255]);
 }
@@ -255,14 +216,11 @@ fn read_region_cross_tile_boundary() {
     let cache = Arc::new(TileCache::new(64 * 1024 * 1024));
     let handle = Slide::from_source(source, cache);
 
-    // 2x2 region crossing the tile boundary at x=256
     let req = region_request(0, 0, 0, PlaneSelection::default(), 255, 0, 2, 1);
     let buf = handle.read_region(&req).unwrap();
     let data = buf.data.as_u8().unwrap();
 
-    // Pixel at x=255 -> tile (0,0) -> red
     assert_eq!(&data[0..3], &[255, 0, 0]);
-    // Pixel at x=256 -> tile (1,0) -> green
     assert_eq!(&data[3..6], &[0, 255, 0]);
 }
 
@@ -365,12 +323,10 @@ fn read_region_no_tiles_hit_returns_zeros() {
     let cache = Arc::new(TileCache::new(1024));
     let handle = Slide::from_source(source, cache);
 
-    // Region entirely outside the level (level is 512x512)
     let req = region_request(0, 0, 0, PlaneSelection::default(), 10000, 10000, 10, 10);
     let buf = handle.read_region(&req).unwrap();
     assert_eq!(buf.width, 10);
     assert_eq!(buf.height, 10);
-    // All zeros
     let data = buf.data.as_u8().unwrap();
     assert!(data.iter().all(|&b| b == 0));
 }
@@ -427,10 +383,6 @@ impl SlideReader for FailingTileSource {
             reason: "synthetic decode failure".into(),
         })
     }
-
-    fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-        Err(WsiError::AssociatedImageNotFound(name.into()))
-    }
 }
 
 #[test]
@@ -459,7 +411,6 @@ fn read_region_rgba_produces_correct_image() {
     assert_eq!(img.width(), 256);
     assert_eq!(img.height(), 256);
 
-    // All pixels should be red with full alpha (tile 0,0)
     let pixel = img.get_pixel(0, 0);
     assert_eq!(pixel.0, [255, 0, 0, 255]);
 
@@ -478,12 +429,8 @@ fn read_region_rgba_multi_tile() {
     assert_eq!(img.width(), 512);
     assert_eq!(img.height(), 512);
 
-    // Top-left -> red
     assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
-    // Top-right -> green
     assert_eq!(img.get_pixel(511, 0).0, [0, 255, 0, 255]);
-    // Bottom-left -> blue
     assert_eq!(img.get_pixel(0, 511).0, [0, 0, 255, 255]);
-    // Bottom-right -> white
     assert_eq!(img.get_pixel(511, 511).0, [255, 255, 255, 255]);
 }

@@ -32,6 +32,50 @@ pub(super) fn build_test_ndpi_restart_reader(zero_sof_dimensions: bool) -> TiffP
     TiffPixelReader::new(container, layout)
 }
 
+/// The restart fixture's level, served only by its whole JPEG. Also returns the JPEG
+/// header and strip byte count.
+pub(super) fn full_decode_reader(zero_sof_dimensions: bool) -> (TiffPixelReader, Vec<u8>, u64) {
+    full_decode_reader_with_limits(zero_sof_dimensions, crate::SlideLimits::default())
+}
+
+pub(super) fn full_decode_reader_with_limits(
+    zero_sof_dimensions: bool,
+    limits: crate::SlideLimits,
+) -> (TiffPixelReader, Vec<u8>, u64) {
+    let (file, jpeg_header, strip_byte_count) = build_ndpi_scan_data_tiff_from_blobs(
+        128,
+        16,
+        &TEST_NDPI_RESTART_COLORS,
+        zero_sof_dimensions,
+    );
+    let container = Arc::new(
+        TiffContainer::open_with_budget(
+            file.path(),
+            crate::core::registry::OpenBudget::new(limits),
+        )
+        .unwrap(),
+    );
+    let ifd_id = container.top_ifds()[0];
+    let layout = single_series_layout(
+        DatasetId::new(13),
+        vec![whole_level((128, 16), 1.0, (64, 8))],
+        HashMap::from([(
+            tile_source_key(0),
+            TileSource::NdpiFullDecode {
+                ifd_id,
+                jpeg_header: jpeg_header.clone(),
+                strip_offset: 8,
+                strip_byte_count,
+            },
+        )]),
+    );
+    (
+        TiffPixelReader::new(container, layout),
+        jpeg_header,
+        strip_byte_count,
+    )
+}
+
 pub(super) fn read_test_ndpi_level0_tile(reader: &TiffPixelReader, col: i64, row: i64) -> CpuTile {
     reader
         .read_tile_cpu(&TileRequest {
@@ -76,7 +120,6 @@ pub(super) fn build_test_ndpi_layout_from_header_with_restart_interval(
             TileSource::NdpiJpeg {
                 ifd_id: spec.ifd_id,
                 jpeg_header: spec.jpeg_header,
-                mcu_starts_tag: 65426,
                 tiles_across,
                 tiles_down,
                 restart_interval,

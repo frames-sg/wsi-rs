@@ -7,9 +7,8 @@ Regenerate them with
 uv run --with pydicom==3.0.2 scripts/prepare-dicom-12bit-fixtures.py
 ```
 
-The script requires `cjpeg` and `djpeg` from libjpeg-turbo 3.x; the committed files were made with
-libjpeg-turbo 3.1.4.1. Pixels are synthetic and deterministic, and the metadata contains no patient
-or specimen data.
+The script requires `cjpeg` and `djpeg` from libjpeg-turbo 3.x. The committed files were made with
+3.1.4.1. Pixels are deterministic, and the metadata contains no patient or specimen data.
 
 Each fixture is a 40x28 `TILED_FULL` matrix of six 16x16 frames (3x2 tiles), so the right and bottom
 tiles are partial. The DICOM attributes are BitsAllocated 16, BitsStored 12, HighBit 11 and
@@ -22,8 +21,6 @@ PixelRepresentation 0.
 | `ybr422-extended`    | JPEG Extended (1.2.840.10008.1.2.4.51)         | YBR_FULL_422 | `cjpeg -precision 12 -quality 92 -sample 2x1,1x1,1x1`              |
 | `ybr422-progressive` | JPEG Full Progression (1.2.840.10008.1.2.4.55) | YBR_FULL_422 | `cjpeg -precision 12 -quality 92 -sample 2x1,1x1,1x1 -progressive` |
 
-Each `.ppm` file is the independent reference for the whole matrix: every frame decoded with
-`djpeg -rgb`, stitched, and cropped to 40x28. It is a binary P6 file with maxval 4095 and big-endian
-16-bit samples. Grayscale references carry R=G=B, matching the reader's grayscale-to-RGB expansion.
-The `tests/dicom_12bit.rs` integration test requires exact equality for regions, single tiles and
-batched tiles.
+Each binary P6 reference contains the 40×28 matrix, stitched and cropped from `djpeg -rgb` frame
+decodes. Samples are big-endian 16-bit with maxval 4095. Grayscale expands to R=G=B.
+`tests/dicom_12bit.rs` requires exact equality for regions, single tiles and batched tiles.

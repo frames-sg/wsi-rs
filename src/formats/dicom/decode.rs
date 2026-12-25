@@ -9,8 +9,8 @@ use j2k_jpegls::{
 };
 use j2k_tilecodec::{DicomRleCodec, DicomRleLayout, DicomRlePlanarConfiguration, TileCodecError};
 
-/// Checks that a frame's coding process matches its JPEG transfer syntax
-/// and its precision matches BitsStored. Frames of other syntaxes never match.
+/// Checks the frame's coding process against its transfer syntax and its
+/// precision against BitsStored.
 pub(super) fn validate_jpeg_transfer_syntax_frame(
     transfer_syntax: DicomTransferSyntax,
     transfer_syntax_uid: &str,
@@ -44,7 +44,7 @@ pub(super) fn validate_jpeg_transfer_syntax_frame(
 }
 
 /// Returns the frame's SOF process, sample precision and SOS predictor byte.
-fn jpeg_process_header(frame: &[u8]) -> Result<(j2k_jpeg::SofKind, u8, Option<u8>), WsiError> {
+fn jpeg_process_header(frame: &[u8]) -> Result<(j2k_jpeg::SofKind, u8, u8), WsiError> {
     let mut sof = None;
     for segment in j2k_jpeg::iter_segments(frame) {
         let segment = segment.map_err(|err| WsiError::Jpeg(err.to_string()))?;
@@ -56,26 +56,19 @@ fn jpeg_process_header(frame: &[u8]) -> Result<(j2k_jpeg::SofKind, u8, Option<u8
         if segment.marker != 0xda {
             continue;
         }
-        let component_count = segment.payload.first().copied().unwrap_or(0) as usize;
-        let predictor_offset = 1usize
-            .checked_add(component_count.checked_mul(2).ok_or_else(|| {
-                WsiError::Jpeg("DICOM lossless JPEG SOS component count overflow".into())
-            })?)
-            .ok_or_else(|| WsiError::Jpeg("DICOM lossless JPEG SOS offset overflow".into()))?;
-        let predictor = segment
-            .payload
-            .get(predictor_offset)
-            .copied()
-            .ok_or_else(|| WsiError::Jpeg("DICOM JPEG SOS is truncated".into()));
         let (sof, precision) =
             sof.ok_or_else(|| WsiError::Jpeg("DICOM JPEG frame has no SOF marker".into()))?;
-        return Ok((sof, precision, Some(predictor?)));
+        let component_count = usize::from(segment.payload.first().copied().unwrap_or(0));
+        let predictor = segment
+            .payload
+            .get(1 + 2 * component_count)
+            .copied()
+            .ok_or_else(|| WsiError::Jpeg("DICOM JPEG SOS is truncated".into()))?;
+        return Ok((sof, precision, predictor));
     }
     Err(WsiError::Jpeg("DICOM JPEG frame has no SOS marker".into()))
 }
 
-/// Decode JPEG frames at their validated DICOM precision: 8-bit frames keep the
-/// U8 RGB path, frames stored in 16-bit words decode to U16 RGB.
 pub(super) fn decode_dicom_jpeg_batch(
     bit_depth: DicomBitDepth,
     jobs: &[JpegDecodeJob<'_>],
@@ -140,7 +133,7 @@ pub(super) fn decode_dicom_jp2k_u16(
         "decoded DICOM JPEG 2000 source image",
     )
     .map_err(WsiError::Jp2k)?;
-    let rgb_samples = checked_sample_len(
+    checked_sample_len(
         header.image_width,
         header.image_height,
         3,
@@ -171,12 +164,11 @@ pub(super) fn decode_dicom_jp2k_u16(
         .0
         .iter()
         .map(|sample| u16::from_le_bytes(*sample));
-    let mut samples = Vec::with_capacity(rgb_samples);
-    if component_count == 1 {
-        samples.extend(words.flat_map(|gray| [gray, gray, gray]));
+    let mut samples = if component_count == 1 {
+        gray_to_rgb(words)?
     } else {
-        samples.extend(words);
-    }
+        words.collect()
+    };
     if component_count == 3
         && jp2k_photometric_is_ycbcr(photometric_interpretation)
         && !header.multiple_component_transform
@@ -199,60 +191,62 @@ fn convert_ybr_full_u16_to_rgb(samples: &mut [u16], bits_stored: u8) {
     }
 }
 
-/// Interleaved RGB samples of a native frame: RGB as stored, planar RGB
-/// interleaved, or monochrome expanded to gray RGB.
-pub(super) fn interleaved_rgb_samples<T: Copy>(
-    samples: Vec<T>,
+/// Expands a native frame's interleaved samples to RGB. 16-bit samples are in
+/// host byte order with unused high bits already cleared.
+pub(super) fn native_frame_to_rgb(
+    native: Vec<u8>,
     width: u32,
     height: u32,
     samples_per_pixel: u16,
-    planar_configuration: u16,
     photometric_interpretation: &str,
-) -> Result<Vec<T>, WsiError> {
-    let bits = size_of::<T>() * 8;
-    let rgb_len = checked_sample_len(width, height, 3, size_of::<T>(), "decoded DICOM RGB frame")
-        .map_err(WsiError::DisplayConversion)?;
-    let pixel_count = rgb_len / 3;
-    let expect_len = |what: &str, expected: usize| {
-        if samples.len() == expected {
-            Ok(())
-        } else {
-            Err(WsiError::DisplayConversion(format!(
-                "DICOM {bits}-bit {what} frame has {} samples, expected {expected}",
-                samples.len()
-            )))
+    bit_depth: DicomBitDepth,
+) -> Result<CpuTile, WsiError> {
+    checked_sample_len(
+        width,
+        height,
+        3,
+        usize::from(bit_depth.bytes_per_sample()),
+        "decoded DICOM RGB frame",
+    )
+    .map_err(WsiError::DisplayConversion)?;
+    // MONOCHROME1 is not inverted, matching legacy sv-slide behavior.
+    let monochrome = match (samples_per_pixel, photometric_interpretation) {
+        (3, "RGB") => false,
+        (1, "MONOCHROME1" | "MONOCHROME2") => true,
+        _ => {
+            return Err(WsiError::DisplayConversion(format!(
+                "unsupported DICOM {}-bit pixel format: samples_per_pixel={samples_per_pixel}, photometric={photometric_interpretation}",
+                bit_depth.bits_allocated()
+            )));
         }
     };
-    match (samples_per_pixel, photometric_interpretation) {
-        (3, "RGB") if planar_configuration == 0 => {
-            expect_len("RGB", rgb_len)?;
-            Ok(samples)
-        }
-        (3, "RGB") if planar_configuration == 1 => {
-            expect_len("planar RGB", rgb_len)?;
-            let (r_plane, rest) = samples.split_at(pixel_count);
-            let (g_plane, b_plane) = rest.split_at(pixel_count);
-            Ok(r_plane
+    let data = match bit_depth {
+        DicomBitDepth::Eight if monochrome => CpuTileData::u8(gray_to_rgb(native.into_iter())?),
+        DicomBitDepth::Eight => CpuTileData::u8(native),
+        DicomBitDepth::Uint16 { .. } => {
+            let words = native
+                .as_chunks::<2>()
+                .0
                 .iter()
-                .zip(g_plane)
-                .zip(b_plane)
-                .flat_map(|((&r, &g), &b)| [r, g, b])
-                .collect())
+                .map(|word| u16::from_ne_bytes(*word));
+            CpuTileData::u16(if monochrome {
+                gray_to_rgb(words)?
+            } else {
+                words.collect()
+            })
         }
-        (1, "MONOCHROME1" | "MONOCHROME2") => {
-            expect_len("monochrome", pixel_count)?;
-            // MONOCHROME1 and MONOCHROME2 are both expanded without inversion,
-            // preserving the legacy sv-slide behavior.
-            Ok(samples.iter().flat_map(|&gray| [gray, gray, gray]).collect())
-        }
-        _ => Err(WsiError::DisplayConversion(format!(
-            "unsupported DICOM {bits}-bit pixel format: samples_per_pixel={samples_per_pixel}, photometric={photometric_interpretation}, planar_configuration={planar_configuration}"
-        ))),
-    }
+    };
+    CpuTile::new(
+        width,
+        height,
+        3,
+        ColorSpace::Rgb,
+        CpuTileLayout::Interleaved,
+        data,
+    )
 }
 
-/// Sample count of a `width` x `height` image with `channels` samples per
-/// pixel, once its size at `bytes_per_sample` passes the decoded-image limit.
+/// Returns the sample count, not bytes, after checking the decoded-image limit.
 fn checked_sample_len(
     width: u32,
     height: u32,
@@ -273,13 +267,42 @@ fn checked_sample_len(
     Ok(bytes / bytes_per_sample)
 }
 
+/// Checks the pixel format, then the native frame plus the RGB output it expands
+/// to against the decoded-image limit. Returns whether the frame is monochrome.
+fn check_rgb_working_set(
+    codec: &str,
+    resource: &'static str,
+    (width, height): (u32, u32),
+    samples_per_pixel: u16,
+    photometric_interpretation: &str,
+    bit_depth: DicomBitDepth,
+) -> Result<bool, WsiError> {
+    let monochrome = match (samples_per_pixel, photometric_interpretation) {
+        (3, "RGB") => false,
+        (1, "MONOCHROME1" | "MONOCHROME2") => true,
+        _ => {
+            return Err(WsiError::DisplayConversion(format!(
+                "unsupported DICOM {codec} pixel format: samples_per_pixel={samples_per_pixel}, photometric={photometric_interpretation}"
+            )));
+        }
+    };
+    let working_set_bytes = (u64::from(width) * u64::from(height))
+        .saturating_mul(u64::from(samples_per_pixel) + 3)
+        .saturating_mul(u64::from(bit_depth.bytes_per_sample()));
+    crate::core::limits::ensure_within(
+        resource,
+        working_set_bytes,
+        crate::core::limits::MAX_DECODED_IMAGE_BYTES,
+    )?;
+    Ok(monochrome)
+}
+
 /// Decodes one RLE Lossless frame (PS3.5 Annex G) to interleaved RGB.
 ///
-/// j2k-tilecodec decodes the segments. Its lenient mode accepts what
-/// pydicom accepts beyond the standard, segments that run on past their rows
-/// and nonzero unused header offsets, discarding the extra data; anything
-/// else, including a segment count other than the frame's samples times
-/// their bytes, is an error.
+/// Like pydicom, lenient decoding discards data past a segment's rows and
+/// accepts nonzero unused header offsets. Any other deviation is an error,
+/// including a segment count other than samples per pixel times bytes per
+/// sample.
 pub(super) fn decode_rle_lossless_frame(
     frame_bytes: &[u8],
     width: u32,
@@ -288,28 +311,14 @@ pub(super) fn decode_rle_lossless_frame(
     photometric_interpretation: &str,
     bit_depth: DicomBitDepth,
 ) -> Result<CpuTile, WsiError> {
-    let monochrome = match (samples_per_pixel, photometric_interpretation) {
-        (3, "RGB") => false,
-        (1, "MONOCHROME1" | "MONOCHROME2") => true,
-        _ => {
-            return Err(WsiError::DisplayConversion(format!(
-                "unsupported DICOM RLE pixel format: samples_per_pixel={samples_per_pixel}, photometric={photometric_interpretation}"
-            )));
-        }
-    };
-    let bytes_per_sample = u64::from(bit_depth.bytes_per_sample());
-    let pixel_count = u64::from(width) * u64::from(height);
-    // The native frame and the RGB output it expands to.
-    let working_set_bytes = pixel_count
-        .saturating_mul(u64::from(samples_per_pixel) + 3)
-        .saturating_mul(bytes_per_sample);
-    if working_set_bytes > crate::core::limits::MAX_DECODED_IMAGE_BYTES {
-        return Err(WsiError::ResourceLimit {
-            resource: "DICOM RLE decoded working set",
-            requested: working_set_bytes,
-            limit: crate::core::limits::MAX_DECODED_IMAGE_BYTES,
-        });
-    }
+    let monochrome = check_rgb_working_set(
+        "RLE",
+        "DICOM RLE decoded working set",
+        (width, height),
+        samples_per_pixel,
+        photometric_interpretation,
+        bit_depth,
+    )?;
     let (Ok(rows), Ok(columns)) = (u16::try_from(height), u16::try_from(width)) else {
         return Err(WsiError::DisplayConversion(format!(
             "DICOM RLE frame of {width}x{height} exceeds the 65535 rows and columns DICOM allows"
@@ -339,7 +348,7 @@ pub(super) fn decode_rle_lossless_frame(
     }
 
     let data = match bit_depth {
-        DicomBitDepth::Eight if monochrome => CpuTileData::u8(gray_to_rgb(&native)?),
+        DicomBitDepth::Eight if monochrome => CpuTileData::u8(gray_to_rgb(native.into_iter())?),
         DicomBitDepth::Eight => CpuTileData::u8(native),
         DicomBitDepth::Uint16 { .. } => {
             let mask = bit_depth.unsigned_sample_mask();
@@ -348,21 +357,19 @@ pub(super) fn decode_rle_lossless_frame(
                 .0
                 .iter()
                 .map(|bytes| u16::from_le_bytes(*bytes) & mask);
-            let rgb_len = native.len() / 2 * if monochrome { 3 } else { 1 };
-            let mut rgb = Vec::new();
-            rgb.try_reserve_exact(rgb_len).map_err(|_| {
-                WsiError::DisplayConversion(format!(
-                    "unable to allocate {rgb_len} samples for DICOM RLE16 decode"
-                ))
-            })?;
-            if monochrome {
-                for gray in samples {
-                    rgb.extend_from_slice(&[gray; 3]);
-                }
+            CpuTileData::u16(if monochrome {
+                gray_to_rgb(samples)?
             } else {
+                let len = samples.len();
+                let mut rgb = Vec::new();
+                rgb.try_reserve_exact(len).map_err(|_| {
+                    WsiError::DisplayConversion(format!(
+                        "unable to allocate {len} samples for DICOM RLE16 decode"
+                    ))
+                })?;
                 rgb.extend(samples);
-            }
-            CpuTileData::u16(rgb)
+                rgb
+            })
         }
     };
 
@@ -387,8 +394,7 @@ fn try_zeroed_rle_buffer(len: usize) -> Result<Vec<u8>, WsiError> {
     Ok(output)
 }
 
-/// Each gray sample of `gray` repeated as an RGB pixel.
-fn gray_to_rgb<T: Copy>(gray: &[T]) -> Result<Vec<T>, WsiError> {
+fn gray_to_rgb<T: Copy>(gray: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>, WsiError> {
     let len = gray
         .len()
         .checked_mul(3)
@@ -399,18 +405,14 @@ fn gray_to_rgb<T: Copy>(gray: &[T]) -> Result<Vec<T>, WsiError> {
             "unable to allocate {len} samples for a DICOM gray frame's RGB"
         ))
     })?;
-    for &sample in gray {
+    for sample in gray {
         rgb.extend_from_slice(&[sample; 3]);
     }
     Ok(rgb)
 }
 
-/// Decodes one JPEG-LS frame (PS3.5 A.4.3) to interleaved RGB.
-///
-/// The codestream must state the frame's size, its samples per pixel and
-/// `BitsStored` as its sample precision. A near-lossless stream decodes the
-/// same way; each of its samples is within the stream's `NEAR` of the
-/// original.
+/// Decodes one JPEG-LS frame (PS3.5 A.4.3) to interleaved RGB. Near-lossless
+/// samples are within the stream's `NEAR` of the original.
 pub(super) fn decode_jpegls_frame(
     frame_bytes: &[u8],
     width: u32,
@@ -419,25 +421,14 @@ pub(super) fn decode_jpegls_frame(
     photometric_interpretation: &str,
     bit_depth: DicomBitDepth,
 ) -> Result<CpuTile, WsiError> {
-    let monochrome = match (samples_per_pixel, photometric_interpretation) {
-        (3, "RGB") => false,
-        (1, "MONOCHROME1" | "MONOCHROME2") => true,
-        _ => {
-            return Err(WsiError::DisplayConversion(format!(
-                "unsupported DICOM JPEG-LS pixel format: samples_per_pixel={samples_per_pixel}, photometric={photometric_interpretation}"
-            )));
-        }
-    };
-    let working_set_bytes = (u64::from(width) * u64::from(height))
-        .saturating_mul(u64::from(samples_per_pixel) + 3)
-        .saturating_mul(u64::from(bit_depth.bytes_per_sample()));
-    if working_set_bytes > crate::core::limits::MAX_DECODED_IMAGE_BYTES {
-        return Err(WsiError::ResourceLimit {
-            resource: "DICOM JPEG-LS decoded working set",
-            requested: working_set_bytes,
-            limit: crate::core::limits::MAX_DECODED_IMAGE_BYTES,
-        });
-    }
+    let monochrome = check_rgb_working_set(
+        "JPEG-LS",
+        "DICOM JPEG-LS decoded working set",
+        (width, height),
+        samples_per_pixel,
+        photometric_interpretation,
+        bit_depth,
+    )?;
     let codec_error = |source: JpegLsError| WsiError::Codec {
         codec: "JPEG-LS",
         source: Box::new(source),
@@ -473,7 +464,7 @@ pub(super) fn decode_jpegls_frame(
     };
     let data = match (bit_depth, image.samples) {
         (DicomBitDepth::Eight, JpegLsSamples::U8(samples)) if monochrome => {
-            CpuTileData::u8(gray_to_rgb(&samples)?)
+            CpuTileData::u8(gray_to_rgb(samples.into_iter())?)
         }
         (DicomBitDepth::Eight, JpegLsSamples::U8(samples)) => CpuTileData::u8(samples),
         (DicomBitDepth::Uint16 { .. }, samples) => {
@@ -483,7 +474,7 @@ pub(super) fn decode_jpegls_frame(
                 _ => return Err(unexpected()),
             };
             CpuTileData::u16(if monochrome {
-                gray_to_rgb(&words)?
+                gray_to_rgb(words.into_iter())?
             } else {
                 words
             })
@@ -519,7 +510,6 @@ pub(super) fn checked_dicom_tile_coordinates(
     Ok((col as u32, row as u32))
 }
 
-/// The error for raw access to a sparse-grid tile that has no stored frame.
 pub(super) fn sparse_missing_raw_tile_error(col: i64, row: i64, level: u32) -> WsiError {
     WsiError::Unsupported {
         reason: format!(
@@ -591,12 +581,7 @@ pub(super) fn raw_photometric_interpretation(
     }
 }
 
-pub(super) fn trim_encapsulated_frame_padding(data: &mut Vec<u8>) {
-    let len = encapsulated_frame_without_padding(data).len();
-    data.truncate(len);
-}
-
-/// `data` without the DICOM padding byte after a codestream's EOI marker.
+/// Drops the DICOM padding byte after an EOI or EOC marker (FFD9).
 pub(super) fn encapsulated_frame_without_padding(data: &[u8]) -> &[u8] {
     match data {
         [stream @ .., 0xFF, 0xD9, 0] => &data[..stream.len() + 2],
@@ -604,8 +589,7 @@ pub(super) fn encapsulated_frame_without_padding(data: &[u8]) -> &[u8] {
     }
 }
 
-/// Black RGB tile in the image's decoded sample type, so sparse gaps composite
-/// with decoded 8-bit or 16-bit-word frames.
+/// Matches the image's decoded sample type so sparse gaps composite with decoded frames.
 pub(super) fn black_sample_buffer(
     width: u32,
     height: u32,

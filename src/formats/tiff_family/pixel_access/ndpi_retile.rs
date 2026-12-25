@@ -3,17 +3,14 @@ use crate::decode::jpeg::lossless::{
     assemble_baseline_dct_image, compare_dct_coding_profile, dct_mcu_dimensions, DctProfileMismatch,
 };
 
-/// The quantized blocks one native NDPI tile contributes to a retiled frame.
 pub(super) struct NdpiDctRetileSegment {
     pub(super) native_row: u32,
     /// The frame's MCU columns of the native tile, every MCU row of it.
     pub(super) image: JpegDctImage,
 }
 
-/// The quantized blocks one native tile `jpeg` contributes to a frame whose
-/// origin is `frame_origin`: the `crop_width` pixels starting `crop_start_x`
-/// into the tile, every MCU row of it. j2k-jpeg retains only that MCU
-/// window. The frame origin and the crop start must lie on the MCU grid.
+/// Extracts the MCU columns covering `crop_width` pixels from `crop_start_x`, with
+/// every MCU row. `frame_origin` and `crop_start_x` must lie on the MCU grid.
 pub(super) fn extract_ndpi_retile_window(
     jpeg: &[u8],
     frame_origin: (u32, u32),

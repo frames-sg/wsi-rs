@@ -76,32 +76,32 @@ fn source_fingerprint_hashes_bytes_between_former_sample_windows() {
 
 #[test]
 fn sparse_svcache_is_not_fresh_for_auto_resolution() {
-    let payload = tempfile::tempfile().unwrap();
-    // This is intentionally not a readable slide. Incomplete metadata must
-    // short-circuit before source discovery or hashing.
-    let source = tempfile::NamedTempFile::new().unwrap();
-    let out_dir = tempfile::tempdir().unwrap();
-    let out_path = out_dir.path().join("sparse.svcache");
-    let metadata = SvcacheMetadata {
-        metadata_sha256: None,
-        schema_version: SCHEMA_VERSION,
-        complete: false,
-        source: fingerprint_source(source.path()).unwrap(),
-        source_dependencies: Vec::new(),
-        properties: Vec::new(),
-        scenes: vec![SceneMeta {
-            id: "scene-0".into(),
-            name: None,
-            series: Vec::new(),
-        }],
-        associated: Vec::new(),
-        icc_profile_blobs: Vec::new(),
-        icc_profiles: Vec::new(),
-        source_icc_profiles: Vec::new(),
-    };
-    write_svcache_file(&out_path, &metadata, payload).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // Unreadable as a slide, so this passes only if incomplete metadata short-circuits.
+    let source = dir.path().join("source");
+    std::fs::write(&source, b"").unwrap();
+    let cache = default_svcache_path(&source);
+    let mut metadata = empty_svcache_metadata(&source, false);
+    metadata.scenes = vec![SceneMeta {
+        id: "scene-0".into(),
+        name: None,
+        series: Vec::new(),
+    }];
+    write_svcache_file(&cache, &metadata, tempfile::tempfile().unwrap()).unwrap();
 
-    assert!(!is_fresh_svcache(&out_path, source.path()).unwrap());
+    assert_eq!(
+        resolve_open_path_with_policy(&source, SvcachePolicy::PreferFresh).unwrap(),
+        source
+    );
+    let error = resolve_open_path_with_policy(&source, SvcachePolicy::RequireFresh).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains(&format!("stale candidate: {}", cache.display())));
+
+    // The same cache marked complete makes the resolver open the unreadable source.
+    metadata.complete = true;
+    write_svcache_file(&cache, &metadata, tempfile::tempfile().unwrap()).unwrap();
+    assert!(resolve_open_path_with_policy(&source, SvcachePolicy::PreferFresh).is_err());
 }
 
 #[test]
@@ -110,19 +110,7 @@ fn sparse_svcache_can_match_source_for_read_through_overlay() {
     let source = raw_jp2k_source();
     let out_dir = tempfile::tempdir().unwrap();
     let out_path = out_dir.path().join("sparse-overlay.svcache");
-    let metadata = SvcacheMetadata {
-        metadata_sha256: None,
-        schema_version: SCHEMA_VERSION,
-        complete: false,
-        source: fingerprint_source(source.path()).unwrap(),
-        source_dependencies: Vec::new(),
-        properties: Vec::new(),
-        scenes: Vec::new(),
-        associated: Vec::new(),
-        icc_profile_blobs: Vec::new(),
-        icc_profiles: Vec::new(),
-        source_icc_profiles: Vec::new(),
-    };
+    let metadata = empty_svcache_metadata(source.path(), false);
     write_svcache_file(&out_path, &metadata, payload).unwrap();
 
     assert!(svcache_matches_source(&out_path, source.path()).unwrap());
@@ -236,19 +224,8 @@ fn storage_rejects_header_schema_and_arithmetic_boundaries() {
 
     let source = tempfile::NamedTempFile::new().unwrap();
     let schema = dir.path().join("schema.svcache");
-    let mut metadata = SvcacheMetadata {
-        metadata_sha256: None,
-        schema_version: LEGACY_SCHEMA_VERSION - 1,
-        complete: true,
-        source: fingerprint_source(source.path()).unwrap(),
-        source_dependencies: Vec::new(),
-        properties: Vec::new(),
-        scenes: Vec::new(),
-        associated: Vec::new(),
-        icc_profile_blobs: Vec::new(),
-        icc_profiles: Vec::new(),
-        source_icc_profiles: Vec::new(),
-    };
+    let mut metadata = empty_svcache_metadata(source.path(), true);
+    metadata.schema_version = LEGACY_SCHEMA_VERSION - 1;
     write_svcache_file(&schema, &metadata, tempfile::tempfile().unwrap()).unwrap();
     assert!(read_svcache(&schema)
         .unwrap_err()
@@ -306,8 +283,6 @@ fn storage_rejects_header_schema_and_arithmetic_boundaries() {
     ));
 }
 
-/// Fingerprints store their path lossily, so a path that is not valid UTF-8
-/// is recorded with replacement characters. It must still match itself.
 #[cfg(unix)]
 #[test]
 fn stored_entry_path_names_a_source_path_that_is_not_utf8() {

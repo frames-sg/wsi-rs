@@ -38,14 +38,10 @@ fn parse_file_header(
     )?
     .fixed;
     Ok(FileHeaderInfo {
-        major: read_i32(&bytes, 0, "major version")?,
-        minor: read_i32(&bytes, 4, "minor version")?,
-        primary_file_guid: parse_guid(&bytes[16..32])?,
-        file_guid: parse_guid(&bytes[32..48])?,
-        file_part: read_i32(&bytes, 48, "file part")?,
+        primary_file_guid: bytes[16..32].try_into().expect("fixed GUID field"),
+        file_guid: bytes[32..48].try_into().expect("fixed GUID field"),
         subblock_directory_position: read_u64(&bytes, 52, "subblock directory offset")?,
         metadata_position: read_u64(&bytes, 60, "metadata offset")?,
-        update_pending: read_i32(&bytes, 68, "update-pending flag")? != 0,
         attachment_directory_position: read_u64(&bytes, 72, "attachment directory offset")?,
     })
 }
@@ -103,8 +99,6 @@ fn parse_attachment_directory(
         attachments.push(AttachmentInfo {
             index: attachments.len(),
             file_position,
-            file_part: read_i32(&entry, 20, "attachment file part")?,
-            content_guid: parse_guid(&entry[24..40])?,
             content_file_type: parse_fixed_string(&entry[40..48]),
             name: parse_fixed_string(&entry[48..128]),
             data_size,

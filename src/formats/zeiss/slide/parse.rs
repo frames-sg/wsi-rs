@@ -10,7 +10,6 @@ struct ValidatedCzi {
     xml: String,
     summary: MetadataSummary,
     attachments: Vec<AttachmentInfo>,
-    /// Data part of each subblock, in directory order.
     subblock_data: Vec<ByteRange>,
 }
 
@@ -63,24 +62,6 @@ fn open_and_validate_czi(
         "CZI source identity changed between preflight and parser open",
     )?;
 
-    if czi.subblocks().len() > MAX_CZI_SUBBLOCKS {
-        return Err(WsiError::invalid_slide(
-            path,
-            format!(
-                "CZI subblock count {} exceeds the {MAX_CZI_SUBBLOCKS}-entry safety limit",
-                czi.subblocks().len()
-            ),
-        ));
-    }
-    if czi.attachments().len() > MAX_CZI_ATTACHMENTS {
-        return Err(WsiError::invalid_slide(
-            path,
-            format!(
-                "CZI attachment count {} exceeds the {MAX_CZI_ATTACHMENTS}-entry safety limit",
-                czi.attachments().len()
-            ),
-        ));
-    }
     for subblock in czi.subblocks() {
         checked_product_to_usize(
             &[
@@ -142,17 +123,8 @@ fn open_and_validate_czi(
     }
     let xml = czi
         .metadata_xml()
-        .map_err(|source| WsiError::DisplayConversion(source.to_string()))?;
-    if xml.len() as u64 > MAX_CZI_METADATA_BYTES {
-        return Err(WsiError::invalid_slide(
-            path,
-            format!(
-                "CZI metadata has {} bytes, exceeding the {MAX_CZI_METADATA_BYTES}-byte safety limit",
-                xml.len()
-            ),
-        ));
-    }
-    let xml = xml.to_string();
+        .map_err(|source| WsiError::DisplayConversion(source.to_string()))?
+        .to_string();
     let summary = czi
         .metadata()
         .map_err(|source| WsiError::DisplayConversion(source.to_string()))?
@@ -338,11 +310,7 @@ fn build_properties(
 
     for (index, scene_index) in scene_indices.iter().enumerate() {
         if let Some(bounding_boxes) = statistics.scene_bounding_boxes.get(&(*scene_index as i32)) {
-            let region = if bounding_boxes.layer0.is_valid() {
-                bounding_boxes.layer0
-            } else {
-                bounding_boxes.all
-            };
+            let region = bounding_boxes.preferred();
             if region.is_valid() {
                 for (field, value) in [
                     ("x", region.x - canvas_origin.0),
@@ -399,12 +367,11 @@ fn assemble_slide(
         source_icc_profiles: Vec::new(),
     };
 
-    // Full-resolution Zeiss blocks can be ~14.5 MiB. Reserve half of the same
-    // aggregate budget for source reuse, rather than raising the memory cap.
+    // Full-resolution Zeiss blocks can reach about 14.5 MiB, so source reuse gets
+    // half of the private cache budget.
     let mut private_cache_budget = config.cache_config.private_cache_budget(6);
     let subblock_cache = SourceBlockCache::new(private_cache_budget.allocate_shares(3));
-    let level_cache = PrivateCache::new(private_cache_budget.allocate_share());
-    let tile_cache = PrivateCache::new(private_cache_budget.allocate_share());
+    let tile_cache = PrivateCache::new(private_cache_budget.allocate_shares(2));
     let associated_cache = AssociatedImageCache::new(private_cache_budget.allocate_share());
 
     ZeissSlide {
@@ -416,7 +383,6 @@ fn assemble_slide(
         dataset,
         czi: Mutex::new(parts.czi),
         preflight_file: Mutex::new(parts.preflight_file),
-        level_cache: Mutex::new(level_cache),
         tile_cache: Mutex::new(tile_cache),
         subblock_cache,
         associated_cache,

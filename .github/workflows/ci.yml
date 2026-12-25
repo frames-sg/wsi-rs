@@ -39,10 +39,15 @@ jobs:
       - uses: taiki-e/install-action@2ca9b94c269419b7b0c711c09d0b21c4e1d51145 # v2
         with:
           tool: cargo-nextest@0.9.136
+      # rust-toolchain.toml would otherwise override the matrix compiler.
       - run: cargo xtask validate
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
         working-directory: wsi-rs
       - name: Build release performance and shim binaries once per platform
         if: matrix.rust == 'stable'
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
         run: cargo xtask bench-check
         working-directory: wsi-rs
 
@@ -103,7 +108,7 @@ jobs:
 
   api-stability:
     env:
-      # The dedicated CUDA runner verifies kernel builds; this job inspects API.
+      # API inspection must not auto-install nested CUDA toolchains.
       RUSTUP_AUTO_INSTALL: "0"
     strategy:
       fail-fast: false
@@ -177,25 +182,17 @@ jobs:
           restore-keys: |
             wsi-rs-parity-corpus-
       - name: Install OpenSlide runtime
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libopenslide0
-      - run: >-
-          scripts/parity-corpus-fetch.sh
-          svs-001
-          svs-jp2k-001
-          ndpi-001
-          vms-001
-          leica-001
-          ventana-001
-          mirax-001
-          dicom-jp2k-001
-          argos-001
-          argos-stacked-001
-          huron-jpeg-001
-          huron-uncompressed-001
-          olympus-vsi-001
-          zeiss-zvi-001
+        run: bash scripts/install-openslide-runtime.sh
+        working-directory: wsi-rs
+      - name: Self-test corpus archive handling
+        env:
+          WSI_RS_PARITY_CORPUS_SELF_TEST: "1"
+        run: scripts/parity-corpus-fetch.sh
+        working-directory: wsi-rs
+      - run: |
+          IFS=, read -r -a aliases <<< "$WSI_RS_PARITY_ALIASES"
+          : "${aliases[0]:?WSI_RS_PARITY_ALIASES selects no aliases}"
+          scripts/parity-corpus-fetch.sh "${aliases[@]}"
         working-directory: wsi-rs
       - name: Generate independent native vendor pixels
         env:
@@ -293,20 +290,13 @@ jobs:
           restore-keys: |
             wsi-rs-parity-corpus-
       - name: Install OpenSlide runtime
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libopenslide0
+        run: bash scripts/install-openslide-runtime.sh
+        working-directory: wsi-rs
       - name: Fetch public coverage corpus
-        run: >-
-          scripts/parity-corpus-fetch.sh
-          svs-001
-          svs-jp2k-001
-          ndpi-001
-          vms-001
-          leica-001
-          ventana-001
-          mirax-001
-          dicom-jp2k-001
+        run: |
+          IFS=, read -r -a aliases <<< "$WSI_RS_PARITY_ALIASES"
+          : "${aliases[0]:?WSI_RS_PARITY_ALIASES selects no aliases}"
+          scripts/parity-corpus-fetch.sh "${aliases[@]}"
         working-directory: wsi-rs
       - run: cargo xtask coverage
         working-directory: wsi-rs

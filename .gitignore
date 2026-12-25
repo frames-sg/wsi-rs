@@ -6,7 +6,6 @@ lcov.info
 __pycache__/
 *.py[cod]
 
-# Local tools, credentials, and editor state
 .DS_Store
 .codex/
 .claude/
@@ -29,7 +28,6 @@ reasonix.toml
 .idea/
 *.swp
 
-# Local dependencies, build outputs, and caches
 node_modules/
 .venv*/
 .pytest_cache/

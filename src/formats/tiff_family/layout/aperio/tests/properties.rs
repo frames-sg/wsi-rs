@@ -1,6 +1,5 @@
 use super::super::*;
 use crate::formats::tiff_family::test_support::{build_tiff, SyntheticTag};
-// ── Property parsing tests ───────────────────────────────────────
 
 #[test]
 fn properties_vendor_and_comment() {
@@ -84,7 +83,6 @@ fn properties_objective_power_and_mpp() {
         Some("0.2528"),
     );
 
-    // Verify via convenience accessors
     assert!((layout.dataset.properties.objective_power().unwrap() - 40.0).abs() < 0.001);
     let (mpp_x, mpp_y) = layout.dataset.properties.mpp().unwrap();
     assert!((mpp_x - 0.2528).abs() < 0.0001);

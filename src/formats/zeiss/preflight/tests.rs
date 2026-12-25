@@ -247,7 +247,7 @@ fn attachment_directory_preflight_handles_empty_negative_and_short_payloads() {
 }
 
 #[test]
-fn subblock_preflight_rejects_each_variable_section_boundary() {
+fn subblock_preflight_rejects_oversized_metadata_and_attachments() {
     fn base_subblock() -> Vec<u8> {
         let mut bytes = vec![0; 32 + 256];
         bytes[..16].copy_from_slice(SUBBLOCK_MAGIC);
@@ -280,36 +280,48 @@ fn subblock_preflight_rejects_each_variable_section_boundary() {
             .to_string()
             .contains("attachment")
     );
+}
 
-    let mut dimensions = base_subblock();
-    write_u32(&mut dimensions, 32 + 44, 1_025);
-    let mut cursor = Cursor::new(dimensions.clone());
-    assert!(
-        preflight_czi_subblock_reader(&mut cursor, dimensions.len() as u64, 0)
-            .expect_err("excessive subblock dimensions")
-            .to_string()
-            .contains("dimension count")
-    );
+#[test]
+fn subblock_extent_skips_a_long_header_and_metadata_and_honors_configured_limits() {
+    // Eleven dimensions take the header to 16 + 32 + 11 * 20 = 268 bytes.
+    let used = 268 + 4 + 5 + 2;
+    let mut bytes = vec![0; 32 + used];
+    bytes[..16].copy_from_slice(SUBBLOCK_MAGIC);
+    write_u64(&mut bytes, 16, used as u64);
+    write_u64(&mut bytes, 24, used as u64);
+    write_u32(&mut bytes, 32, 4);
+    write_u32(&mut bytes, 32 + 4, 2);
+    write_u64(&mut bytes, 32 + 8, 5);
+    bytes[32 + 16..32 + 18].copy_from_slice(b"DV");
+    write_u32(&mut bytes, 32 + 44, 11);
+    let extent = |limits| {
+        preflight_czi_subblock_reader_with_limits(
+            &mut Cursor::new(&bytes),
+            bytes.len() as u64,
+            0,
+            limits,
+        )
+    };
 
-    let mut sections = base_subblock();
-    write_u64(&mut sections, 32 + 8, 1);
-    let mut cursor = Cursor::new(sections.clone());
-    assert!(
-        preflight_czi_subblock_reader(&mut cursor, sections.len() as u64, 0)
-            .expect_err("subblock sections exceed segment")
-            .to_string()
-            .contains("exceeding")
+    assert_eq!(
+        extent(crate::SlideLimits::default()).expect("valid subblock"),
+        SubblockExtent {
+            used_bytes: used as u64,
+            data: ByteRange::new(32 + 268 + 4, 5),
+        }
     );
-
-    let mut schema = base_subblock();
-    schema[32 + 16..32 + 18].copy_from_slice(b"DE");
-    let mut cursor = Cursor::new(schema.clone());
-    assert!(
-        preflight_czi_subblock_reader(&mut cursor, schema.len() as u64, 0)
-            .expect_err("unsupported subblock schema")
-            .to_string()
-            .contains("schema")
-    );
+    let limits = crate::SlideLimits::default()
+        .with_encoded_unit_bytes(4)
+        .unwrap();
+    assert!(matches!(
+        extent(limits),
+        Err(WsiError::ResourceLimit {
+            resource: "CZI subblock data",
+            requested: 5,
+            limit: 4,
+        })
+    ));
 }
 
 #[test]
@@ -320,10 +332,6 @@ fn file_preflight_wrappers_preserve_paths_for_io_and_parse_errors() {
         preflight_czi_file(&missing),
         Err(WsiError::IoWithPath { path, .. }) if path == missing
     ));
-    assert!(matches!(
-        preflight_czi_subblock(&missing, 0),
-        Err(WsiError::IoWithPath { path, .. }) if path == missing
-    ));
 
     let mut valid_subblock = vec![0; 32 + 256];
     valid_subblock[..16].copy_from_slice(SUBBLOCK_MAGIC);
@@ -332,7 +340,14 @@ fn file_preflight_wrappers_preserve_paths_for_io_and_parse_errors() {
     valid_subblock[32 + 16..32 + 18].copy_from_slice(b"DV");
     let path = directory.path().join("subblock.czi");
     std::fs::write(&path, valid_subblock).expect("write valid subblock fixture");
-    preflight_czi_subblock(&path, 0).expect("valid subblock wrapper");
+    let mut file = File::open(&path).expect("open subblock fixture");
+    let limits = crate::SlideLimits::default();
+    preflight_czi_open_subblock_extent(&path, &mut file, 0, limits)
+        .expect("valid subblock wrapper");
+    assert!(matches!(
+        preflight_czi_open_subblock_extent(&path, &mut file, 1, limits),
+        Err(WsiError::InvalidSlide { path: error_path, .. }) if error_path == path
+    ));
     assert!(matches!(
         preflight_czi_file(&path),
         Err(WsiError::InvalidSlide { path: error_path, .. }) if error_path == path
@@ -341,10 +356,6 @@ fn file_preflight_wrappers_preserve_paths_for_io_and_parse_errors() {
 
 fn preflight_czi_file(path: &Path) -> Result<FileIdentity, WsiError> {
     preflight_czi_file_with_limits(path, crate::SlideLimits::default())
-}
-
-fn preflight_czi_subblock(path: &Path, offset: u64) -> Result<FileIdentity, WsiError> {
-    preflight_czi_subblock_with_limits(path, offset, crate::SlideLimits::default())
 }
 
 fn preflight_czi_reader(reader: &mut (impl Read + Seek), file_len: u64) -> Result<(), WsiError> {

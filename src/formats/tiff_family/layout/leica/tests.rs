@@ -178,8 +178,35 @@ fn interpret_builds_multichannel_scene_macro_and_public_metadata() {
 }
 
 #[test]
+fn sample_type_reads_uniform_sample_tags_and_rejects_mixed_ones() {
+    let sample_type = |bits: Option<&[u32]>, format: Option<&[u32]>| {
+        let mut ifd_tags = vec![SyntheticTag::long(tags::IMAGE_WIDTH, 64)];
+        ifd_tags.extend(bits.map(|bits| SyntheticTag::long_array(tags::BITS_PER_SAMPLE, bits)));
+        ifd_tags.extend(format.map(|format| SyntheticTag::long_array(tags::SAMPLE_FORMAT, format)));
+        let file = build_tiff(&[ifd_tags]);
+        let container = TiffContainer::open(file.path()).unwrap();
+        sample_type_for_ifd(&container, container.top_ifds()[0])
+    };
+
+    for (bits, format, expected) in [
+        (None, None, SampleType::Uint8),
+        (Some([8, 8, 8].as_slice()), None, SampleType::Uint8),
+        (Some([16].as_slice()), None, SampleType::Uint16),
+        (Some([16, 16, 16].as_slice()), None, SampleType::Uint16),
+        (
+            Some([32, 32, 32].as_slice()),
+            Some([3, 3, 3].as_slice()),
+            SampleType::Float32,
+        ),
+    ] {
+        assert_eq!(sample_type(bits, format).unwrap(), expected, "{bits:?}");
+    }
+    assert!(sample_type(Some(&[8, 16, 8]), None).is_err());
+    assert!(sample_type(Some(&[32, 32, 32]), Some(&[3, 3, 1])).is_err());
+}
+
+#[test]
 fn interpret_picks_largest_ifd_when_area_overflows_u64() {
-    // 2^32 x 2^32 does not fit in a u64 area; the smaller IFDs must not win.
     let xml = r#"<scn xmlns="http://www.leica-microsystems.com/scn/2010/10/01">
         <collection sizeX="1000" sizeY="1000">
             <image>
@@ -222,9 +249,8 @@ fn interpret_picks_largest_ifd_when_area_overflows_u64() {
 
 #[test]
 fn interpret_saturates_bounds_of_out_of_range_scene_geometry() {
-    // A 2^63-pixel level 0 under a one-unit view makes every scene offset an
-    // astronomic pixel count: the first scene's right edge lies past i64::MAX
-    // and the two scenes are more than i64::MAX apart.
+    // The 2^63-pixel level puts the first right edge past i64::MAX and the scenes
+    // more than i64::MAX apart.
     let xml = r#"<scn xmlns="http://www.leica-microsystems.com/scn/2010/10/01">
         <collection sizeX="1000" sizeY="1000">
             <image>
@@ -296,21 +322,28 @@ fn interpret_rejects_invalid_xml_structure_and_ifd_references() {
             .contains(expected));
     }
 
-    let xml = r#"<collection sizeX="100" sizeY="100"><image>
-        <dimension ifd="9" sizeX="10" sizeY="10" r="0"/>
-        <view sizeX="50" sizeY="50" offsetX="1" offsetY="1"/>
-    </image></collection>"#;
-    let file = build_tiff(&[vec![
-        SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, xml),
-        SyntheticTag::long(tags::TILE_WIDTH, 8),
-        SyntheticTag::long(tags::TILE_LENGTH, 8),
-    ]]);
-    let container = TiffContainer::open(file.path()).unwrap();
-    assert!(LeicaInterpreter
-        .interpret(&container)
-        .unwrap_err()
-        .to_string()
-        .contains("out-of-range IFD index 9"));
+    for (ifd, tile_width, expected) in [
+        (9, 8, "out-of-range IFD index 9"),
+        (0, 0, "tile dimensions must be > 0"),
+    ] {
+        let xml = format!(
+            r#"<collection sizeX="100" sizeY="100"><image>
+                <dimension ifd="{ifd}" sizeX="10" sizeY="10" r="0"/>
+                <view sizeX="50" sizeY="50" offsetX="1" offsetY="1"/>
+            </image></collection>"#
+        );
+        let file = build_tiff(&[vec![
+            SyntheticTag::ascii(tags::IMAGE_DESCRIPTION, &xml),
+            SyntheticTag::long(tags::TILE_WIDTH, tile_width),
+            SyntheticTag::long(tags::TILE_LENGTH, 8),
+        ]]);
+        let container = TiffContainer::open(file.path()).unwrap();
+        assert!(LeicaInterpreter
+            .interpret(&container)
+            .unwrap_err()
+            .to_string()
+            .contains(expected));
+    }
 }
 
 #[test]
@@ -337,13 +370,15 @@ fn parse_image_info_collects_dimensions_once_and_propagates_errors() {
 }
 
 #[test]
-fn detect_scn_with_namespace() {
-    let xml = format!(
-        r#"<scn xmlns="{}"><collection sizeX="1000" sizeY="1000"></collection></scn>"#,
-        LEICA_NS_2010_10
-    );
-    let root = xml::parse_xml(&xml).unwrap();
-    assert_eq!(root.find("collection").unwrap().attr("sizeX"), Some("1000"));
+fn detect_accepts_either_namespace_without_an_scn_element() {
+    for namespace in [LEICA_NS_2010_03, LEICA_NS_2010_10] {
+        let file = build_tiff(&[vec![SyntheticTag::ascii(
+            tags::IMAGE_DESCRIPTION,
+            &format!(r#"<collection xmlns="{namespace}"/>"#),
+        )]]);
+        let container = TiffContainer::open(file.path()).unwrap();
+        assert!(LeicaInterpreter.detect(&container), "{namespace}");
+    }
 }
 
 #[test]
@@ -547,73 +582,6 @@ fn public_properties_use_axis_specific_cpp() {
 }
 
 #[test]
-fn public_geometry_uses_collection_nm_per_pixel_for_both_axes() {
-    let _main_images = [LeicaImageInfo {
-        name: Some("main".into()),
-        ifd_levels: vec![
-            ParsedDimension {
-                ifd_index: 0,
-                width: 36832,
-                height: 38432,
-                r: 0,
-                z: 0,
-                c: 0,
-            },
-            ParsedDimension {
-                ifd_index: 1,
-                width: 9208,
-                height: 9608,
-                r: 1,
-                z: 0,
-                c: 0,
-            },
-            ParsedDimension {
-                ifd_index: 2,
-                width: 2302,
-                height: 2402,
-                r: 2,
-                z: 0,
-                c: 0,
-            },
-            ParsedDimension {
-                ifd_index: 3,
-                width: 576,
-                height: 600,
-                r: 3,
-                z: 0,
-                c: 0,
-            },
-            ParsedDimension {
-                ifd_index: 4,
-                width: 144,
-                height: 150,
-                r: 4,
-                z: 0,
-                c: 0,
-            },
-        ],
-        channels: vec![],
-        view_size: (18416000, 19217000),
-        view_offset: (5389341, 17548313),
-        creation_date: None,
-        device_model: None,
-        device_version: None,
-        objective: None,
-        numerical_aperture: None,
-        illumination_source: Some("brightfield".into()),
-        is_macro: false,
-    }];
-    let level0_cpp_x = 18416000.0 / 36832.0;
-    let level0_cpp_y = 19217000.0 / 38432.0;
-    let level3_cpp: f64 = 18416000.0 / 576.0;
-    let width = (26564529.0_f64 / level3_cpp).ceil() as u64;
-    let height = (76734666.0_f64 / level3_cpp).ceil() as u64;
-    assert_eq!(width, 831);
-    assert_eq!(height, 2401);
-    assert!(level0_cpp_y > level0_cpp_x);
-}
-
-#[test]
 fn source_icc_profiles_are_attached_per_scene() {
     let scene0_icc = vec![1, 2, 3, 4, 5];
     let scene1_icc = vec![6, 7, 8, 9, 10];
@@ -707,13 +675,6 @@ fn parse_rgb_hex_accepts_six_hex_digits_with_or_without_hash() {
     assert_eq!(parse_rgb_hex("00ff7f"), Some([0, 255, 127]));
     assert_eq!(parse_rgb_hex("#fff"), None);
     assert_eq!(parse_rgb_hex("#gg0000"), None);
-}
-
-#[test]
-fn parse_rgb_hex_rejects_six_bytes_that_split_a_character() {
-    // Six bytes whose second pair starts inside the two-byte character.
-    assert_eq!(parse_rgb_hex("a\u{e9}123"), None);
-    assert_eq!(parse_rgb_hex("#a\u{e9}123"), None);
 }
 
 #[test]

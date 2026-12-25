@@ -1,18 +1,12 @@
 use super::super::*;
 use super::fixtures::*;
+use crate::test_support::{expect_error, invalid_slide_message};
 
 fn open_error(fixture: &ZviFixture) -> WsiError {
-    match ZeissZviBackend.open(&fixture.path) {
-        Ok(_) => panic!("malformed synthetic ZVI unexpectedly opened"),
-        Err(error) => error,
-    }
-}
-
-fn invalid_message(error: WsiError) -> String {
-    match error {
-        WsiError::InvalidSlide { message, .. } => message,
-        other => panic!("expected InvalidSlide, got {other:?}"),
-    }
+    expect_error(
+        ZeissZviBackend.open(&fixture.path),
+        "malformed synthetic ZVI unexpectedly opened",
+    )
 }
 
 #[test]
@@ -21,7 +15,7 @@ fn open_rejects_missing_items_and_truncated_headers() {
     for index in 0..3 {
         no_items.remove_stream(&format!("/Image/Item({index})/Contents"));
     }
-    assert!(invalid_message(open_error(&no_items)).contains("no image item streams"));
+    assert!(invalid_slide_message(open_error(&no_items)).contains("no image item streams"));
 
     let truncated = ZviFixture::whole_u8();
     truncated.rewrite_stream("/Image/Item(0)/Contents", &[0; 20]);
@@ -81,7 +75,7 @@ fn open_rejects_bad_dimensions_axes_coordinate_blocks_and_sample_depths() {
             tags: Vec::new(),
         }),
     );
-    assert!(invalid_message(open_error(&mixed)).contains("mixed ZVI sample byte depths"));
+    assert!(invalid_slide_message(open_error(&mixed)).contains("mixed ZVI sample byte depths"));
 }
 
 #[test]
@@ -90,20 +84,20 @@ fn open_validates_raw_lengths_and_mosaic_scaling() {
     let mut stream = plane_stream(&PlaneSpec::raw_u8(8, 4, vec![0; 32]));
     stream.pop();
     short_raw.rewrite_stream("/Image/Item(0)/Contents", &stream);
-    assert!(invalid_message(open_error(&short_raw)).contains("raw payload has 31 bytes"));
+    assert!(invalid_slide_message(open_error(&short_raw)).contains("raw payload has 31 bytes"));
 
     let trailing_raw = ZviFixture::whole_u8();
     let mut stream = plane_stream(&PlaneSpec::raw_u8(8, 4, vec![0; 32]));
     stream.push(0);
     trailing_raw.rewrite_stream("/Image/Item(0)/Contents", &stream);
-    assert!(invalid_message(open_error(&trailing_raw)).contains("raw payload has 33 bytes"));
+    assert!(invalid_slide_message(open_error(&trailing_raw)).contains("raw payload has 33 bytes"));
 
     let mosaic = ZviFixture::mosaic();
     mosaic.rewrite_stream(
         "/Image/Tags/Contents",
         &tag_stream(&[(515, "512".into()), (516, "2".into())]),
     );
-    assert!(invalid_message(open_error(&mosaic)).contains("missing global pixel scaling"));
+    assert!(invalid_slide_message(open_error(&mosaic)).contains("missing global pixel scaling"));
 }
 
 #[test]
@@ -138,12 +132,11 @@ fn corrupt_compressed_payloads_and_thumbnail_report_decode_errors() {
     let reader = ZeissZviBackend
         .open(&corrupt_jpeg.path)
         .expect("open corrupt JPEG metadata");
-    let jpeg_error = match reader
-        .read_tile_cpu(&TileRequest::new(0, 0, 0, 0, 0).with_plane(PlaneSelection::new(0, 2, 0)))
-    {
-        Ok(_) => panic!("corrupt synthetic JPEG unexpectedly decoded"),
-        Err(error) => error,
-    };
+    let request = TileRequest::new(0, 0, 0, 0, 0).with_plane(PlaneSelection::new(0, 2, 0));
+    let jpeg_error = expect_error(
+        reader.read_tile_cpu(&request),
+        "corrupt synthetic JPEG unexpectedly decoded",
+    );
     assert!(
         jpeg_error.to_string().to_ascii_lowercase().contains("jpeg"),
         "unexpected corrupt JPEG error: {jpeg_error}"
@@ -210,4 +203,31 @@ fn reader_reports_each_index_and_tile_boundary() {
         reader.read_tile_cpu(&TileRequest::new(0, 0, 0, 2, 0)),
         Err(WsiError::TileRead { reason, .. }) if reason.contains("mosaic tile not found")
     ));
+}
+
+#[test]
+fn windows_past_a_smaller_sibling_plane_name_the_requested_tile() {
+    let planes = [(0u32, 300u32), (1, 260)].map(|(c, width)| PlaneSpec {
+        c,
+        ..PlaneSpec::raw_u8(width, 4, vec![0; width as usize * 4])
+    });
+    let fixture = ZviFixture::write(&planes, &[], None);
+    let reader = ZeissZviBackend
+        .open(&fixture.path)
+        .expect("open ZVI with unequal planes");
+    let request = TileRequest::new(0, 0, 0, 1, 0).with_plane(PlaneSelection::new(0, 1, 0));
+    for error in [
+        reader.read_tile_cpu(&request).err(),
+        reader.read_raw_compressed_tile(&request).err(),
+        reader.tile_location(&request).err(),
+    ] {
+        assert!(
+            matches!(
+                &error,
+                Some(WsiError::TileRead { col: 1, row: 0, level: 0, reason })
+                    if reason == "ZVI plane window out of bounds"
+            ),
+            "{error:?}"
+        );
+    }
 }

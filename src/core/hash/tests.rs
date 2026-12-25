@@ -36,19 +36,7 @@ fn dataset_id_preserves_path_and_hash_label_in_errors() {
 }
 
 #[test]
-fn hash_data_produces_hex_string() {
-    let mut h = Quickhash1::new();
-    h.update(b"hello world");
-    let result = h.finish().unwrap();
-    // SHA-256 hex is always 64 characters
-    assert_eq!(result.len(), 64);
-    // Verify it's valid hex
-    assert!(result.chars().all(|c| c.is_ascii_hexdigit()));
-}
-
-#[test]
 fn hash_string_includes_null_terminator() {
-    // hash_string("abc") should equal update(b"abc\0")
     let mut h1 = Quickhash1::new();
     h1.hash_string("abc");
     let r1 = h1.finish().unwrap();
@@ -70,7 +58,6 @@ fn disabled_hash_returns_none() {
 
 #[test]
 fn hash_file_part() {
-    // Write "0123456789" to temp file, hash bytes 2..7 ("23456")
     let mut tmp = NamedTempFile::new().unwrap();
     tmp.write_all(b"0123456789").unwrap();
     tmp.flush().unwrap();
@@ -79,7 +66,6 @@ fn hash_file_part() {
     h1.hash_file_part(tmp.path(), 2, Some(5)).unwrap();
     let r1 = h1.finish().unwrap();
 
-    // Compare with direct hash of "23456"
     let mut h2 = Quickhash1::new();
     h2.update(b"23456");
     let r2 = h2.finish().unwrap();
@@ -107,6 +93,45 @@ fn hash_file_part_range_past_eof_errors() {
     let mut h = Quickhash1::new();
     let err = h.hash_file_part(tmp.path(), 8, Some(5)).unwrap_err();
     assert!(err.to_string().contains("only 2 bytes remain"));
+}
+
+#[test]
+fn hash_exact_consumes_only_the_requested_bytes() {
+    let mut hash = Quickhash1::new();
+    hash.update(b"prefix");
+    let mut reader: &[u8] = b"abcdefg";
+
+    hash.hash_exact(&mut reader, 5, &mut [0; 2], |unread| {
+        format!("{unread} bytes unread")
+    })
+    .unwrap();
+
+    assert_eq!(reader, b"fg");
+    let mut expected = Quickhash1::new();
+    expected.update(b"prefixabcde");
+    assert_eq!(hash.finish(), expected.finish());
+}
+
+#[test]
+fn hash_exact_rejects_early_eof_without_changing_state() {
+    // The second length has zero low 32 bits, so a truncating cast would read nothing.
+    for len in [8, 1_u64 << 32] {
+        let mut hash = Quickhash1::new();
+        hash.update(b"prefix");
+        let mut reader: &[u8] = b"abcde";
+
+        let error = hash
+            .hash_exact(&mut reader, len, &mut [0; 2], |unread| {
+                format!("{unread} bytes unread")
+            })
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(error.to_string(), format!("{} bytes unread", len - 5));
+        let mut expected = Quickhash1::new();
+        expected.update(b"prefix");
+        assert_eq!(hash.finish(), expected.finish());
+    }
 }
 
 #[test]

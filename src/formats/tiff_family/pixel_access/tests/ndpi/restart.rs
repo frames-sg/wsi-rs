@@ -49,23 +49,7 @@ fn strict_device_read_rejects_ndpi_jpeg_restart_tile() {
         eprintln!("skipping CUDA NDPI device test; J2K_REQUIRE_CUDA_RUNTIME is unset");
         return;
     }
-    let (file, jpeg_header, strip_byte_count) = build_ndpi_scan_data_tiff_from_blobs(
-        128,
-        16,
-        &[[240, 20, 20], [20, 220, 20], [20, 20, 230], [220, 220, 30]],
-        false,
-    );
-    let container = Arc::new(TiffContainer::open(file.path()).unwrap());
-    let ifd_id = *container.top_ifds().first().unwrap();
-    let layout = build_test_ndpi_layout_from_header(TestNdpiJpegLayout {
-        ifd_id,
-        dimensions: (128, 16),
-        virtual_tile: (64, 8),
-        tile_grid: (2, 2),
-        jpeg_header,
-        strip_byte_count,
-    });
-    let reader = TiffPixelReader::new(container, layout);
+    let reader = build_test_ndpi_restart_reader(false);
 
     let requests = [TileRequest {
         scene: 0usize.into(),
@@ -157,8 +141,7 @@ fn ndpi_raw_compressed_display_tile_retiles_restart_jpeg_segments_without_pixel_
         let (file, mut jpeg_header, strip_byte_count) =
             build_ndpi_scan_data_tiff_from_blobs(128, 16, &colors, false);
         if rgb_components {
-            // Treat the fixture's component samples as untransformed RGB. The
-            // reader and the retiled codestream must preserve that interpretation.
+            // Mark the fixture's component samples as untransformed RGB.
             jpeg_header = crate::test_support::jpeg_without_jfif(&jpeg_header);
             jpeg_header.splice(
                 2..2,
@@ -220,8 +203,6 @@ fn ndpi_raw_compressed_display_tile_retiles_restart_jpeg_segments_without_pixel_
             None,
             raw.width(),
             raw.height(),
-            None,
-            None,
             J2kColorTransform::Auto,
         )
         .expect("decode retiled NDPI JPEG frame");
@@ -270,8 +251,6 @@ fn ndpi_retile_window_holds_only_the_frames_quantized_mcu_columns() {
         assert_eq!(cut.quantized_blocks, expected);
     }
 
-    // Frame origins and crop starts off the 16-pixel MCU grid are refused,
-    // and so is a crop past the tile, before any coefficient is copied.
     for (origin, crop_start_x, crop_width, expected) in [
         ((168, 48), 32, 48, "MCU-aligned frame origins (mcu 16x16)"),
         ((160, 40), 32, 48, "MCU-aligned frame origins (mcu 16x16)"),
@@ -292,22 +271,8 @@ fn ndpi_retile_window_holds_only_the_frames_quantized_mcu_columns() {
 
 #[test]
 fn ndpi_raw_compressed_display_tile_retiles_frames_that_start_inside_a_native_tile() {
-    let colors = [[240, 20, 20], [20, 220, 20], [20, 20, 230], [220, 220, 30]];
-    let (file, jpeg_header, strip_byte_count) =
-        build_ndpi_scan_data_tiff_from_blobs(128, 16, &colors, false);
-    let container = Arc::new(TiffContainer::open(file.path()).unwrap());
-    let ifd_id = *container.top_ifds().first().unwrap();
-    let layout = build_test_ndpi_layout_from_header(TestNdpiJpegLayout {
-        ifd_id,
-        dimensions: (128, 16),
-        virtual_tile: (64, 8),
-        tile_grid: (2, 2),
-        jpeg_header,
-        strip_byte_count,
-    });
-    let reader = TiffPixelReader::new(container, layout);
-    // 96-pixel frames: the first takes native tile 0 and the left half of
-    // tile 1, the second starts 32 pixels into tile 1.
+    let reader = build_test_ndpi_restart_reader(false);
+    // The second 96-pixel frame starts 32 pixels into native tile 1.
     for (col, width) in [(0, 96), (1, 32)] {
         let request = TileViewRequest::new(0usize, 0usize, 0u32, col, 0, 96, 16);
         let raw = reader.read_raw_compressed_display_tile(&request).unwrap();
@@ -317,8 +282,6 @@ fn ndpi_raw_compressed_display_tile_retiles_frames_that_start_inside_a_native_ti
             None,
             raw.width(),
             raw.height(),
-            None,
-            None,
             J2kColorTransform::Auto,
         )
         .expect("decode retiled NDPI JPEG frame");
@@ -331,7 +294,6 @@ fn ndpi_raw_compressed_display_tile_retiles_frames_that_start_inside_a_native_ti
     }
 }
 
-/// A textured `width` x `height` JPEG, as one native NDPI tile.
 fn retile_source(
     width: u16,
     height: u16,
@@ -361,7 +323,6 @@ fn ndpi_retile_assembly_refuses_segments_that_do_not_form_the_frame() {
         image: extract_ndpi_retile_window(jpeg, (0, 0), 0, crop_width).unwrap(),
     };
     let tile = rgb(64, 8, 90);
-    // One native tile wide and tall, unless stated otherwise.
     let build = |segments: &[NdpiDctRetileSegment], native_col_end, native_row_end| {
         build_ndpi_retiled_dct_image(
             &request,
@@ -446,7 +407,6 @@ fn ndpi_retile_assembly_refuses_segments_that_do_not_form_the_frame() {
         };
         assert!(error.contains(expected), "{expected}: {error}");
     }
-    // A later segment of another coding mode is refused too.
     let mixed = [
         segment(&tile, 0, 32),
         segment(&retile_source(64, 8, 90, JpegColorType::Rgb, true), 0, 32),

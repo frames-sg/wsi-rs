@@ -11,8 +11,8 @@ use super::checksum::{
 };
 use super::process_metrics::PEAK_RSS_METRIC;
 use super::schema::{CaptureDocument, CaptureWorkload};
+use super::GATED_REPEAT_COUNT;
 
-const REQUIRED_REPEAT_COUNT: usize = 5;
 const REQUIRED_REGRESSED_REPEATS: usize = 3;
 pub(super) const REGRESSION_RATIO: f64 = 1.05;
 const THROUGHPUT_FLOOR_RATIO: f64 = 0.95;
@@ -47,14 +47,14 @@ const DIAGNOSTIC_METRICS: [DiagnosticMetric; 8] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct MetricKey {
-    slide_path: String,
-    alias: String,
-    format: String,
-    benchmark_group: String,
-    workload: String,
-    worker_count: u64,
-    metric: &'static str,
+pub(super) struct MetricKey {
+    pub(super) slide_path: String,
+    pub(super) alias: String,
+    pub(super) format: String,
+    pub(super) benchmark_group: String,
+    pub(super) workload: String,
+    pub(super) worker_count: u64,
+    pub(super) metric: &'static str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,28 +84,9 @@ impl DiagnosticMetric {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Regression {
-    slide_path: String,
-    alias: String,
-    format: String,
-    benchmark_group: String,
-    workload: String,
-    worker_count: u64,
-    metric: &'static str,
-    comparable_runs: usize,
-    regressed_runs: usize,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct MetricSummary {
-    pub(super) slide_path: String,
-    pub(super) alias: String,
-    pub(super) format: String,
-    pub(super) benchmark_group: String,
-    pub(super) workload: String,
-    pub(super) worker_count: u64,
-    pub(super) metric: &'static str,
+    pub(super) cell: MetricKey,
     pub(super) comparable_runs: usize,
     pub(super) regressed_runs: usize,
     pub(super) median_before: u64,
@@ -119,8 +100,7 @@ pub(in crate::commands) fn compare(args: Vec<String>) -> Result<(), String> {
     }
     let before_json = read_json(Path::new(&args[0]))?;
     let after_json = read_json(Path::new(&args[1]))?;
-    // Each capture is parsed once. The first is checked before the second is
-    // parsed, so its errors are reported first.
+    // Report errors in the first capture before parsing the second.
     let before = CaptureDocument::parse(&before_json)?;
     validate_capture_checksums(&before)?;
     let after = CaptureDocument::parse(&after_json)?;
@@ -155,13 +135,13 @@ pub(in crate::commands) fn compare(args: Vec<String>) -> Result<(), String> {
         for summary in &summaries {
             println!(
                 "{} alias={} format={} group={} workers={} {} {} median_before={} median_after={} ratio={:.3} regressed_runs={}/{}",
-                summary.slide_path,
-                summary.alias,
-                summary.format,
-                summary.benchmark_group,
-                summary.worker_count,
-                summary.workload,
-                summary.metric,
+                summary.cell.slide_path,
+                summary.cell.alias,
+                summary.cell.format,
+                summary.cell.benchmark_group,
+                summary.cell.worker_count,
+                summary.cell.workload,
+                summary.cell.metric,
                 summary.median_before,
                 summary.median_after,
                 summary.ratio,
@@ -184,13 +164,13 @@ pub(in crate::commands) fn compare(args: Vec<String>) -> Result<(), String> {
     for regression in &regressions {
         println!(
             "{} alias={} format={} group={} workers={} {} {} regressed in {}/{} comparable runs",
-            regression.slide_path,
-            regression.alias,
-            regression.format,
-            regression.benchmark_group,
-            regression.worker_count,
-            regression.workload,
-            regression.metric,
+            regression.cell.slide_path,
+            regression.cell.alias,
+            regression.cell.format,
+            regression.cell.benchmark_group,
+            regression.cell.worker_count,
+            regression.cell.workload,
+            regression.cell.metric,
             regression.regressed_runs,
             regression.comparable_runs
         );
@@ -233,30 +213,28 @@ fn comparable_previous_summaries(
     for (slide, workers, workload) in &changed {
         println!("{slide} workers={workers} {workload}: pixels changed; previous timing is not equivalent, OpenSlide numerical and performance gates apply");
     }
-    // Input validation above requires bound OpenSlide numerical evidence for
-    // every changed output. Comparing its timing with an older, different
-    // image would penalize correctness fixes. Whole-process RSS is likewise
-    // comparable only when that process performed the same image work.
+    // `validate_same_engine_inputs` already requires OpenSlide evidence for changed pixels.
+    // Comparing their timing or process RSS would penalize correctness fixes.
     let comparable = summaries
         .into_iter()
         .filter(|summary| {
-            if summary.workload == PROCESS_METRICS_WORKLOAD {
+            if summary.cell.workload == PROCESS_METRICS_WORKLOAD {
                 !changed.iter().any(|(slide, workers, _)| {
-                    slide == &summary.slide_path && *workers == summary.worker_count
+                    slide == &summary.cell.slide_path && *workers == summary.cell.worker_count
                 })
             } else {
                 !changed.contains(&(
-                    summary.slide_path.clone(),
-                    summary.worker_count,
-                    summary.workload.clone(),
+                    summary.cell.slide_path.clone(),
+                    summary.cell.worker_count,
+                    summary.cell.workload.clone(),
                 ))
             }
         })
         .collect::<Vec<_>>();
     if !comparable.iter().any(|summary| {
-        summary.workload != PROCESS_METRICS_WORKLOAD
-            && summary.workload != "open_latency"
-            && is_previous_release_gate_metric(summary.metric)
+        summary.cell.workload != PROCESS_METRICS_WORKLOAD
+            && summary.cell.workload != "open_latency"
+            && is_previous_release_gate_metric(summary.cell.metric)
     }) {
         return Err("previous-release comparison has no equivalent image workloads".into());
     }
@@ -271,9 +249,9 @@ fn validate_same_engine_inputs(
     validate_declared_capture_plan(after)?;
     for (label, capture) in [("baseline", before), ("candidate", after)] {
         let repeats = capture.repeat_count;
-        if repeats != REQUIRED_REPEAT_COUNT as u64 {
+        if repeats != u64::from(GATED_REPEAT_COUNT) {
             return Err(format!(
-                "previous-release comparison {label} requires exactly {REQUIRED_REPEAT_COUNT} repeats, found {repeats}"
+                "previous-release comparison {label} requires exactly {GATED_REPEAT_COUNT} repeats, found {repeats}"
             ));
         }
     }
@@ -303,23 +281,13 @@ pub(super) fn comparison_summaries(
     before: &CaptureDocument,
     after: &CaptureDocument,
 ) -> Result<Vec<MetricSummary>, String> {
-    let include_process_metrics = workload_sets_match(before, after);
-    let before_metrics = metric_map(before, include_process_metrics)?;
-    let after_metrics = metric_map(after, include_process_metrics)?;
+    let before_metrics = metric_map(before)?;
+    let after_metrics = metric_map(after)?;
     let mut groups: BTreeMap<MetricKey, Vec<MetricPair>> = BTreeMap::new();
 
     for (key, before_value) in before_metrics {
         if let Some(after_value) = after_metrics.get(&key) {
-            let group_key = MetricKey {
-                slide_path: key.slide_path,
-                alias: key.alias,
-                format: key.format,
-                benchmark_group: key.benchmark_group,
-                workload: key.workload,
-                worker_count: key.worker_count,
-                metric: key.metric,
-            };
-            groups.entry(group_key).or_default().push(MetricPair {
+            groups.entry(key.cell).or_default().push(MetricPair {
                 before: before_value,
                 after: *after_value,
             });
@@ -329,7 +297,7 @@ pub(super) fn comparison_summaries(
     Ok(groups
         .into_iter()
         .filter_map(|(key, pairs)| {
-            if pairs.len() < REQUIRED_REPEAT_COUNT {
+            if pairs.len() < GATED_REPEAT_COUNT as usize {
                 return None;
             }
             let regressed = pairs
@@ -342,13 +310,7 @@ pub(super) fn comparison_summaries(
             let median_after = median_u64(&mut after_values)?;
             let ratio = metric_ratio(median_before, median_after);
             Some(MetricSummary {
-                slide_path: key.slide_path,
-                alias: key.alias,
-                format: key.format,
-                benchmark_group: key.benchmark_group,
-                workload: key.workload,
-                worker_count: key.worker_count,
-                metric: key.metric,
+                cell: key,
                 comparable_runs: pairs.len(),
                 regressed_runs: regressed,
                 median_before,
@@ -368,27 +330,17 @@ fn metric_pair_regressed(metric: &str, pair: &MetricPair) -> bool {
     }
 }
 
-fn regressions_from_summaries(summaries: &[MetricSummary]) -> Vec<Regression> {
+fn regressions_from_summaries(summaries: &[MetricSummary]) -> Vec<MetricSummary> {
     summaries
         .iter()
         .filter(|summary| metric_summary_regressed(summary))
-        .map(|summary| Regression {
-            slide_path: summary.slide_path.clone(),
-            alias: summary.alias.clone(),
-            format: summary.format.clone(),
-            benchmark_group: summary.benchmark_group.clone(),
-            workload: summary.workload.clone(),
-            worker_count: summary.worker_count,
-            metric: summary.metric,
-            comparable_runs: summary.comparable_runs,
-            regressed_runs: summary.regressed_runs,
-        })
+        .cloned()
         .collect()
 }
 
 fn metric_summary_regressed(summary: &MetricSummary) -> bool {
-    is_previous_release_gate_metric(summary.metric)
-        && summary.comparable_runs >= REQUIRED_REPEAT_COUNT
+    is_previous_release_gate_metric(summary.cell.metric)
+        && summary.comparable_runs >= GATED_REPEAT_COUNT as usize
         && summary.regressed_runs >= REQUIRED_REGRESSED_REPEATS
 }
 
@@ -407,42 +359,13 @@ fn metric_ratio(before: u64, after: u64) -> f64 {
     }
 }
 
-fn workload_sets_match(before: &CaptureDocument, after: &CaptureDocument) -> bool {
-    capture_workload_set(before) == capture_workload_set(after)
-}
-
-fn capture_workload_set(capture: &CaptureDocument) -> BTreeSet<String> {
-    let declared = if capture.metadata.benchmark.planned_workloads.is_empty() {
-        &capture.metadata.benchmark.workloads
-    } else {
-        &capture.metadata.benchmark.planned_workloads
-    };
-    if !declared.is_empty() {
-        return declared.iter().cloned().collect();
-    }
-    capture
-        .runs
-        .iter()
-        .flat_map(|run| run.workloads.iter().map(|workload| workload.name.clone()))
-        .collect()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RunMetricKey {
-    slide_path: String,
-    alias: String,
-    format: String,
-    benchmark_group: String,
-    workload: String,
-    worker_count: u64,
+    cell: MetricKey,
     repeat_index: u32,
-    metric: &'static str,
 }
 
-fn metric_map(
-    capture: &CaptureDocument,
-    include_process_metrics: bool,
-) -> Result<BTreeMap<RunMetricKey, u64>, String> {
+fn metric_map(capture: &CaptureDocument) -> Result<BTreeMap<RunMetricKey, u64>, String> {
     capture.require_runs()?;
     let mut out = BTreeMap::new();
     for run in &capture.runs {
@@ -456,14 +379,16 @@ fn metric_map(
                 u32::try_from(value).map_err(|_| format!("repeat_index {value} exceeds u32"))
             })?;
         let key = |workload: &str, metric: &'static str| RunMetricKey {
-            slide_path: run.slide_path.clone(),
-            alias: run.alias().to_string(),
-            format: run.format().to_string(),
-            benchmark_group: run.benchmark_group().to_string(),
-            workload: workload.to_string(),
-            worker_count: run.worker_count(),
+            cell: MetricKey {
+                slide_path: run.slide_path.clone(),
+                alias: run.alias().to_string(),
+                format: run.format().to_string(),
+                benchmark_group: run.benchmark_group().to_string(),
+                workload: workload.to_string(),
+                worker_count: run.worker_count(),
+                metric,
+            },
             repeat_index,
-            metric,
         };
         for workload in &run.workloads {
             if workload.name.is_empty() {
@@ -490,10 +415,8 @@ fn metric_map(
                 out.insert(key(&workload.name, diagnostic.metric), value);
             }
         }
-        if include_process_metrics {
-            if let Some(value) = run.peak_rss_bytes {
-                out.insert(key(PROCESS_METRICS_WORKLOAD, PEAK_RSS_METRIC), value);
-            }
+        if let Some(value) = run.peak_rss_bytes {
+            out.insert(key(PROCESS_METRICS_WORKLOAD, PEAK_RSS_METRIC), value);
         }
     }
     Ok(out)

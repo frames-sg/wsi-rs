@@ -13,25 +13,12 @@ use super::scene::EtsScene;
 use super::*;
 use crate::core::registry::{OpenBudget, Slide};
 use crate::core::types::*;
+use crate::test_support::{expect_error, invalid_slide_message};
 
 mod fixtures;
 mod locations;
 
 use fixtures::*;
-
-fn invalid_slide_message(error: WsiError) -> String {
-    match error {
-        WsiError::InvalidSlide { message, .. } => message,
-        other => panic!("expected InvalidSlide, got {other:?}"),
-    }
-}
-
-fn expect_wsi_error<T>(result: Result<T, WsiError>, context: &str) -> WsiError {
-    match result {
-        Ok(_) => panic!("{context}"),
-        Err(error) => error,
-    }
-}
 
 #[test]
 fn configured_tile_index_limit_is_enforced_across_ets_scenes() {
@@ -44,7 +31,7 @@ fn configured_tile_index_limit_is_enforced_across_ets_scenes() {
         .expect("nonzero tile-index limit");
     let config = BackendOpenConfig::new(crate::CacheConfig::deterministic(), limits);
 
-    let error = expect_wsi_error(
+    let error = expect_error(
         OlympusVsiBackend.open_with_config(&fixture.path, config),
         "tiny configured tile-index limit must reject ETS before allocation",
     );
@@ -346,7 +333,7 @@ fn stored_ets_tiles_are_jp2k_passthrough_sources_and_sparse_tiles_are_not() {
 }
 
 #[test]
-fn raw_ets_tiles_describe_their_declared_samples() {
+fn stored_ets_tiles_describe_their_declared_samples() {
     for (pixel_type, samples_per_pixel, expected) in [
         (
             3,
@@ -367,15 +354,28 @@ fn raw_ets_tiles_describe_their_declared_samples() {
         };
         let fixture = write_vsi_fixture(&[("scene", spec)]);
         let reader = OlympusVsiBackend.open(&fixture.path).unwrap();
-        let raw = reader.read_raw_compressed_tile(&TileRequest::new(0, 0, 0, 1, 0));
+        let stored = TileRequest::new(0, 0, 0, 1, 0);
+        let raw = reader.read_raw_compressed_tile(&stored);
+        let location = reader.tile_location(&stored);
         match expected {
             Some((bits, samples, photometric)) => {
                 let raw = raw.unwrap();
                 assert_eq!(raw.bits_allocated(), bits);
                 assert_eq!(raw.samples_per_pixel(), samples);
                 assert_eq!(raw.photometric_interpretation(), photometric);
+
+                let TileLocation::Stored(tile) = location.unwrap() else {
+                    panic!("tile (1, 0) is stored");
+                };
+                let codec = tile.single_unit().unwrap().codec();
+                assert_eq!(codec.bits_per_sample(), bits);
+                assert_eq!(codec.samples_per_pixel(), samples);
+                assert_eq!(codec.photometric_interpretation(), photometric);
             }
-            None => assert!(matches!(raw, Err(WsiError::Unsupported { .. }))),
+            None => {
+                assert!(matches!(raw, Err(WsiError::Unsupported { .. })));
+                assert!(matches!(location, Err(WsiError::Unsupported { .. })));
+            }
         }
     }
 }
@@ -570,7 +570,7 @@ fn open_reports_missing_companion_and_missing_ets_files() {
     let path = temp.path().join("orphan.vsi");
     drop(cfb::create(&path).expect("create minimal compound VSI file"));
 
-    let error = expect_wsi_error(
+    let error = expect_error(
         OlympusVsiBackend.open(&path),
         "missing companion directory must fail",
     );
@@ -580,7 +580,7 @@ fn open_reports_missing_companion_and_missing_ets_files() {
     ));
 
     fs::create_dir(temp.path().join("_orphan_")).expect("create empty companion directory");
-    let error = expect_wsi_error(
+    let error = expect_error(
         OlympusVsiBackend.open(&path),
         "companion without ETS must fail",
     );
@@ -607,7 +607,7 @@ fn parser_rejects_invalid_headers_and_chunk_tables() {
 
     for (label, bytes, expected) in cases {
         let (_temp, path) = write_ets(&bytes);
-        let message = invalid_slide_message(expect_wsi_error(EtsScene::parse(&path), label));
+        let message = invalid_slide_message(expect_error(EtsScene::parse(&path), label));
         assert!(message.contains(expected), "{label}: {message}");
     }
 }
@@ -672,7 +672,7 @@ fn parser_rejects_unsupported_compression_and_invalid_chunk_records() {
 
     for (spec, expected) in cases {
         let (_temp, path) = write_ets(&build_ets(&spec));
-        let error = expect_wsi_error(EtsScene::parse(&path), expected);
+        let error = expect_error(EtsScene::parse(&path), expected);
         if let WsiError::InvalidSlide {
             path: error_path, ..
         } = &error

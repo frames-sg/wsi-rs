@@ -26,6 +26,19 @@ fn svcache_round_trips_single_tile() {
         .unwrap();
 
     assert_eq!(decoded.data.as_u8().unwrap(), &[10, 20, 30]);
+
+    // Persisted dataset IDs depend on the path and the metadata bytes on disk.
+    let stored = std::fs::read(&out_path).unwrap();
+    let metadata_len = u64::from_le_bytes(stored[8..16].try_into().unwrap());
+    let metadata_end = 16 + usize::try_from(metadata_len).unwrap();
+    let digest = Sha256::new()
+        .chain_update(out_path.to_string_lossy().as_bytes())
+        .chain_update(Sha256::digest(&stored[16..metadata_end]))
+        .finalize();
+    assert_eq!(
+        reader.dataset().id,
+        DatasetId::new(u128::from_le_bytes(digest[..16].try_into().unwrap()))
+    );
 }
 
 #[test]
@@ -263,7 +276,7 @@ fn reader_concurrent_payload_reads_preserve_checksums_and_lock_recovery() {
         path: path.clone(),
         file: PositionedFile::new(file),
         payload_start,
-        dataset: super::super::storage::dataset_from_metadata(&path, &metadata),
+        dataset: stored_dataset(&path, &metadata),
         metadata,
         associated_index: HashMap::new(),
         encoded_unit_bytes: u64::MAX,
@@ -399,8 +412,6 @@ fn configured_index_limit_accounts_for_each_restored_icc_reference() {
     ));
 }
 
-/// The index charge is every table, every stored ICC profile, and one more
-/// copy of a profile for each reference that restores it.
 #[test]
 fn index_limit_charges_each_table_profile_and_restored_profile_copy() {
     use std::mem::size_of;
@@ -474,8 +485,6 @@ fn index_limit_charges_each_table_profile_and_restored_profile_copy() {
     }
 }
 
-/// A level stores its planes one after another: z varies fastest, then c,
-/// then t. Each tile here holds its own index as its sample.
 #[test]
 fn reader_addresses_each_plane_by_z_then_c_then_t() {
     let (z_planes, c_planes, t_planes, tiles_across) = (2_u32, 3_u32, 2_u32, 2_u32);

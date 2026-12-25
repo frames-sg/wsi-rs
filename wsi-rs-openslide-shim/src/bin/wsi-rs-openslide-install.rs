@@ -71,18 +71,11 @@ fn usage(message: &str) -> String {
 }
 
 fn default_prefix() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        PathBuf::from("/opt/homebrew")
-    }
-    #[cfg(target_os = "linux")]
-    {
-        PathBuf::from("/usr/local")
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        PathBuf::from("/usr/local")
-    }
+    PathBuf::from(if cfg!(target_os = "macos") {
+        "/opt/homebrew"
+    } else {
+        "/usr/local"
+    })
 }
 
 fn current_stamp() -> Result<u64, String> {

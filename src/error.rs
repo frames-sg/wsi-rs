@@ -46,7 +46,6 @@ pub enum WsiError {
         limit: u64,
     },
 
-    // --- New variants for multi-dimensional engine ---
     #[error("scene index {index} out of range (dataset has {count} scenes)")]
     SceneOutOfRange { index: usize, count: usize },
 
@@ -86,7 +85,6 @@ pub enum WsiError {
 }
 
 impl WsiError {
-    /// `InvalidSlide` for the file at `path`.
     pub(crate) fn invalid_slide(path: &Path, message: impl Into<String>) -> Self {
         Self::InvalidSlide {
             path: path.to_path_buf(),
@@ -94,7 +92,6 @@ impl WsiError {
         }
     }
 
-    /// `IoWithPath` for an I/O failure on the file at `path`.
     pub(crate) fn io_with_path(path: &Path, source: std::io::Error) -> Self {
         Self::IoWithPath {
             source: Arc::new(source),
@@ -102,7 +99,6 @@ impl WsiError {
         }
     }
 
-    /// `TileRead` at the column, row and level that `req` names.
     pub(crate) fn tile_read(req: &TileRequest, reason: impl Into<String>) -> Self {
         Self::TileRead {
             col: req.col,
@@ -112,8 +108,6 @@ impl WsiError {
         }
     }
 
-    /// `TileRead` at the column, row and level that the display tile `req`
-    /// names.
     pub(crate) fn display_tile_read(req: &TileViewRequest, reason: impl Into<String>) -> Self {
         Self::TileRead {
             col: req.col,
@@ -123,8 +117,6 @@ impl WsiError {
         }
     }
 
-    /// This error when it is already a `TileRead`; any other error becomes a
-    /// `TileRead` at `req` with that error's message as the reason.
     pub(crate) fn or_tile_read(self, req: &TileRequest) -> Self {
         match self {
             Self::TileRead { .. } => self,

@@ -1,6 +1,6 @@
 use super::fixtures::main_fixture;
 use crate::formats::zeiss::attachments::{
-    associated_name, decode_associated_attachment, guid_bytes, probe_associated_attachment,
+    associated_name, decode_associated_attachment, probe_associated_attachment,
 };
 use crate::formats::zeiss::container::CziContainer;
 
@@ -15,24 +15,6 @@ fn associated_names_match_only_the_three_supported_zeiss_roles() {
 }
 
 #[test]
-fn guid_bytes_follow_czi_field_endianness_and_reject_malformed_values() {
-    assert_eq!(
-        guid_bytes("00112233-4455-6677-8899-aabbccddeeff").expect("valid GUID"),
-        [
-            0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-            0xee, 0xff,
-        ]
-    );
-    let shape_error = guid_bytes("not-a-guid").expect_err("invalid GUID shape");
-    assert!(shape_error
-        .to_string()
-        .contains("unexpected Zeiss GUID format"));
-    let hex_error =
-        guid_bytes("0011223x-4455-6677-8899-aabbccddeeff").expect_err("invalid GUID hex");
-    assert!(hex_error.to_string().contains("invalid GUID hex"));
-}
-
-#[test]
 fn unknown_attachments_are_ignored_and_jpeg_probe_falls_back_to_decode() {
     let fixture = main_fixture();
     let mut czi = CziContainer::open(fixture.path()).expect("open fixture with attachments");
@@ -42,8 +24,9 @@ fn unknown_attachments_are_ignored_and_jpeg_probe_falls_back_to_decode() {
         .find(|attachment| attachment.name == "Ignored")
         .expect("unknown attachment")
         .clone();
+    let limits = crate::SlideLimits::default();
     assert!(
-        decode_associated_attachment(&mut czi, &unknown, crate::SlideLimits::default())
+        decode_associated_attachment(fixture.path(), &mut czi, &unknown, limits)
             .expect("ignore unknown attachment")
             .is_none()
     );
@@ -58,7 +41,7 @@ fn unknown_attachments_are_ignored_and_jpeg_probe_falls_back_to_decode() {
         std::path::Path::new("missing-source.czi"),
         &mut czi,
         &label,
-        crate::SlideLimits::default(),
+        limits,
     )
     .expect("fallback label decode")
     .expect("supported label metadata");
@@ -89,8 +72,9 @@ fn embedded_attachment_probe_preserves_typed_metadata_without_composing_pixels()
         );
         let mut czi = CziContainer::open(fixture.path()).unwrap();
         let attachment = czi.attachments()[0].clone();
+        let limits = crate::SlideLimits::default();
         let (expected, pixels) =
-            decode_associated_attachment(&mut czi, &attachment, crate::SlideLimits::default())
+            decode_associated_attachment(fixture.path(), &mut czi, &attachment, limits)
                 .unwrap()
                 .unwrap();
         match pixel_type {
@@ -103,14 +87,9 @@ fn embedded_attachment_probe_preserves_typed_metadata_without_composing_pixels()
             _ => unreachable!(),
         }
         let composed_before = test_count(Event::ZeissEmbeddedComposedPixels);
-        let actual = probe_associated_attachment(
-            fixture.path(),
-            &mut czi,
-            &attachment,
-            crate::SlideLimits::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let actual = probe_associated_attachment(fixture.path(), &mut czi, &attachment, limits)
+            .unwrap()
+            .unwrap();
         assert_eq!(actual.dimensions, expected.dimensions);
         assert_eq!(actual.sample_type, expected.sample_type);
         assert_eq!(actual.channels, expected.channels);
@@ -134,10 +113,15 @@ fn embedded_attachment_probe_keeps_payload_and_pixel_contract_errors() {
     unsupported.compression = 5;
     let mut typed = SubblockSpec::bgr24(1, 0, 1, 1, vec![0; 6]);
     typed.pixel_type = 4;
-    for sources in [
-        vec![short],
-        vec![unsupported],
-        vec![SubblockSpec::bgr24(0, 0, 1, 1, vec![0; 3]), typed],
+    let overflowing = SubblockSpec::bgr24(i32::MAX, 0, 1, 1, vec![1, 2, 3]);
+    for (sources, fails_preflight) in [
+        (vec![short], false),
+        (vec![unsupported], false),
+        (
+            vec![SubblockSpec::bgr24(0, 0, 1, 1, vec![0; 3]), typed],
+            false,
+        ),
+        (vec![overflowing], true),
     ] {
         let embedded = build_czi_bytes(&sources, &[], &metadata_xml(2, 1));
         let fixture = write_fixture(
@@ -151,17 +135,17 @@ fn embedded_attachment_probe_keeps_payload_and_pixel_contract_errors() {
         );
         let mut czi = CziContainer::open(fixture.path()).unwrap();
         let attachment = czi.attachments()[0].clone();
-        let expected =
-            decode_associated_attachment(&mut czi, &attachment, crate::SlideLimits::default())
-                .unwrap_err();
-        let actual = probe_associated_attachment(
-            fixture.path(),
-            &mut czi,
-            &attachment,
-            crate::SlideLimits::default(),
-        )
-        .unwrap_err();
+        let limits = crate::SlideLimits::default();
+        let expected = decode_associated_attachment(fixture.path(), &mut czi, &attachment, limits)
+            .unwrap_err();
+        let actual =
+            probe_associated_attachment(fixture.path(), &mut czi, &attachment, limits).unwrap_err();
         assert_eq!(actual.to_string(), expected.to_string());
+        let names_slide = matches!(
+            &actual,
+            crate::WsiError::InvalidSlide { path, .. } if path == fixture.path()
+        );
+        assert_eq!(names_slide, fails_preflight, "{actual:?}");
     }
 }
 

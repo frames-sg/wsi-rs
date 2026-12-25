@@ -92,9 +92,8 @@ fn leica_reads_global_canvas_coordinates_at_each_level() {
         return;
     };
 
-    // These checksums were characterized through the pinned OpenSlide 4.0.1
-    // comparator using the manifest-pinned `leica-001` fixture. The level-3
-    // row also catches the per-level rounding of the Leica scene origin.
+    // Checksums come from pinned OpenSlide 4.0.1 on `leica-001`. The level-3 row
+    // also catches per-level rounding of the scene origin.
     let cases = [
         (10_778, 35_096, 0, 0x6bee_e660_f55a_7b29),
         (11_290, 35_608, 1, 0x4d30_582c_432c_9821),

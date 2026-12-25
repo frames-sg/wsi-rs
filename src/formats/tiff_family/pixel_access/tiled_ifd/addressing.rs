@@ -23,159 +23,63 @@ impl TiffPixelReader {
             .dataset
             .level(req.scene, req.series, req.level)?;
 
-        let tile_idx = match &level.tile_layout {
-            TileLayout::Regular {
-                tiles_across,
-                tiles_down,
-                ..
-            } => {
-                let (col, row) = checked_grid_tile(req, *tiles_across, *tiles_down)?;
-                (row * *tiles_across + col) as usize
+        // Both calls below follow a check that rejects negative coordinates.
+        let tile_index = |tiles_across: u64| {
+            (row as u64)
+                .checked_mul(tiles_across)
+                .and_then(|row_start| row_start.checked_add(col as u64))
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or_else(|| WsiError::tile_read(req, "TIFF tile index overflows usize"))
+        };
+
+        match (&level.tile_layout, level.regular_tile(req)?) {
+            (TileLayout::Regular { tiles_across, .. }, Some(tile)) => {
+                Ok((tile_index(*tiles_across)?, tile.width, tile.height))
             }
-            TileLayout::Irregular { tiles, .. } => {
+            (TileLayout::Irregular { tiles, .. }, _) => {
                 let entry = tiles.get(&(col, row)).ok_or_else(|| {
                     WsiError::tile_read(req, format!("no irregular tile at ({},{})", col, row))
                 })?;
-                if let Some(tile_idx) = entry.tiff_tile_index {
-                    tile_idx
-                } else {
-                    let image_width =
-                        self.container
-                            .get_u64(ifd_id, tags::IMAGE_WIDTH)
-                            .map_err(|err| {
-                                WsiError::tile_read(
-                                    req,
-                                    format!("failed to read tiled IFD image width: {err}"),
-                                )
-                            })?;
-                    let tile_width =
-                        self.container
-                            .get_u32(ifd_id, tags::TILE_WIDTH)
-                            .map_err(|err| {
-                                WsiError::tile_read(
-                                    req,
-                                    format!("failed to read tiled IFD tile width: {err}"),
-                                )
-                            })?;
-                    let tiles_across = image_width.div_ceil(tile_width as u64);
-                    if col < 0 || row < 0 {
+                let geometry = self
+                    .stored_tile_geometry(ifd_id)
+                    .map_err(|reason| WsiError::tile_read(req, reason))?;
+                let tile_idx = match entry.tiff_tile_index {
+                    Some(tile_idx) => tile_idx,
+                    None if col < 0 || row < 0 => {
                         return Err(WsiError::tile_read(
                             req,
                             "irregular tile row/col out of range for TIFF tile grid",
                         ));
                     }
-                    (row as u64 * tiles_across + col as u64) as usize
-                }
+                    None => tile_index(geometry.tiles_across)?,
+                };
+                let clip = |extent: u64, position: i64, size: u32| {
+                    let start = (position.max(0) as u64).saturating_mul(u64::from(size));
+                    extent.saturating_sub(start).min(u64::from(size)) as u32
+                };
+                Ok((
+                    tile_idx,
+                    clip(geometry.width, col, geometry.tile_width),
+                    clip(geometry.height, row, geometry.tile_height),
+                ))
             }
-            TileLayout::WholeLevel { .. } => {
-                return Err(WsiError::tile_read(
-                    req,
-                    "TiledIfd does not use WholeLevel layout",
-                ));
-            }
-        };
-
-        let (level_w, level_h) = level.dimensions;
-        let (tw, th) = match &level.tile_layout {
-            TileLayout::Regular {
-                tile_width,
-                tile_height,
-                ..
-            } => {
-                let tw =
-                    (*tile_width).min((level_w as u32).saturating_sub(col as u32 * *tile_width));
-                let th =
-                    (*tile_height).min((level_h as u32).saturating_sub(row as u32 * *tile_height));
-                (tw, th)
-            }
-            TileLayout::Irregular { .. } => {
-                let image_width =
-                    self.container
-                        .get_u64(ifd_id, tags::IMAGE_WIDTH)
-                        .map_err(|err| {
-                            WsiError::tile_read(
-                                req,
-                                format!("failed to read irregular TIFF image width: {err}"),
-                            )
-                        })?;
-                let image_height =
-                    self.container
-                        .get_u64(ifd_id, tags::IMAGE_LENGTH)
-                        .map_err(|err| {
-                            WsiError::tile_read(
-                                req,
-                                format!("failed to read irregular TIFF image height: {err}"),
-                            )
-                        })?;
-                let tile_width =
-                    self.container
-                        .get_u32(ifd_id, tags::TILE_WIDTH)
-                        .map_err(|err| {
-                            WsiError::tile_read(
-                                req,
-                                format!("failed to read irregular TIFF tile width: {err}"),
-                            )
-                        })?;
-                let tile_height =
-                    self.container
-                        .get_u32(ifd_id, tags::TILE_LENGTH)
-                        .map_err(|err| {
-                            WsiError::tile_read(
-                                req,
-                                format!("failed to read irregular TIFF tile height: {err}"),
-                            )
-                        })?;
-                let tw = tile_width.min(
-                    image_width
-                        .saturating_sub(col.max(0) as u64 * tile_width as u64)
-                        .try_into()
-                        .unwrap_or(u32::MAX),
-                );
-                let th = tile_height.min(
-                    image_height
-                        .saturating_sub(row.max(0) as u64 * tile_height as u64)
-                        .try_into()
-                        .unwrap_or(u32::MAX),
-                );
-                (tw, th)
-            }
-            _ => {
-                return Err(WsiError::tile_read(
-                    req,
-                    "unexpected tile layout for tiled IFD read",
-                ));
-            }
-        };
-
-        Ok((tile_idx, tw, th))
+            _ => Err(WsiError::tile_read(
+                req,
+                "TiledIfd does not use WholeLevel layout",
+            )),
+        }
     }
 
-    /// Read a tile from a TiledIfd source (standard TIFF tiled IFDs).
     pub(in super::super) fn read_tiled_ifd_tile(
         &self,
         req: &TileRequest,
         ifd_id: IfdId,
         jpeg_tables: Option<&[u8]>,
         compression: Compression,
-        backend: BackendRequest,
     ) -> Result<CpuTile, WsiError> {
-        let (tile_idx, tw, th) = self.tiled_ifd_tile_index_and_dimensions(req, ifd_id)?;
-        let (offsets, byte_counts) = self.tiled_ifd_offsets_and_byte_counts(ifd_id)?;
-        self.decode_tiled_ifd_tile_index(
-            ifd_id,
-            tile_idx,
-            jpeg_tables,
-            compression,
-            tw,
-            th,
-            offsets,
-            byte_counts,
-            backend,
-        )
-        .map_err(|err| match err {
-            WsiError::TileRead { .. } => err,
-            other => WsiError::tile_read(req, other.to_string()),
-        })
+        let span = self.tiled_ifd_tile_span(req, ifd_id)?;
+        self.decode_tiled_ifd_tile_span(ifd_id, span, jpeg_tables, compression)
+            .map_err(|err| err.or_tile_read(req))
     }
 
     pub(in super::super) fn tiled_ifd_offsets_and_byte_counts(
@@ -239,7 +143,6 @@ impl TiffPixelReader {
         height: u32,
         offsets: &[u64],
         byte_counts: &[u64],
-        backend: BackendRequest,
     ) -> Result<CpuTile, WsiError> {
         if tile_idx >= offsets.len() || tile_idx >= byte_counts.len() {
             return Err(WsiError::UnsupportedFormat(format!(
@@ -250,33 +153,38 @@ impl TiffPixelReader {
             )));
         }
 
-        let offset = offsets[tile_idx];
-        let byte_count = byte_counts[tile_idx];
-        if byte_count == 0 {
+        let span = TiledIfdTileSpan {
+            offset: offsets[tile_idx],
+            byte_count: byte_counts[tile_idx],
+            width,
+            height,
+        };
+        self.decode_tiled_ifd_tile_span(ifd_id, span, jpeg_tables, compression)
+    }
+
+    pub(in super::super) fn decode_tiled_ifd_tile_span(
+        &self,
+        ifd_id: IfdId,
+        span: TiledIfdTileSpan,
+        jpeg_tables: Option<&[u8]>,
+        compression: Compression,
+    ) -> Result<CpuTile, WsiError> {
+        let TiledIfdTileSpan { width, height, .. } = span;
+        if span.byte_count == 0 {
             return self.empty_tiled_ifd_tile(width, height);
         }
 
-        let tile_data = self
-            .container
-            .pread(offset, byte_count)
-            .map_err(|e| e.into_wsi_error(self.container.path()))?;
+        let tile_data = self.read_tiled_ifd_tile_span(span)?;
         match compression {
             Compression::Jpeg => {
                 self.decode_tiled_ifd_jpeg_tile_data(ifd_id, jpeg_tables, &tile_data, width, height)
             }
-            Compression::Jp2kRgb => decode_one_jp2k(Jp2kDecodeJob {
+            Compression::Jp2kRgb | Compression::Jp2kYcbcr => decode_one_jp2k(Jp2kDecodeJob {
                 data: Cow::Borrowed(&tile_data),
                 expected_width: width,
                 expected_height: height,
-                rgb_color_space: true,
-                backend,
-            }),
-            Compression::Jp2kYcbcr => decode_one_jp2k(Jp2kDecodeJob {
-                data: Cow::Borrowed(&tile_data),
-                expected_width: width,
-                expected_height: height,
-                rgb_color_space: false,
-                backend,
+                rgb_color_space: compression == Compression::Jp2kRgb,
+                backend: BackendRequest::Cpu,
             }),
             Compression::None
             | Compression::Lzw
@@ -333,7 +241,8 @@ impl TiffPixelReader {
         }
         let tile_data = self.read_tiled_ifd_tile_span(span)?;
         let (data, info) = standalone_jpeg_frame_owned(tile_data, jpeg_tables)?;
-        let photometric_interpretation = self.tiff_jpeg_raw_photometric(ifd_id, &data, &info)?;
+        let photometric_interpretation =
+            self.tiff_jpeg_raw_photometric_with_tables(ifd_id, &data, jpeg_tables, &info)?;
         if info.width < span.width || info.height < span.height {
             return Err(WsiError::tile_read(
                 req,
@@ -343,53 +252,41 @@ impl TiffPixelReader {
                 ),
             ));
         }
-        let builder = RawCompressedTile::builder(Compression::Jpeg)
+        Ok(RawCompressedTile::builder(Compression::Jpeg)
             .dimensions(info.width, info.height)
             .bits_allocated(info.bits_allocated)
             .samples_per_pixel(info.samples_per_pixel)
             .photometric_interpretation(photometric_interpretation)
-            .data(data);
-        // The JPEG commonly keeps the whole stored tile at the right and
-        // bottom edges; tile_region marks the clipped tile in it.
-        let builder = if (info.width, info.height) == (span.width, span.height) {
-            builder
-        } else {
-            builder.tile_region(PixelRect::new(0, 0, span.width, span.height))
-        };
-        Ok(builder.build()?)
+            // Edge JPEGs commonly keep the whole stored tile.
+            .tile_region_unless_whole(PixelRect::new(0, 0, span.width, span.height))
+            .data(data)
+            .build()?)
     }
 
-    /// The photometric interpretation of `data`, a standalone JPEG of
-    /// `ifd_id` whose SOF is `info`, as the TIFF JPEG decoder reads it: the
-    /// bitstream's color markers, then the TIFF Photometric tag.
+    /// [`Self::tiff_jpeg_raw_photometric_with_tables`] for IFDs without shared
+    /// tables, such as NDPI's.
     pub(in super::super) fn tiff_jpeg_raw_photometric(
         &self,
         ifd_id: IfdId,
         data: &[u8],
         info: &JpegFrameInfo,
     ) -> Result<EncodedTilePhotometricInterpretation, WsiError> {
-        let bitstream_hint = jpeg_bitstream_color_hint(data, None);
-        Ok(
-            if self.layout.dataset.properties.vendor() == Some("philips") {
-                match bitstream_hint {
-                    JpegBitstreamColorHint::Rgb => EncodedTilePhotometricInterpretation::Rgb,
-                    JpegBitstreamColorHint::YCbCr => {
-                        EncodedTilePhotometricInterpretation::YbrFull422
-                    }
-                    JpegBitstreamColorHint::RgbComponentIds012
-                    | JpegBitstreamColorHint::Unknown => info.photometric_interpretation,
-                }
-            } else {
-                let photometric = self
-                    .container
-                    .get_u32(ifd_id, tags::PHOTOMETRIC)
-                    .unwrap_or(2);
-                tiff_jpeg_encoded_photometric_interpretation(
-                    photometric,
-                    u32::from(info.samples_per_pixel),
-                    bitstream_hint,
-                )?
-            },
+        self.tiff_jpeg_raw_photometric_with_tables(ifd_id, data, None, info)
+    }
+
+    /// `jpeg_tables` are the IFD's stored tables. Merging them into `data` keeps
+    /// only DQT and DHT, but the decoder also follows their color markers.
+    pub(in super::super) fn tiff_jpeg_raw_photometric_with_tables(
+        &self,
+        ifd_id: IfdId,
+        data: &[u8],
+        jpeg_tables: Option<&[u8]>,
+        info: &JpegFrameInfo,
+    ) -> Result<EncodedTilePhotometricInterpretation, WsiError> {
+        self.tiff_jpeg_photometric(
+            self.container.get_u32(ifd_id, tags::PHOTOMETRIC).ok(),
+            u32::from(info.samples_per_pixel),
+            jpeg_bitstream_color_hint(data, jpeg_tables),
         )
     }
 
@@ -422,23 +319,18 @@ impl TiffPixelReader {
             ));
         }
 
-        let builder = RawCompressedTile::builder(compression)
+        Ok(RawCompressedTile::builder(compression)
             .dimensions(width, height)
             .bits_allocated(bits_allocated)
             .samples_per_pixel(samples_per_pixel)
             .photometric_interpretation(photometric_interpretation)
-            .data(data);
-        // Like JPEG, an edge codestream commonly keeps the whole stored tile.
-        let builder = if (width, height) == (span.width, span.height) {
-            builder
-        } else {
-            builder.tile_region(PixelRect::new(0, 0, span.width, span.height))
-        };
-        Ok(builder.build()?)
+            // Like JPEG, an edge codestream commonly keeps the whole stored tile.
+            .tile_region_unless_whole(PixelRect::new(0, 0, span.width, span.height))
+            .data(data)
+            .build()?)
     }
 
-    /// Bits, samples and photometric interpretation of `ifd_id`'s J2K
-    /// codestreams, from the TIFF tags and the J2K compression code.
+    /// Uses TIFF tags and the compression code, not the codestream header.
     pub(in super::super) fn tiled_ifd_jp2k_format(
         &self,
         ifd_id: IfdId,
@@ -455,39 +347,23 @@ impl TiffPixelReader {
                 ),
             });
         }
-        let bits_allocated = self
-            .container
-            .get_u32(ifd_id, tags::BITS_PER_SAMPLE)
-            .unwrap_or(8);
-        if bits_allocated == 0 || bits_allocated > u32::from(u16::MAX) {
+        let bits_allocated =
+            self.container
+                .bits_per_sample(ifd_id)
+                .map_err(|err| WsiError::Unsupported {
+                    reason: format!("J2K passthrough requires uniform bits per sample: {err}"),
+                })?;
+        if bits_allocated == 0 || bits_allocated > u64::from(u16::MAX) {
             return Err(WsiError::Unsupported {
                 reason: format!(
                     "J2K passthrough requires bits per sample to fit in u16, got {bits_allocated}"
                 ),
             });
         }
-        let photometric = self.container.get_u32(ifd_id, tags::PHOTOMETRIC).unwrap_or(
-            match (compression, samples_per_pixel) {
-                (_, 1) => 1,
-                (Compression::Jp2kYcbcr, _) => 6,
-                _ => 2,
-            },
-        );
         let photometric_interpretation = match samples_per_pixel {
             1 => EncodedTilePhotometricInterpretation::Monochrome2,
-            3 => match compression {
-                Compression::Jp2kRgb => EncodedTilePhotometricInterpretation::Rgb,
-                Compression::Jp2kYcbcr => EncodedTilePhotometricInterpretation::YbrFull422,
-                _ if photometric == 2 => EncodedTilePhotometricInterpretation::Rgb,
-                _ if photometric == 6 => EncodedTilePhotometricInterpretation::YbrFull422,
-                _ => {
-                    return Err(WsiError::Unsupported {
-                        reason: format!(
-                            "J2K passthrough does not support photometric interpretation {photometric}"
-                        ),
-                    });
-                }
-            },
+            3 if compression == Compression::Jp2kRgb => EncodedTilePhotometricInterpretation::Rgb,
+            3 => EncodedTilePhotometricInterpretation::YbrFull422,
             other => {
                 return Err(WsiError::Unsupported {
                     reason: format!("J2K passthrough supports 1 or 3 samples, got {other}"),

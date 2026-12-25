@@ -99,45 +99,40 @@ fn precomputed_fractional_sampling_matches_reference_pixels_and_alpha() {
             height: 16,
             channels: channels as usize,
         };
-        for pixman in [false, true] {
-            for origin in [
-                (-4.999, -3.25),
-                (-0.00390625, 0.5),
-                (0.25, 0.75),
-                (9.9, 10.125),
-                // Integral placements take the exact saturating copy path.
-                (0.0, 0.0),
-                (-3.0, 2.0),
-                (4.0, -5.0),
-            ] {
-                let mut actual = vec![0; shape.width * shape.height * shape.channels];
-                let mut expected = actual.clone();
-                let mut actual_alpha = vec![0.; shape.width * shape.height];
-                let mut expected_alpha = actual_alpha.clone();
-                for (x, y) in [origin, (origin.0 + 2.5, origin.1 - 1.75), origin] {
-                    let hit = hit(x, y, pixman);
-                    fractional_u8::blit_fractional_saturating_u8(
-                        &mut actual,
-                        &mut actual_alpha,
-                        tile.as_u8().unwrap(),
-                        &tile,
-                        &hit,
-                        shape,
-                    );
-                    fractional_u8::reference::blit_fractional_saturating_u8(
-                        &mut expected,
-                        &mut expected_alpha,
-                        tile.as_u8().unwrap(),
-                        &tile,
-                        &hit,
-                        shape,
-                    );
-                    assert_eq!(
-                        actual, expected,
-                        "channels={channels}, origin={origin:?}, pixman={pixman}"
-                    );
-                    assert_eq!(actual_alpha, expected_alpha);
-                }
+        for origin in [
+            (-4.999, -3.25),
+            (-0.00390625, 0.5),
+            (0.25, 0.75),
+            (9.9, 10.125),
+            // Integral placements take the exact saturating copy path.
+            (0.0, 0.0),
+            (-3.0, 2.0),
+            (4.0, -5.0),
+        ] {
+            let mut actual = vec![0; shape.width * shape.height * shape.channels];
+            let mut expected = actual.clone();
+            let mut actual_alpha = vec![0.; shape.width * shape.height];
+            let mut expected_alpha = actual_alpha.clone();
+            for (x, y) in [origin, (origin.0 + 2.5, origin.1 - 1.75), origin] {
+                let hit = hit(x, y, true);
+                fractional_u8::blit_fractional_saturating_u8(
+                    &mut actual,
+                    &mut actual_alpha,
+                    tile.as_u8().unwrap(),
+                    &tile,
+                    &hit,
+                    shape,
+                );
+                fractional_u8::reference::blit_fractional_saturating_u8(
+                    &mut expected,
+                    &mut expected_alpha,
+                    tile.as_u8().unwrap(),
+                    &tile,
+                    &hit,
+                    shape,
+                );
+                assert_eq!(actual, expected, "channels={channels}, origin={origin:?}");
+                assert_eq!(actual_alpha, expected_alpha);
             }
         }
     }
@@ -213,41 +208,39 @@ fn composition_performance() {
             }
         }
         let tile = make_tile(size as u32, size as u32, 3);
-        for pixman in [false, true] {
-            let hit = hit(-0.25, -0.75, pixman);
-            let run = |candidate: bool| {
-                let mut output = vec![0; samples];
-                let mut alpha = vec![0.; size * size];
-                if candidate {
-                    fractional_u8::blit_fractional_saturating_u8(
-                        &mut output,
-                        &mut alpha,
-                        black_box(tile.as_u8().unwrap()),
-                        &tile,
-                        &hit,
-                        shape,
-                    );
-                } else {
-                    fractional_u8::reference::blit_fractional_saturating_u8(
-                        &mut output,
-                        &mut alpha,
-                        black_box(tile.as_u8().unwrap()),
-                        &tile,
-                        &hit,
-                        shape,
-                    );
+        let hit = hit(-0.25, -0.75, true);
+        let run = |candidate: bool| {
+            let mut output = vec![0; samples];
+            let mut alpha = vec![0.; size * size];
+            if candidate {
+                fractional_u8::blit_fractional_saturating_u8(
+                    &mut output,
+                    &mut alpha,
+                    black_box(tile.as_u8().unwrap()),
+                    &tile,
+                    &hit,
+                    shape,
+                );
+            } else {
+                fractional_u8::reference::blit_fractional_saturating_u8(
+                    &mut output,
+                    &mut alpha,
+                    black_box(tile.as_u8().unwrap()),
+                    &tile,
+                    &hit,
+                    shape,
+                );
+            }
+            (output, alpha)
+        };
+        assert_eq!(run(false), run(true));
+        for pair in 0..5 {
+            for candidate in [pair % 2 == 1, pair % 2 == 0] {
+                let start = Instant::now();
+                for _ in 0..count {
+                    black_box(run(candidate));
                 }
-                (output, alpha)
-            };
-            assert_eq!(run(false), run(true));
-            for pair in 0..5 {
-                for candidate in [pair % 2 == 1, pair % 2 == 0] {
-                    let start = Instant::now();
-                    for _ in 0..count {
-                        black_box(run(candidate));
-                    }
-                    records.push(serde_json::json!({"workload":"fractional", "size":size, "pixman":pixman, "pair":pair, "candidate":candidate, "iterations":count, "elapsed_ns":start.elapsed().as_nanos()}));
-                }
+                records.push(serde_json::json!({"workload":"fractional", "size":size, "pixman":true, "pair":pair, "candidate":candidate, "iterations":count, "elapsed_ns":start.elapsed().as_nanos()}));
             }
         }
     }

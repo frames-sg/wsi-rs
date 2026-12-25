@@ -29,7 +29,6 @@ fn subblock(
         rect,
         stored_size,
         m_index: None,
-        pyramid_type: None,
     }
 }
 
@@ -57,13 +56,10 @@ fn channels_normalize_rgb_and_argb_colors_and_keep_first_channel() {
         let summary = MetadataSummary {
             channels: vec![
                 CziChannelInfo {
-                    index: 0,
                     name: Some("first".into()),
                     color: Some(value.into()),
-                    ..CziChannelInfo::default()
                 },
                 CziChannelInfo {
-                    index: 1,
                     name: Some("second".into()),
                     ..CziChannelInfo::default()
                 },
@@ -84,7 +80,6 @@ fn channel_color_that_splits_a_character_is_ignored() {
     for value in ["#ffa\u{e9}123", "a\u{e9}123"] {
         let summary = MetadataSummary {
             channels: vec![CziChannelInfo {
-                index: 0,
                 color: Some(value.into()),
                 ..CziChannelInfo::default()
             }],
@@ -290,26 +285,18 @@ fn invalid_ratios_and_irregular_levels_are_ignored_without_inventing_tiles() {
 }
 
 #[test]
-fn quickhash_and_objective_parsing_are_deterministic_and_validate_guids() {
+fn quickhash_and_objective_parsing_are_deterministic() {
     let header = FileHeaderInfo {
-        major: 1,
-        minor: 0,
-        primary_file_guid: "00112233-4455-6677-8899-aabbccddeeff".into(),
-        file_guid: "ffeeddcc-bbaa-9988-7766-554433221100".into(),
-        file_part: 0,
+        primary_file_guid: [0x11; 16],
+        file_guid: [0x22; 16],
         subblock_directory_position: 544,
         metadata_position: 1024,
         attachment_directory_position: 0,
-        update_pending: false,
     };
     let first = quickhash_for_zeiss(&header, "<Metadata/>").expect("quickhash");
     let second = quickhash_for_zeiss(&header, "<Metadata/>").expect("repeat quickhash");
     assert_eq!(first, second);
     assert_eq!(first.len(), 64);
-
-    let mut invalid = header;
-    invalid.file_guid = "not-a-guid".into();
-    assert!(quickhash_for_zeiss(&invalid, "<Metadata/>").is_err());
 
     let xml = r#"<ObjectiveRef Id="obj"/><Objective Id="obj"><NominalMagnification> 63 </NominalMagnification></Objective>"#;
     assert_eq!(extract_objective_magnification(xml).as_deref(), Some("63"));

@@ -1,36 +1,27 @@
 use super::*;
-use crate::core::limits::entry_bytes;
 use std::hash::Hash;
-
-// ── FullDecodeCache ───────────────────────────────────────────────
 
 /// Default full-level decode share of the 32 MiB TIFF-private cache budget.
 pub(super) const DEFAULT_FULL_DECODE_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const FULL_DECODE_CACHE_BYTES_ENV: &str = "WSI_RS_FULL_DECODE_CACHE_BYTES";
-/// Default maximum cache size for decoded NDPI strips: 1 MB.
-///
-/// Large NDPI display traces are often one-way walks through strip space. Keep
-/// the default tight for predictable RSS and use `WSI_RS_NDPI_STRIP_CACHE_BYTES`
-/// for repeated-region workloads that benefit from a larger working set.
+/// Kept small for predictable RSS because large NDPI display traces are often
+/// one-way walks through strip space. Raise `WSI_RS_NDPI_STRIP_CACHE_BYTES` for
+/// repeated-region workloads.
 pub(super) const DEFAULT_NDPI_STRIP_CACHE_BYTES: u64 = 1024 * 1024;
 pub(super) const NDPI_STRIP_CACHE_BYTES_ENV: &str = "WSI_RS_NDPI_STRIP_CACHE_BYTES";
-/// Default retained MCU-offset cache share.
 pub(super) const DEFAULT_NDPI_MCU_STARTS_CACHE_BYTES: u64 = 1024 * 1024;
-/// Per-cache share for the synthetic level and region caches. Together with
-/// full-decode, NDPI-strip, and MCU-offset caches, defaults total 32 MiB.
+/// Applies to each of the synthetic level and region caches, so it counts twice
+/// in the 32 MiB default total.
 pub(super) const DEFAULT_SYNTHETIC_LEVEL_CACHE_BYTES: u64 = 7 * 1024 * 1024;
 pub(super) const SYNTHETIC_LEVEL_CACHE_BYTES_ENV: &str = "WSI_RS_SYNTHETIC_LEVEL_CACHE_BYTES";
 
-type NdpiMcuStartsKey = (IfdId, u16, u64, u64);
+/// IFD, strip offset and strip byte count.
+type NdpiMcuStartsKey = (IfdId, u64, u64);
 
-#[derive(Clone)]
-pub(super) enum NdpiMcuStartsEntry {
-    Relative,
-    Normalized(Arc<Vec<u64>>),
-}
-
+/// After validating both TIFF arrays, retain just the base to subtract from
+/// each start (zero for strip-relative offsets).
 pub(super) struct NdpiMcuStartsCache {
-    entries: WeightedLru<NdpiMcuStartsKey, NdpiMcuStartsEntry>,
+    entries: WeightedLru<NdpiMcuStartsKey, u64>,
 }
 
 impl NdpiMcuStartsCache {
@@ -40,19 +31,13 @@ impl NdpiMcuStartsCache {
         }
     }
 
-    pub(super) fn get(&mut self, key: &NdpiMcuStartsKey) -> Option<NdpiMcuStartsEntry> {
-        self.entries.get(key).cloned()
+    pub(super) fn get(&mut self, key: &NdpiMcuStartsKey) -> Option<u64> {
+        self.entries.get(key).copied()
     }
 
-    pub(super) fn put(&mut self, key: NdpiMcuStartsKey, value: Arc<Vec<u64>>) {
-        let retained_bytes = entry_bytes::<u64>(value.len()).saturating_add(64);
-        self.entries
-            .put(key, NdpiMcuStartsEntry::Normalized(value), retained_bytes);
-    }
-
-    pub(super) fn put_relative(&mut self, key: NdpiMcuStartsKey) {
-        // Charge the key, value, and LRU bookkeeping even without an offset payload.
-        self.entries.put(key, NdpiMcuStartsEntry::Relative, 128);
+    pub(super) fn put(&mut self, key: NdpiMcuStartsKey, base: u64) {
+        // Charge the key, value, and LRU bookkeeping.
+        self.entries.put(key, base, 128);
     }
 }
 
@@ -96,11 +81,9 @@ struct DecodeFlight {
     result: Option<Result<Arc<CpuTile>, String>>,
 }
 
-/// A byte-bounded tile cache that coalesces concurrent misses for one key.
-///
-/// The loader runs without either mutex held. Successful values are retained
-/// according to the byte budget; failures are delivered to current waiters but
-/// are not cached, so a later request can retry.
+/// Coalesces concurrent misses for one key and runs the loader with neither
+/// mutex held. Failures reach current waiters but are not cached, so later
+/// requests retry.
 pub(super) struct SingleFlightTileCache<K>
 where
     K: Eq + Hash,
@@ -254,17 +237,11 @@ where
     }
 }
 
-/// Byte-budgeted LRU cache for fully decoded NDPI levels.
-///
-/// NDPI levels without restart markers require decoding the entire JPEG
-/// image to extract a single tile. This cache stores the decoded image
-/// so subsequent tile requests from the same level are satisfied from
-/// memory instead of re-decoding.
 pub(super) type FullDecodeCache = SingleFlightTileCache<FullDecodeKey>;
 
-/// A decoded source image that several logical tiles read from: a whole NDPI
-/// level, one stored TIFF tile that Ventana reduced-level subtiles crop, or
-/// one compressed strip of a generic stripped level.
+/// A decoded image shared by several logical tiles. It is a whole NDPI level that
+/// restart intervals cannot serve, a stored TIFF tile cropped by Ventana
+/// reduced-level subtiles, or a compressed strip of a generic stripped level.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum FullDecodeKey {
     Level(IfdId),
@@ -272,8 +249,8 @@ pub(super) enum FullDecodeKey {
     Strip { ifd_id: IfdId, index: usize },
 }
 pub(super) type NdpiStripCache = SingleFlightTileCache<NdpiStripKey>;
-pub(super) type SyntheticLevelCache = SingleFlightTileCache<SyntheticLevelKey>;
-pub(super) type SyntheticRegionCache = ByteSizedTileCache<SyntheticLevelKey>;
+pub(super) type SyntheticLevelCache = SingleFlightTileCache<TileSourceKey>;
+pub(super) type SyntheticRegionCache = ByteSizedTileCache<TileSourceKey>;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct NdpiStripKey {
@@ -283,17 +260,6 @@ pub(super) struct NdpiStripKey {
     /// 1 for full resolution; 2, 4, or 8 for a DCT-scaled decode of the same
     /// restart interval (OpenSlide's `scale_denom` levels).
     pub(super) scale_denom: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) struct SyntheticLevelKey {
-    pub(super) scene: usize,
-    pub(super) series: usize,
-    pub(super) base_level: u32,
-    pub(super) target_level: u32,
-    pub(super) z: u32,
-    pub(super) c: u32,
-    pub(super) t: u32,
 }
 
 #[cfg(test)]

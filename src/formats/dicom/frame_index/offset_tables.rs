@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::Path;
 
@@ -198,8 +197,6 @@ pub(super) fn validate_extended_offset_table_shape(
     validate_offsets(path, EXTENDED_TABLE, &tables.offsets)
 }
 
-/// Checks that a `table` ("basic" or "extended") offset table starts at zero
-/// and strictly increases.
 fn validate_offsets<T: Copy + PartialOrd + Into<u64>>(
     path: &Path,
     table: &str,
@@ -220,11 +217,9 @@ fn validate_offsets<T: Copy + PartialOrd + Into<u64>>(
     Ok(())
 }
 
-/// The fragment each offset points at. Offsets count from the first
-/// fragment's Item header, so `fragments` must not be empty.
-///
-/// Callers validate `offsets` as strictly increasing and fragments are listed
-/// in file order, so one forward cursor finds every target.
+/// Offsets are relative to the first fragment's Item header, so `fragments` must
+/// be nonempty. `offsets` must strictly increase and fragments must be in file
+/// order so one forward cursor finds every target.
 fn start_indices_from_offsets<T: Copy + Into<u64>>(
     path: &Path,
     table: &str,
@@ -320,37 +315,6 @@ fn validate_extended_frame_length(
     Ok(())
 }
 
-pub(in super::super) fn read_extended_offset_tables_le(
-    file: &mut File,
-    path: &Path,
-    offsets_value: Option<u64>,
-    lengths_value: Option<u64>,
-    table_len: u32,
-    file_len: u64,
-    control: Option<&crate::ReadControl>,
-) -> Result<Option<DicomExtendedOffsetTables>, WsiError> {
-    let (Some(offsets_value), Some(lengths_value)) = (offsets_value, lengths_value) else {
-        return Ok(None);
-    };
-    if table_len > MAX_EXTENDED_OFFSET_TABLE_BYTES {
-        return Err(WsiError::invalid_slide(
-            path,
-            format!(
-                "DICOM extended offset table length {table_len} exceeds the supported {MAX_EXTENDED_OFFSET_TABLE_BYTES}-byte limit"
-            ),
-        ));
-    }
-    read_extended_offset_tables_with_reader(
-        file,
-        path,
-        offsets_value,
-        lengths_value,
-        table_len,
-        file_len,
-        control,
-    )
-}
-
 pub(in super::super) fn read_extended_offset_tables_with_reader<R: Read + Seek>(
     reader: &mut R,
     path: &Path,
@@ -359,7 +323,15 @@ pub(in super::super) fn read_extended_offset_tables_with_reader<R: Read + Seek>(
     table_len: u32,
     file_len: u64,
     control: Option<&crate::ReadControl>,
-) -> Result<Option<DicomExtendedOffsetTables>, WsiError> {
+) -> Result<DicomExtendedOffsetTables, WsiError> {
+    if table_len > MAX_EXTENDED_OFFSET_TABLE_BYTES {
+        return Err(WsiError::invalid_slide(
+            path,
+            format!(
+                "DICOM extended offset table length {table_len} exceeds the supported {MAX_EXTENDED_OFFSET_TABLE_BYTES}-byte limit"
+            ),
+        ));
+    }
     check_cancelled_opt(control)?;
     for (name, value_offset) in [("offsets", offsets_value), ("lengths", lengths_value)] {
         let value_end = value_offset
@@ -402,7 +374,7 @@ pub(in super::super) fn read_extended_offset_tables_with_reader<R: Read + Seek>(
     )?;
     check_cancelled_opt(control)?;
 
-    Ok(Some(DicomExtendedOffsetTables { offsets, lengths }))
+    Ok(DicomExtendedOffsetTables { offsets, lengths })
 }
 
 pub(in super::super) fn read_basic_offset_table_at(
@@ -425,9 +397,7 @@ pub(in super::super) fn read_basic_offset_table_at(
     )
 }
 
-/// The `table_len / N` little-endian entries of a `table` offset table at
-/// `value_offset`, read in bounded chunks with cancellation checked around
-/// each read. Callers check that `table_len` is a multiple of `N`.
+/// Callers must check that `table_len` is a multiple of `N`.
 fn read_le_table<T, const N: usize>(
     reader: &mut (impl Read + Seek),
     path: &Path,

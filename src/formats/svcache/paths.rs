@@ -69,7 +69,7 @@ pub(crate) fn resolve_open_path_with_policy_and_config(
         match std::fs::metadata(&candidate) {
             Ok(file_metadata) if file_metadata.is_file() => {
                 let budget = OpenBudget::new(config.limits);
-                let (_, _, metadata) = read_svcache_with_budget(&candidate, budget.as_ref())?;
+                let (_, _, metadata, _) = read_svcache_with_budget(&candidate, budget.as_ref())?;
                 if !metadata.complete || !cache_names_source(&metadata, path)? {
                     stale_candidate = Some(candidate);
                     continue;

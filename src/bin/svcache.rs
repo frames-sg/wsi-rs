@@ -1,9 +1,14 @@
 use std::path::PathBuf;
 
 use wsi_rs::{
-    build_svcache, build_svcache_tiles, default_svcache_path, CacheConfig, LevelIdx,
-    PlaneSelection, SceneId, SeriesId, Slide, SlideOpenOptions, SvcacheTileSelection, TileLayout,
+    build_svcache, build_svcache_tiles, default_svcache_path, Level, LevelIdx, PlaneSelection,
+    SceneId, SeriesId, Slide, SvcacheTileSelection, TileLayout,
 };
+
+#[path = "../formats/svcache/grid.rs"]
+mod grid;
+
+use grid::cache_grid;
 
 fn usage() -> &'static str {
     "usage:
@@ -11,7 +16,6 @@ fn usage() -> &'static str {
   svcache build-window <slide-path> --size <width>x<height> [--level <n>] [--z <n>] [--origin <x>,<y> | --center <x>,<y>] [--margin-tiles <n>] [--out <cache-path>]"
 }
 
-/// The value that follows an option, or `missing` when the arguments end.
 fn option_value<'a>(
     args: &mut impl Iterator<Item = &'a String>,
     missing: &str,
@@ -21,7 +25,6 @@ fn option_value<'a>(
         .ok_or_else(|| missing.to_string())
 }
 
-/// Takes `value`, an argument no option claimed, as the slide path.
 fn set_slide_path(slide_path: &mut Option<PathBuf>, value: &str) -> Result<(), String> {
     if value.starts_with('-') {
         return Err(format!("unknown option {value}"));
@@ -151,23 +154,6 @@ fn parse_build_window_args(args: &[String]) -> Result<WindowArgs, String> {
     })
 }
 
-fn cache_grid(level: &wsi_rs::Level) -> Result<(u32, u32, u64, u64), String> {
-    // Levels without a stored regular grid are cached as 256 px display tiles.
-    let display_grid =
-        |width: u64, height: u64| (256, 256, width.div_ceil(256), height.div_ceil(256));
-    match level.tile_layout {
-        TileLayout::Regular {
-            tile_width,
-            tile_height,
-            tiles_across,
-            tiles_down,
-        } => Ok((tile_width, tile_height, tiles_across, tiles_down)),
-        TileLayout::WholeLevel { width, height, .. } => Ok(display_grid(width, height)),
-        TileLayout::Irregular { .. } => Ok(display_grid(level.dimensions.0, level.dimensions.1)),
-        _ => Err("unsupported future tile layout for svcache window selection".into()),
-    }
-}
-
 fn window_origin(
     level_dimensions: (u64, u64),
     size: (u64, u64),
@@ -203,7 +189,8 @@ fn selections_for_window(
         .levels
         .get(args.level as usize)
         .ok_or_else(|| format!("slide has no level {}", args.level))?;
-    let (tile_width, tile_height, tiles_across, tiles_down) = cache_grid(level)?;
+    let (tile_width, tile_height, tiles_across, tiles_down) =
+        cache_grid(level).ok_or("unsupported future tile layout for svcache window selection")?;
     if tiles_across == 0 || tiles_down == 0 {
         return Err(format!("level {} has an empty tile grid", args.level));
     }
@@ -253,13 +240,8 @@ fn selections_for_window(
 
 fn build_window(args: &[String]) -> Result<(), String> {
     let args = parse_build_window_args(args)?;
-    let slide = Slide::open_with_options(
-        &args.slide_path,
-        SlideOpenOptions::default().with_cache_config(
-            CacheConfig::deterministic().with_shared_tile_bytes(64 * 1024 * 1024),
-        ),
-    )
-    .map_err(|err| format!("open {}: {err}", args.slide_path.display()))?;
+    let slide = Slide::open(&args.slide_path)
+        .map_err(|err| format!("open {}: {err}", args.slide_path.display()))?;
     let selections = selections_for_window(&slide, &args)?;
     let out_path = args
         .out_path

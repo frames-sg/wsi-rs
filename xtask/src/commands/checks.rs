@@ -91,8 +91,7 @@ fn run_test_matrix(runner: &[&str]) -> Result<(), String> {
     ]);
     run_cargo(&args)?;
 
-    // OpenSlide only adds oracle tests. Real-slide comparisons belong to
-    // parity-corpus-test and conformance-test, where their inputs are required.
+    // `parity-openslide` only adds oracle tests, so run just those.
     let mut args = runner.to_vec();
     args.extend([
         "--locked",
@@ -106,8 +105,7 @@ fn run_test_matrix(runner: &[&str]) -> Result<(), String> {
     ]);
     run_cargo(&args)?;
 
-    // Metal changes production library paths, so retain the library suite
-    // under that configuration, without repeating unrelated integration tests.
+    // Metal changes production library paths, so rerun the library suite with it.
     #[cfg(target_os = "macos")]
     {
         let mut args = runner.to_vec();
@@ -151,9 +149,7 @@ pub(super) fn feature_check() -> Result<(), String> {
     ])
 }
 
-/// Runner prefix for corpus runs under `parity-corpus-test`.
 const CARGO_TEST: &[&str] = &["test", "--locked"];
-/// Runner prefix for one instrumented corpus run under `coverage`.
 const COVERAGE_STEP: &[&str] = &[
     "llvm-cov",
     "--no-clean",
@@ -165,15 +161,11 @@ const COVERAGE_STEP: &[&str] = &[
 
 const LIB: &[&str] = &["--lib"];
 
-/// Which ignored tests of one test target a run selects, by the last segment
-/// of each test's path.
+/// Selects ignored tests by the last segment of each test's path.
 #[derive(Clone, Copy, Debug)]
 enum IgnoredTests {
-    /// The ignored test with this name.
     Exact(&'static str),
-    /// Every ignored test whose name starts with this prefix.
     Prefix(&'static str),
-    /// Every ignored test in the target.
     All,
 }
 
@@ -188,7 +180,6 @@ impl IgnoredTests {
     }
 }
 
-/// Ignored tests in one cargo test target, built with `features`.
 #[derive(Clone, Copy, Debug)]
 struct IgnoredRun {
     target: &'static [&'static str],
@@ -196,12 +187,9 @@ struct IgnoredRun {
     tests: IgnoredTests,
 }
 
-/// One corpus-backed ignored-test run. `parity-corpus-test` and the corpus
-/// part of `coverage` both run every selected entry of [`CORPUS_RUNS`].
 struct CorpusRun {
     run: IgnoredRun,
-    /// The run is skipped unless one of these aliases is selected. Empty
-    /// means it runs whenever the corpus does.
+    /// Any selected alias enables the run. Empty always runs.
     aliases: &'static [&'static str],
 }
 
@@ -220,6 +208,15 @@ const VENDOR_REFERENCE_RUN: IgnoredRun = IgnoredRun {
     features: None,
     tests: IgnoredTests::Prefix("vendor_native_pixels_"),
 };
+
+/// Every DICOM slide in the public manifest.
+const DICOM_ALIASES: &[&str] = &[
+    "dicom-jpeg-001",
+    "dicom-jp2k-001",
+    "dicom-fixture-progressive-sof2",
+    "dicom-fixture-ybr-rct",
+    "dicom-fixture-ybr-ict",
+];
 
 const CORPUS_RUNS: &[CorpusRun] = &[
     CorpusRun {
@@ -260,6 +257,16 @@ const CORPUS_RUNS: &[CorpusRun] = &[
     },
     CorpusRun {
         run: IgnoredRun {
+            target: &["--test", "argos_huron"],
+            features: None,
+            tests: IgnoredTests::Exact(
+                "local_huron_uncompressed_tiles_pass_through_at_their_locations",
+            ),
+        },
+        aliases: &["huron-uncompressed-001"],
+    },
+    CorpusRun {
+        run: IgnoredRun {
             target: &["--test", "openslide_parity"],
             features: Some("parity-openslide"),
             tests: IgnoredTests::Exact("preflight"),
@@ -280,7 +287,7 @@ const CORPUS_RUNS: &[CorpusRun] = &[
             features: None,
             tests: IgnoredTests::Exact("dicom_public_corpus_decodes_with_wsi_rs"),
         },
-        aliases: &[],
+        aliases: DICOM_ALIASES,
     },
     CorpusRun {
         run: IgnoredRun {
@@ -288,15 +295,23 @@ const CORPUS_RUNS: &[CorpusRun] = &[
             features: Some("parity-openslide"),
             tests: IgnoredTests::Exact("dicom_public_corpus_matches_openslide_within_tolerance"),
         },
-        aliases: &[],
+        aliases: DICOM_ALIASES,
     },
     CorpusRun {
         run: IgnoredRun {
             target: &["--test", "real_wsi_behavior"],
             features: None,
-            tests: IgnoredTests::All,
+            tests: IgnoredTests::Prefix("aperio_jpeg_"),
         },
-        aliases: &[],
+        aliases: &["svs-001"],
+    },
+    CorpusRun {
+        run: IgnoredRun {
+            target: &["--test", "real_wsi_behavior"],
+            features: None,
+            tests: IgnoredTests::Prefix("aperio_jp2k_"),
+        },
+        aliases: &["svs-jp2k-001"],
     },
     CorpusRun {
         run: IgnoredRun {
@@ -333,8 +348,6 @@ fn run_selected_corpus(runner: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// An explicit lane for fixtures and hardware excluded from quick correctness
-/// runs.
 struct ConformanceSuite {
     name: &'static str,
     runs: &'static [IgnoredRun],
@@ -438,6 +451,11 @@ const CONFORMANCE_SUITES: &[ConformanceSuite] = &[
                 None,
                 IgnoredTests::Exact("opens_legacy_wrapped_offset_ndpi_when_corpus_is_available"),
             ),
+            IgnoredRun {
+                target: &["--test", "real_wsi_behavior"],
+                features: None,
+                tests: IgnoredTests::Prefix("hamamatsu1_"),
+            },
             lib_test(
                 None,
                 IgnoredTests::Exact("opens_dissimilar_leica_scenes_when_corpus_is_available"),
@@ -493,7 +511,6 @@ pub(super) fn conformance_test(arguments: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds the release OpenSlide shim and returns its path.
 fn release_shim_path() -> Result<String, String> {
     let shim = super::perf::build_release_shim()?;
     shim.to_str()
@@ -501,7 +518,6 @@ fn release_shim_path() -> Result<String, String> {
         .ok_or_else(|| format!("shim path is not UTF-8: {}", shim.display()))
 }
 
-/// Release benchmarks in one test target, each run by name.
 struct PerfExperiments {
     target: &'static [&'static str],
     features: &'static str,
@@ -548,7 +564,6 @@ const PERF_EXPERIMENTS: &[PerfExperiments] = &[
     },
 ];
 
-/// Preserve the specialized experiments as maintained release benchmark recipes.
 pub(super) fn perf_experiment(arguments: Vec<String>) -> Result<(), String> {
     let [name] = arguments.as_slice() else {
         return Err("usage: cargo xtask perf-experiment <test-name>; see docs/testing.md".into());
@@ -578,8 +593,6 @@ pub(super) fn perf_experiment(arguments: Vec<String>) -> Result<(), String> {
     run_ignored_with(CARGO_TEST, &run, true, &[])
 }
 
-/// `runner`, a cargo subcommand with its options, followed by the test
-/// target selection.
 fn test_command<'a>(
     runner: &[&'a str],
     target: &[&'a str],
@@ -597,7 +610,6 @@ fn test_command<'a>(
     command
 }
 
-/// The tests `run` selects among the `--ignored --list` output of its target.
 fn selected_ignored_tests<'a>(listing: &'a str, run: &IgnoredRun) -> Vec<&'a str> {
     listing
         .lines()
@@ -606,8 +618,6 @@ fn selected_ignored_tests<'a>(listing: &'a str, run: &IgnoredRun) -> Vec<&'a str
         .collect()
 }
 
-/// Lists the ignored tests of `run`'s target, fails when its selection matches
-/// none, and runs each selected test alone.
 fn run_ignored_with(
     runner: &[&str],
     run: &IgnoredRun,
@@ -725,7 +735,6 @@ struct FuzzBudget {
     timeout_seconds: u64,
 }
 
-/// The release preflight's campaign, and `release-fuzz`'s default.
 const RELEASE_FUZZ_BUDGET: FuzzBudget = FuzzBudget {
     seconds: 300,
     timeout_seconds: 10,
@@ -814,8 +823,6 @@ fn performance_preflight() -> Result<(), String> {
     super::perf::compare(vec![previous, current])
 }
 
-/// Compares the snapshot with the public API of `wsi-rs` built with
-/// `feature`, or with its default features.
 fn check_public_api_snapshot_for(snapshot_path: &str, feature: Option<&str>) -> Result<(), String> {
     let mut args = vec!["public-api", "-p", "wsi-rs"];
     if let Some(feature) = feature {

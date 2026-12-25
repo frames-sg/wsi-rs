@@ -2,19 +2,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use crate::core::positioned_file::PositionedFile;
 use crate::core::registry::OpenBudget;
 
 use super::super::error::{IfdId, TiffParseError};
-
-// ── Endianness ─────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endian {
     Little,
     Big,
 }
-
-// ── TIFF tag constants ─────────────────────────────────────────────
 
 pub(crate) mod tags {
     pub(crate) const SUBFILE_TYPE: u16 = 254;
@@ -55,9 +52,8 @@ pub(crate) mod tags {
     pub(crate) const XMP: u16 = 700;
     pub(crate) const COPYRIGHT: u16 = 33432;
     pub(crate) const ICC_PROFILE: u16 = 34675;
-    /// Huron ImageDepth (SGI extension); Huron accepts only 1.
+    /// SGI extension. Huron accepts only 1.
     pub(crate) const IMAGE_DEPTH: u16 = 32_997;
-    /// Hamamatsu NDPI marker tag.
     pub(crate) const NDPI_MARKER: u16 = 65420;
     pub(crate) const NDPI_SOURCELENS: u16 = 65421;
     pub(crate) const NDPI_XOFFSET: u16 = 65422;
@@ -70,8 +66,6 @@ pub(crate) mod tags {
     pub(crate) const NDPI_MCU_STARTS_HIGH: u16 = 65432;
     pub(crate) const NDPI_PROPERTY_MAP: u16 = 65449;
 }
-
-// ── TiffType ───────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) enum TiffType {
@@ -131,20 +125,17 @@ impl TiffType {
     }
 }
 
-// ── InlineValue ────────────────────────────────────────────────────
-
-/// Stores inline tag data. Invariant: len <= 12.
-/// Capacity of 12 covers BigTIFF's 8-byte value slot with headroom.
+/// `len` is at most 8, the size of BigTIFF's value slot.
 #[derive(Clone, Debug)]
 pub(crate) struct InlineValue {
     len: u8,
-    bytes: [u8; 12],
+    bytes: [u8; 8],
 }
 
 impl InlineValue {
     pub(crate) fn new(data: &[u8]) -> Self {
-        assert!(data.len() <= 12, "InlineValue data exceeds 12 bytes");
-        let mut bytes = [0u8; 12];
+        assert!(data.len() <= 8, "InlineValue data exceeds 8 bytes");
+        let mut bytes = [0u8; 8];
         bytes[..data.len()].copy_from_slice(data);
         InlineValue {
             len: data.len() as u8,
@@ -156,8 +147,6 @@ impl InlineValue {
         &self.bytes[..self.len as usize]
     }
 }
-
-// ── TagValue ───────────────────────────────────────────────────────
 
 pub(crate) enum TagValue {
     Inline(InlineValue),
@@ -182,8 +171,6 @@ impl std::fmt::Debug for TagValue {
         }
     }
 }
-
-// ── TagEntry ───────────────────────────────────────────────────────
 
 pub(crate) struct TagEntry {
     pub tiff_type: TiffType,
@@ -226,10 +213,7 @@ impl TagEntry {
     }
 }
 
-// ── Ifd ────────────────────────────────────────────────────────────
-
 pub(crate) struct Ifd {
-    pub id: IfdId,
     pub offset: u64,
     pub tags: HashMap<u16, TagEntry>,
 }
@@ -237,35 +221,28 @@ pub(crate) struct Ifd {
 impl std::fmt::Debug for Ifd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ifd")
-            .field("id", &self.id)
             .field("offset", &self.offset)
             .field("tag_count", &self.tags.len())
             .finish()
     }
 }
 
-// ── TiffContainer ──────────────────────────────────────────────────
-
 pub(crate) struct TiffContainer {
     pub(super) path: Arc<PathBuf>,
     pub(super) file_len: u64,
     /// Persistent file handle for pread, so calls do not reopen the file.
     /// pread(2) on Unix is atomic and doesn't use the file position, so a
-    /// single File can be shared across threads safely.
-    pub(super) file: std::fs::File,
-    /// On Windows, `seek_read` is not atomic (it modifies the shared file
-    /// position), so concurrent pread calls must be serialized.
-    #[cfg(windows)]
-    pub(super) pread_lock: std::sync::Mutex<()>,
+    /// single File can be shared across threads safely. Elsewhere reads move
+    /// the shared file position, so `PositionedFile` serializes them.
+    pub(super) file: PositionedFile,
     pub(super) endian: Endian,
     pub(super) bigtiff: bool,
     pub(super) ndpi: bool,
-    /// Top-level IFD order as encountered in the main chain.
+    /// In main-chain order.
     pub(super) top_ifds: Vec<IfdId>,
-    /// Flat arena: every parsed IFD lives here exactly once, keyed by byte offset.
+    /// Every parsed IFD, including SubIFDs, keyed by byte offset.
     pub(super) ifds: HashMap<IfdId, Ifd>,
-    /// SubIFD children (tag 330) of each top-level IFD, in tag order. Children
-    /// live in `ifds` but never in `top_ifds`.
+    /// SubIFDs (tag 330) of each top-level IFD, in tag order. Never listed in `top_ifds`.
     pub(super) sub_ifds: HashMap<IfdId, Vec<IfdId>>,
     pub(super) parsed_ifd_entries: u64,
     pub(super) declared_tag_payload_bytes: u64,

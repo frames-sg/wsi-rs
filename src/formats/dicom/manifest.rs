@@ -119,8 +119,7 @@ impl DicomSlide {
         properties.insert("openslide.quickhash-1", quickhash);
         identity.insert_properties(&mut properties);
         properties.insert("dicom.source-file-count", source_file_count.to_string());
-        // Source paths that are not UTF-8 cannot be listed as text; their
-        // property is omitted rather than failing the open.
+        // Omit the property for non-UTF-8 source paths instead of failing the open.
         for (level_index, level) in levels.iter().enumerate() {
             let source_files = level
                 .parts
@@ -145,20 +144,19 @@ impl DicomSlide {
                 reason,
             );
         }
-        let (shared_pixel_spacing, shared_objective_lens_power) =
-            if level0.pixel_spacing.is_none() || level0.objective_lens_power.is_none() {
-                parse_level0_properties(&level0.path).unwrap_or((None, None))
-            } else {
-                (None, None)
-            };
-        let level0_pixel_spacing = level0.pixel_spacing.or(shared_pixel_spacing);
+        let level0_image = &level0.parts[0];
+        let mut level0_pixel_spacing = level0_image.pixel_spacing;
+        // Sparse images have already read their functional groups.
+        if level0_pixel_spacing.is_none() && level0_image.is_full_grid() {
+            let source = &level0_image.frame_store;
+            level0_pixel_spacing =
+                reread_pixel_spacing(&source.path, &source.source_identity).unwrap_or(None);
+        }
         if let Some((mpp_x, mpp_y)) = level0_pixel_spacing {
             properties.insert("openslide.mpp-x", format!("{mpp_x}"));
             properties.insert("openslide.mpp-y", format!("{mpp_y}"));
         }
-        let level0_objective_lens_power =
-            level0.objective_lens_power.or(shared_objective_lens_power);
-        if let Some(objective) = level0_objective_lens_power {
+        if let Some(objective) = level0_image.objective_lens_power {
             properties.insert("openslide.objective-power", format!("{objective}"));
         }
 
@@ -221,9 +219,6 @@ pub(super) struct DicomLevel {
     pub(super) tile_height: u32,
     pub(super) tiles_across: u32,
     pub(super) tiles_down: u32,
-    pub(super) path: PathBuf,
-    pub(super) pixel_spacing: Option<(f64, f64)>,
-    pub(super) objective_lens_power: Option<f64>,
     pub(super) parts: Vec<Arc<DicomImage>>,
 }
 
@@ -236,9 +231,6 @@ impl DicomLevel {
             tile_height: image.tile_height,
             tiles_across: image.tiles_across,
             tiles_down: image.tiles_down,
-            path: image.frame_store.path.clone(),
-            pixel_spacing: image.pixel_spacing,
-            objective_lens_power: image.objective_lens_power,
             parts: vec![image],
         }
     }
@@ -300,20 +292,13 @@ impl DicomLevel {
         self.parts[0].bit_depth
     }
 
-    /// The part that stores the tile at `col`, `row`, and the tile's frame
-    /// in that part.
+    /// The part holding the tile and the frame index within that part.
     pub(super) fn frame_for_tile(&self, col: u32, row: u32) -> Option<(&Arc<DicomImage>, u32)> {
         self.parts
             .iter()
             .find_map(|image| Some((image, image.frame_index(col, row)?)))
     }
 
-    fn image_for_tile(&self, col: u32, row: u32) -> Option<&Arc<DicomImage>> {
-        self.frame_for_tile(col, row).map(|(image, _)| image)
-    }
-
-    /// The column and row of `req` in this level's grid, or a `TileRead`
-    /// error when the tile lies outside it.
     pub(super) fn tile_coordinates(&self, req: &TileRequest) -> Result<(u32, u32), WsiError> {
         checked_dicom_tile_coordinates(
             req.col,
@@ -327,56 +312,52 @@ impl DicomLevel {
     pub(super) fn tile_codec_kind(&self, req: &TileRequest) -> TileCodecKind {
         self.tile_coordinates(req)
             .ok()
-            .and_then(|(col, row)| self.image_for_tile(col, row))
-            .map_or(TileCodecKind::Other, |image| {
+            .and_then(|(col, row)| self.frame_for_tile(col, row))
+            .map_or(TileCodecKind::Other, |(image, _)| {
                 image.transfer_syntax.tile_codec_kind()
             })
     }
 
-    /// Whether a part holds a frame for the requested tile. Tiles outside the
-    /// level grid are absent rather than errors.
+    /// Tiles outside the level grid are absent rather than errors.
     pub(super) fn tile_is_present(&self, req: &TileRequest) -> bool {
         self.tile_coordinates(req)
-            .is_ok_and(|(col, row)| self.image_for_tile(col, row).is_some())
+            .is_ok_and(|(col, row)| self.frame_for_tile(col, row).is_some())
     }
 
-    pub(super) fn read_tile(
-        &self,
-        col: i64,
-        row: i64,
-        level: u32,
-        backend: BackendRequest,
-    ) -> Result<CpuTile, WsiError> {
-        let (col_u32, row_u32) =
-            checked_dicom_tile_coordinates(col, row, level, self.tiles_across, self.tiles_down)?;
-        if let Some(image) = self.image_for_tile(col_u32, row_u32) {
-            return image.read_tile(col, row, level, backend);
+    pub(super) fn read_tile(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
+        let (col, row) = self.tile_coordinates(req)?;
+        let (width, height) = self.actual_tile_dimensions(col, row);
+        match self.frame_for_tile(col, row) {
+            Some((image, frame_index)) => image.read_tile(req, frame_index, (width, height)),
+            None => black_sample_buffer(width, height, self.bit_depth()),
         }
-
-        let (width, height) = self.actual_tile_dimensions(col_u32, row_u32);
-        black_sample_buffer(width, height, self.bit_depth())
     }
 
     pub(super) fn read_raw_compressed_tile(
         &self,
-        col: i64,
-        row: i64,
-        level: u32,
+        req: &TileRequest,
     ) -> Result<RawCompressedTile, WsiError> {
-        let (col_u32, row_u32) =
-            checked_dicom_tile_coordinates(col, row, level, self.tiles_across, self.tiles_down)?;
-        match self.image_for_tile(col_u32, row_u32) {
-            Some(image) => image.read_raw_compressed_tile(col, row, level),
-            None => Err(sparse_missing_raw_tile_error(col, row, level)),
+        let (col, row) = self.tile_coordinates(req)?;
+        match self.frame_for_tile(col, row) {
+            Some((image, frame_index)) => image.read_raw_compressed_tile(
+                req,
+                frame_index,
+                self.actual_tile_dimensions(col, row),
+            ),
+            None => Err(sparse_missing_raw_tile_error(
+                req.col,
+                req.row,
+                req.level.get(),
+            )),
         }
     }
 
-    /// Where the tile's frame is stored, in the part that holds it. Tiles
-    /// no part stores are absent.
     pub(super) fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
         let (col, row) = self.tile_coordinates(req)?;
-        match self.image_for_tile(col, row) {
-            Some(image) => image.tile_location(col, row),
+        match self.frame_for_tile(col, row) {
+            Some((image, frame_index)) => {
+                image.tile_location(frame_index, self.actual_tile_dimensions(col, row))
+            }
             None => Ok(TileLocation::Absent),
         }
     }
@@ -518,7 +499,6 @@ pub(super) enum ImageRole {
     Ignore,
 }
 
-/// The series-level identifiers every instance of one slide shares.
 pub(super) struct DicomSeriesIdentity {
     pub(super) study: Option<String>,
     pub(super) series: String,
@@ -529,9 +509,7 @@ pub(super) struct DicomSeriesIdentity {
 }
 
 impl DicomSeriesIdentity {
-    /// The identity of the first instance, with each optional identifier
-    /// taken from whichever instances carry it; instances that disagree on
-    /// one are an error.
+    /// Optional identifiers may be missing from some instances, but present values must agree.
     pub(super) fn from_metas(path: &Path, metas: &[ParsedDicomMetadata]) -> Result<Self, WsiError> {
         let first = metas
             .first()
@@ -559,7 +537,6 @@ impl DicomSeriesIdentity {
         })
     }
 
-    /// Adds the `dicom.*` identifier properties, and `openslide.barcode`.
     pub(super) fn insert_properties(&self, properties: &mut Properties) {
         properties.insert("dicom.series-instance-uid", &self.series);
         if let Some(study) = &self.study {
@@ -585,8 +562,7 @@ pub(super) struct DicomSeriesManifest {
     pub(super) identity: DicomSeriesIdentity,
     pub(super) volume_images: Vec<ParsedDicomMetadata>,
     pub(super) associated_images: Vec<(AssociatedKind, ParsedDicomMetadata)>,
-    /// Associated images left out because their pixel format is unsupported,
-    /// with the reason.
+    /// Each entry carries the reason the image was left out.
     pub(super) unsupported_associated_images: Vec<(AssociatedKind, String)>,
     pub(super) source_file_count: usize,
 }
@@ -688,9 +664,8 @@ impl DicomSeriesManifest {
                 Ok(ImageRole::Ignore) => {}
                 Ok(ImageRole::Level) => volume_images.push(meta),
                 Ok(ImageRole::Associated(kind)) => associated_images.push((kind, meta)),
-                // An associated image whose pixel format this reader cannot
-                // decode (a 16-bit overview, say) does not make the pyramid
-                // unreadable; it is left out and named in the properties.
+                // An unsupported associated image does not make the pyramid unreadable.
+                // Omit it and report the reason in the dataset properties.
                 Err(error) => match meta.role() {
                     ImageRole::Associated(kind) => {
                         unsupported_associated_images.push((kind, error.to_string()));
@@ -710,9 +685,8 @@ impl DicomSeriesManifest {
     }
 }
 
-/// Pyramid levels form one series with one sample type, so every level must
-/// share its precision. Split parts of one level are already checked when
-/// they are merged. Associated images keep their own precision.
+/// All levels share one series sample type, so their stored precision must match.
+/// `push_part` checks split parts. Associated images may differ.
 fn validate_uniform_level_bit_depth(path: &Path, levels: &[DicomLevel]) -> Result<(), WsiError> {
     let Some(first) = levels.first() else {
         return Ok(());

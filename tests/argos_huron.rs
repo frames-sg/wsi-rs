@@ -1,9 +1,10 @@
 mod support;
 
+use support::assemble_from_file;
 use support::corpus::{find_slide_by_alias, load_public};
 use wsi_rs::{
-    Compression, CpuTileData, EncodedUnit, PlaneSelection, Slide, StoredFraming, TileLayout,
-    TileLocation, TileRequest,
+    Compression, CpuTileData, PlaneSelection, Slide, StoredFraming, TileLayout, TileLocation,
+    TileRequest,
 };
 
 #[test]
@@ -20,7 +21,6 @@ fn public_argos_slides_expose_sparse_pyramids_z_planes_and_associated_images() {
         let alias = entry.alias.as_str();
         let path = find_slide_by_alias(alias)
             .unwrap_or_else(|| panic!("public corpus slide {alias} is missing"));
-        assert_eq!(entry.format, "argos");
 
         let slide = Slide::open(&path).unwrap_or_else(|error| panic!("open {alias}: {error}"));
         assert_eq!(slide.dataset().properties.vendor(), Some("argos"));
@@ -79,7 +79,6 @@ fn public_huron_jpeg_and_uncompressed_slides_decode_with_associated_images() {
         let alias = entry.alias.as_str();
         let path = find_slide_by_alias(alias)
             .unwrap_or_else(|| panic!("public corpus slide {alias} is missing"));
-        assert_eq!(entry.format, "huron");
 
         let slide = Slide::open(&path).unwrap_or_else(|error| panic!("open {alias}: {error}"));
         assert_eq!(slide.dataset().properties.vendor(), Some("huron"));
@@ -104,30 +103,11 @@ fn public_huron_jpeg_and_uncompressed_slides_decode_with_associated_images() {
     }
 }
 
-/// Reads `unit`'s segments straight from the slide file and assembles them.
-fn assemble_from_file(unit: &EncodedUnit) -> Vec<u8> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(unit.path()).expect("open located slide file");
-    let segments: Vec<Vec<u8>> = unit
-        .segments()
-        .iter()
-        .map(|segment| {
-            let mut bytes = vec![0; segment.length as usize];
-            file.seek(SeekFrom::Start(segment.offset)).unwrap();
-            file.read_exact(&mut bytes).unwrap();
-            bytes
-        })
-        .collect();
-    unit.assemble(segments.iter().map(Vec::as_slice))
-        .expect("assemble located segments")
-}
-
 #[test]
+#[ignore = "requires the public ARGOS/Huron corpus"]
 fn local_huron_uncompressed_tiles_pass_through_at_their_locations() {
-    let Some(path) = find_slide_by_alias("huron-uncompressed-001") else {
-        eprintln!("skipping: corpus slide huron-uncompressed-001 not found");
-        return;
-    };
+    let path = find_slide_by_alias("huron-uncompressed-001")
+        .expect("public corpus slide huron-uncompressed-001 is missing");
     let slide = Slide::open(&path).expect("open huron-uncompressed-001");
     let series = &slide.dataset().scenes[0].series[0];
     for (level_index, level) in series.levels.iter().enumerate() {
@@ -166,8 +146,7 @@ fn local_huron_uncompressed_tiles_pass_through_at_their_locations() {
             assert_eq!(raw.compression(), Compression::None);
             assert_eq!(assemble_from_file(unit), raw.data());
 
-            // The stored tile keeps its padding; its rows up to the tile
-            // width are the decoded pixels.
+            // Stored rows include padding beyond the decoded tile width.
             let tile = slide.read_tile(&req).expect("decode Huron tile");
             let CpuTileData::U8(pixels) = tile.data() else {
                 panic!("Huron tiles decode to 8-bit samples");

@@ -50,7 +50,7 @@ impl Quickhash1 {
         }
     }
 
-    /// Hash `size` bytes from `path` starting at `offset`. None = to end of file.
+    /// A `size` of `None` hashes to the end of the file.
     pub(crate) fn hash_file_part(
         &mut self,
         path: &Path,
@@ -86,17 +86,38 @@ impl Quickhash1 {
         if offset > 0 {
             f.seek(SeekFrom::Start(offset))?;
         }
-        let mut remaining = actual_size;
-        let mut buf = [0u8; 4096];
+        self.hash_exact(&mut f, actual_size, &mut [0u8; 4096], |unread| {
+            format!(
+                "requested {actual_size} bytes at offset {offset}, but {unread} bytes remain unread"
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Hashes exactly `len` bytes, leaving the hash unchanged on error. `early_eof`
+    /// receives the number of unread bytes and returns the error message.
+    pub(crate) fn hash_exact(
+        &mut self,
+        reader: &mut impl Read,
+        len: u64,
+        buf: &mut [u8],
+        early_eof: impl FnOnce(u64) -> String,
+    ) -> std::io::Result<()> {
+        let mut staged = self.clone();
+        let mut remaining = len;
         while remaining > 0 {
-            let to_read = (remaining as usize).min(buf.len());
-            let n = f.read(&mut buf[..to_read])?;
+            let to_read = remaining.min(buf.len() as u64) as usize;
+            let n = reader.read(&mut buf[..to_read])?;
             if n == 0 {
-                break;
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    early_eof(remaining),
+                ));
             }
-            self.hasher.update(&buf[..n]);
+            staged.update(&buf[..n]);
             remaining -= n as u64;
         }
+        *self = staged;
         Ok(())
     }
 

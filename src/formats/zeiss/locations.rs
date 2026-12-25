@@ -1,16 +1,13 @@
-//! Where CZI tiles are stored, and raw tiles built from the subblocks that
-//! paint them.
+//! CZI tile locations and raw tiles built from the subblocks that paint them.
 //!
-//! A tile of the regular output grid is painted from the subblocks the
-//! directory places over it, in the order tile composition uses: by `M`
-//! index, then file position, later subblocks over earlier ones. Each one
-//! contributes the part of its stored image that falls inside the tile.
+//! A tile of the regular output grid is painted by the subblocks the directory
+//! places over it, in `DirectorySubBlockInfo::paint_order`.
 
-use super::slide::ZeissSlide;
+use super::metadata::level_ratio;
+use super::slide::{checked_subblock, ZeissSlide};
 use super::*;
 use crate::decode::jpeg::lossless::lossless_crop_raw_tile;
 
-/// One subblock's contribution to a tile.
 struct SubblockPlacement {
     info: DirectorySubBlockInfo,
     /// The part of the stored image inside the tile.
@@ -33,9 +30,8 @@ impl TilePlacements {
 }
 
 impl ZeissSlide {
-    /// Locations of every subblock that paints `req`, in paint order. Units
-    /// overlap where subblocks overlap; later units are drawn over earlier
-    /// ones, and units hidden entirely by a later one are left out.
+    /// Locations of the subblocks that paint `req`, in paint order. Later units
+    /// cover earlier ones. Units beneath one that covers the whole tile are omitted.
     pub(super) fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
         let tile = self.tile_placements(req)?;
         if tile.placements.is_empty() {
@@ -53,22 +49,19 @@ impl ZeissSlide {
         )?))
     }
 
-    /// A raw tile from the subblocks that paint `req`:
+    /// Returns a raw tile when the subblocks that paint `req` allow one.
     ///
-    /// - one classic-JPEG subblock that is exactly the tile: its stream;
-    /// - one classic-JPEG subblock that covers the tile: a lossless
-    ///   coefficient-domain crop starting at the MCU corner at or before the
-    ///   tile, with [`RawCompressedTile::tile_region`] locating the tile, or
-    ///   the whole subblock stream with the tile located in it when the crop
-    ///   does not fit `crop_working_set` bytes;
-    /// - one JPEG XR subblock that covers the tile: its whole stream, with
-    ///   [`RawCompressedTile::tile_region`] locating the tile in it;
-    /// - only uncompressed subblocks: the exact tile as uncompressed
-    ///   interleaved RGB samples, lossless because no lossy codec is
-    ///   involved (CZI stores B, G, R; the samples are reordered to RGB).
+    /// - One JPEG subblock that is exactly the tile returns its stream.
+    /// - One JPEG subblock that covers the tile returns a lossless crop from the MCU
+    ///   corner at or before the tile, or its whole stream when the crop does not fit
+    ///   `crop_working_set` bytes.
+    /// - One JPEG XR subblock that covers the tile returns its whole stream.
+    /// - Tiles painted only by uncompressed subblocks return exact RGB samples,
+    ///   reordered from the stored B, G, R.
     ///
-    /// Other lossy compositions have no single stored stream and fail with
-    /// [`WsiError::Unsupported`]; [`Self::tile_location`] reports their parts.
+    /// [`RawCompressedTile::tile_region`] locates the tile in larger streams. Other
+    /// compositions fail with [`WsiError::Unsupported`], and [`Self::tile_location`]
+    /// reports their parts.
     pub(super) fn read_raw_tile(
         &self,
         req: &TileRequest,
@@ -101,10 +94,8 @@ impl ZeissSlide {
         }
     }
 
-    /// [`SlideReader::raw_compressed_tile_reservation_hint`] for `req`: the
-    /// lossless-crop limit when the tile is cropped from one JPEG subblock,
-    /// otherwise 0, leaving one encoded unit. It follows
-    /// [`Self::read_raw_tile`]'s cases.
+    /// Returns the lossless-crop limit when [`Self::read_raw_tile`] would crop a JPEG
+    /// subblock, or 0 to reserve only one encoded unit.
     pub(super) fn raw_tile_reservation_hint(&self, req: &TileRequest) -> Result<u64, WsiError> {
         let tile = self.tile_placements(req)?;
         let crops_jpeg = match tile.placements.as_slice() {
@@ -123,7 +114,7 @@ impl ZeissSlide {
         })
     }
 
-    /// Raw tile for a tile that lies entirely inside one lossy subblock.
+    /// `placement` must be compressed and cover the whole tile.
     fn raw_single_subblock(
         &self,
         placement: &SubblockPlacement,
@@ -144,16 +135,14 @@ impl ZeissSlide {
             CziCompressionMode::JpgXr => {
                 let (codec, _) = subblock_codec(info)?;
                 let raw = self.read_source_subblock(info)?;
-                let mut builder = RawCompressedTile::builder(Compression::JpegXr)
+                Ok(RawCompressedTile::builder(Compression::JpegXr)
                     .dimensions(stored.0, stored.1)
                     .bits_allocated(codec.bits_per_sample())
                     .samples_per_pixel(codec.samples_per_pixel())
                     .photometric_interpretation(codec.photometric_interpretation())
-                    .data(raw.data);
-                if !whole {
-                    builder = builder.tile_region(placement.source);
-                }
-                Ok(builder.build()?)
+                    .tile_region_unless_whole(placement.source)
+                    .data(raw.data)
+                    .build()?)
             }
             other => Err(unsupported(format!(
                 "lies in a {other} subblock, which has no raw stream"
@@ -161,10 +150,8 @@ impl ZeissSlide {
         }
     }
 
-    /// Refuses a built raw tile larger than one encoded unit, the admission
-    /// bound this reader promises for every tile. Crops and composed samples
-    /// are built rather than stored, so the subblock preflight does not
-    /// bound them.
+    /// Enforces the one-encoded-unit admission bound on crops and composed samples,
+    /// which the subblock preflight does not cover.
     fn within_encoded_unit(&self, tile: RawCompressedTile) -> Result<RawCompressedTile, WsiError> {
         ensure_within(
             "encoded tile/frame unit",
@@ -194,8 +181,6 @@ impl ZeissSlide {
         Ok(tile)
     }
 
-    /// The composed tile's exact RGB samples, for tiles whose subblocks
-    /// are all uncompressed.
     fn raw_uncompressed_samples(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
         let tile = self.read_tile(
             req.scene.get(),
@@ -211,25 +196,20 @@ impl ZeissSlide {
     }
 
     fn tile_placements(&self, req: &TileRequest) -> Result<TilePlacements, WsiError> {
-        let (_, series, level) = self.dataset.level(req.scene, req.series, req.level)?;
-        series.axes.validate_plane(req.plane.get())?;
+        let (_, level) = self
+            .dataset
+            .level_at_plane(req.scene, req.series, req.level, req.plane)?;
         let Some(tile) = level.regular_tile(req)? else {
             return Err(WsiError::UnsupportedFormat(
                 "Zeiss levels must use regular tiles".into(),
             ));
         };
-        let ratio = level.downsample.round().max(1.0) as i64;
-        let candidates = self
-            .canvas_level_tile_subblocks
-            .get(req.level.get() as usize)
-            .and_then(|tiles| tiles.get(&(req.col, req.row)))
-            .map_or(&[][..], Vec::as_slice);
+        let ratio = level_ratio(level);
+        let candidates = self.tile_candidates(req.level.get(), req.col, req.row);
         let czi = self.czi.lock().unwrap_or_else(|error| error.into_inner());
         let mut placements = Vec::with_capacity(candidates.len());
         for &index in candidates {
-            let info = czi.subblocks().get(index).ok_or_else(|| {
-                WsiError::DisplayConversion(format!("Zeiss subblock index {index} out of range"))
-            })?;
+            let info = checked_subblock(&czi, index)?;
             if let Some((source, target)) =
                 placement_in_tile(info, self.subblock_origin, ratio, &tile)
             {
@@ -282,11 +262,10 @@ impl ZeissSlide {
     }
 }
 
-/// Where subblock `info` falls in `tile`, placed as tile composition places
-/// it: its scaled directory origin, at its full stored size. Returns the
-/// stored-image source rectangle and the tile target rectangle, or `None`
-/// when they do not intersect.
-fn placement_in_tile(
+/// Returns the source rectangle in the stored image and the target rectangle in
+/// `tile`, or `None` when they do not overlap. Placement uses the scaled directory
+/// origin and the full stored size. Tile reads also select their subblocks with it.
+pub(super) fn placement_in_tile(
     info: &DirectorySubBlockInfo,
     origin: (i32, i32),
     ratio: i64,
@@ -308,12 +287,8 @@ fn placement_in_tile(
     Some((rect(x0 - left, y0 - top), rect(x0, y0)))
 }
 
-/// Decoder parameters and framing of one subblock's data part.
-///
-/// Uncompressed and Zstandard data store samples interleaved in the CZI
-/// pixel type's B, G, R order (little-endian for 16-bit samples), which the
-/// codec states as [`ChannelOrder::Bgr`]. JPEG and JPEG XR streams decode to
-/// RGB with standard decoders.
+/// Uncompressed and Zstandard data hold interleaved B, G, R samples, little-endian
+/// at 16 bits. JPEG and JPEG XR streams decode to RGB with standard decoders.
 fn subblock_codec(info: &DirectorySubBlockInfo) -> Result<(EncodedCodec, StoredFraming), WsiError> {
     use EncodedTilePhotometricInterpretation::{Monochrome2, Rgb, YbrFull422};
     let (bits, samples, photometric) = match info.pixel_type {
@@ -345,7 +320,7 @@ fn subblock_codec(info: &DirectorySubBlockInfo) -> Result<(EncodedCodec, StoredF
         CziCompressionMode::UnCompressed => bare(Compression::None),
         CziCompressionMode::Zstd0 => bare(Compression::Zstd),
         CziCompressionMode::Jpg => {
-            // JFIF color JPEGs carry YCbCr; a standard decoder converts them.
+            // JFIF color JPEGs carry YCbCr, which standard decoders convert to RGB.
             let photometric = if samples == 3 {
                 YbrFull422
             } else {

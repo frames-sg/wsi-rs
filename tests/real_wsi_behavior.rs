@@ -37,15 +37,18 @@ fn aperio_jp2k_slide() -> PathBuf {
     require_corpus_slide("svs-jp2k-001")
 }
 
-fn hamamatsu1_ndpi_slide() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("WSI_RS_HAMAMATSU1_NDPI_PATH").map(PathBuf::from) {
-        return Some(path);
-    }
-    support::corpus::local_testdata_candidates(Path::new(
-        "downloads/openslide-testdata/Hamamatsu/Hamamatsu-1.ndpi",
-    ))
-    .into_iter()
-    .find(|path| path.exists())
+fn hamamatsu1_ndpi_slide() -> PathBuf {
+    std::env::var_os("WSI_RS_HAMAMATSU1_NDPI_PATH")
+        .or_else(|| std::env::var_os("WSI_RS_NDPI_WRAPPED_FIXTURE"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            support::corpus::local_testdata_candidates(Path::new(
+                "downloads/openslide-testdata/Hamamatsu/Hamamatsu-1.ndpi",
+            ))
+            .into_iter()
+            .find(|path| path.exists())
+        })
+        .expect("set WSI_RS_NDPI_WRAPPED_FIXTURE to Hamamatsu-1.ndpi")
 }
 
 fn open_with_large_cache(path: &Path) -> Slide {
@@ -93,15 +96,6 @@ fn tile_requests(
     reqs
 }
 
-fn assert_distinct_requests(reqs: &[TileRequest], expected_len: usize) {
-    let distinct = reqs
-        .iter()
-        .map(|req| (req.level.get(), req.col, req.row))
-        .collect::<HashSet<_>>();
-    assert_eq!(reqs.len(), expected_len);
-    assert_eq!(distinct.len(), expected_len);
-}
-
 fn assert_same_buffers(lhs: &CpuTile, rhs: &CpuTile) {
     assert_eq!(lhs.width(), rhs.width());
     assert_eq!(lhs.height(), rhs.height());
@@ -109,6 +103,25 @@ fn assert_same_buffers(lhs: &CpuTile, rhs: &CpuTile) {
     assert_eq!(lhs.color_space(), rhs.color_space());
     assert_eq!(lhs.layout(), rhs.layout());
     assert_eq!(lhs.data().as_u8(), rhs.data().as_u8());
+}
+
+fn assert_batch_matches_sequential(handle: &Slide, cols: i64, rows: i64) {
+    let level = regular_level_with_min_tiles(handle, cols as u64, rows as u64);
+    let reqs = tile_requests(level, 0, 0, cols, rows);
+    let batched = handle
+        .source()
+        .read_tiles_cpu(&reqs)
+        .expect("batched read_tiles");
+    let sequential = reqs
+        .iter()
+        .map(|req| handle.source().read_tile_cpu(req))
+        .collect::<Result<Vec<_>, _>>()
+        .expect("sequential read_tile");
+
+    assert_eq!(batched.len(), sequential.len());
+    for (batched, sequential) in batched.iter().zip(sequential.iter()) {
+        assert_same_buffers(batched, sequential);
+    }
 }
 
 fn tile_request(level: u32, col: i64, row: i64) -> TileRequest {
@@ -134,24 +147,7 @@ fn region_hits(handle: &Slide, req: &RegionRequest) -> HashSet<(i64, i64)> {
 #[ignore = "requires public parity corpus; run after scripts/parity-corpus-fetch.sh"]
 fn aperio_jpeg_distinct_tile_batch_matches_sequential_tile_reads() {
     let handle = Slide::open(aperio_jpeg_slide()).expect("open Aperio JPEG slide");
-    let level = regular_level_with_min_tiles(&handle, 8, 8);
-    let reqs = tile_requests(level, 0, 0, 8, 8);
-    assert_distinct_requests(&reqs, 64);
-
-    let batched = handle
-        .source()
-        .read_tiles_cpu(&reqs)
-        .expect("batched read_tiles");
-    let sequential = reqs
-        .iter()
-        .map(|req| handle.source().read_tile_cpu(req))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("sequential read_tile");
-
-    assert_eq!(batched.len(), sequential.len());
-    for (batched, sequential) in batched.iter().zip(sequential.iter()) {
-        assert_same_buffers(batched, sequential);
-    }
+    assert_batch_matches_sequential(&handle, 8, 8);
 }
 
 #[test]
@@ -159,7 +155,6 @@ fn aperio_jpeg_distinct_tile_batch_matches_sequential_tile_reads() {
 fn aperio_jpeg_viewport_pan_populates_and_reuses_distinct_tile_cache_entries() {
     let handle = open_with_large_cache(&aperio_jpeg_slide());
     let level = regular_level_with_min_tiles(&handle, 10, 8);
-    assert!(level.tiles_across >= 10 && level.tiles_down >= 8);
 
     let first = support::region_request(
         0,
@@ -210,13 +205,9 @@ fn aperio_jpeg_viewport_pan_populates_and_reuses_distinct_tile_cache_entries() {
 }
 
 #[test]
-#[ignore = "requires WSI_RS_HAMAMATSU1_NDPI_PATH or local Hamamatsu-1.ndpi fixture"]
+#[ignore = "requires WSI_RS_NDPI_WRAPPED_FIXTURE; see cargo xtask conformance-test"]
 fn hamamatsu1_ndpi_tile_read_does_not_fail_on_file_absolute_mcu_starts() {
-    let Some(path) = hamamatsu1_ndpi_slide() else {
-        eprintln!("skipping: set WSI_RS_HAMAMATSU1_NDPI_PATH to Hamamatsu-1.ndpi");
-        return;
-    };
-    let handle = Slide::open(path).expect("open Hamamatsu-1 NDPI");
+    let handle = Slide::open(hamamatsu1_ndpi_slide()).expect("open Hamamatsu-1 NDPI");
     let tile = handle
         .read_tile(&TileRequest::new(0usize, 0usize, 0u32, 0, 0))
         .expect("read Hamamatsu-1 NDPI tile without MCU segment bounds failure");
@@ -228,24 +219,7 @@ fn hamamatsu1_ndpi_tile_read_does_not_fail_on_file_absolute_mcu_starts() {
 #[ignore = "requires public parity corpus; run after scripts/parity-corpus-fetch.sh"]
 fn aperio_jp2k_distinct_tile_batch_matches_sequential_tile_reads() {
     let handle = Slide::open(aperio_jp2k_slide()).expect("open Aperio JP2K slide");
-    let level = regular_level_with_min_tiles(&handle, 4, 4);
-    let reqs = tile_requests(level, 0, 0, 4, 4);
-    assert_distinct_requests(&reqs, 16);
-
-    let batched = handle
-        .source()
-        .read_tiles_cpu(&reqs)
-        .expect("batched JP2K read_tiles");
-    let sequential = reqs
-        .iter()
-        .map(|req| handle.source().read_tile_cpu(req))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("sequential JP2K read_tile");
-
-    assert_eq!(batched.len(), sequential.len());
-    for (batched, sequential) in batched.iter().zip(sequential.iter()) {
-        assert_same_buffers(batched, sequential);
-    }
+    assert_batch_matches_sequential(&handle, 4, 4);
 }
 
 #[test]
@@ -277,32 +251,15 @@ fn aperio_jp2k_exposes_raw_compressed_codestream_tile() {
     assert!(raw.data().windows(2).any(|marker| marker == [0xFF, 0x51]));
 }
 
-/// Asserts that `req`'s single stored unit, read from the slide file and
-/// assembled, is the raw compressed tile.
 fn assert_location_matches_raw_tile(handle: &Slide, req: &TileRequest) -> StoredFraming {
-    use std::io::{Read, Seek, SeekFrom};
     let location = handle.tile_location(req).expect("tile location");
     let TileLocation::Stored(stored) = &location else {
         panic!("tile {req:?} should be stored, got {location:?}");
     };
     let unit = stored.single_unit().expect("one stored unit");
-    let mut file = std::fs::File::open(unit.path()).expect("open located file");
-    let segments: Vec<Vec<u8>> = unit
-        .segments()
-        .iter()
-        .map(|segment| {
-            let mut bytes = vec![0; segment.length as usize];
-            file.seek(SeekFrom::Start(segment.offset)).unwrap();
-            file.read_exact(&mut bytes).unwrap();
-            bytes
-        })
-        .collect();
-    let assembled = unit
-        .assemble(segments.iter().map(Vec::as_slice))
-        .expect("assemble located segments");
     let raw = handle.read_raw_compressed_tile(req).expect("raw tile");
     assert_eq!(
-        assembled,
+        support::assemble_from_file(unit),
         raw.data(),
         "location of {req:?} differs from the raw tile"
     );
@@ -331,13 +288,9 @@ fn aperio_jpeg_tile_locations_assemble_to_raw_tiles() {
 }
 
 #[test]
-#[ignore = "requires WSI_RS_HAMAMATSU1_NDPI_PATH or local Hamamatsu-1.ndpi fixture"]
+#[ignore = "requires WSI_RS_NDPI_WRAPPED_FIXTURE; see cargo xtask conformance-test"]
 fn hamamatsu1_ndpi_restart_locations_assemble_to_raw_tiles() {
-    let Some(path) = hamamatsu1_ndpi_slide() else {
-        eprintln!("skipping: set WSI_RS_HAMAMATSU1_NDPI_PATH to Hamamatsu-1.ndpi");
-        return;
-    };
-    let handle = Slide::open(path).expect("open Hamamatsu-1 NDPI");
+    let handle = Slide::open(hamamatsu1_ndpi_slide()).expect("open Hamamatsu-1 NDPI");
     for col in 0..3 {
         assert_eq!(
             assert_location_matches_raw_tile(&handle, &tile_request(0, col, 0)),

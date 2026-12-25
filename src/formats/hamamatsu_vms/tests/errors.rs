@@ -3,27 +3,14 @@ use std::fs;
 use std::path::Path;
 
 use super::super::ini::{
-    parse_image_key_suffix, parse_u32, parse_vms_ini_with_budget, parse_vms_opt_offsets,
+    parse_image_key_suffix, parse_key_file, parse_u32, parse_vms_opt_offsets, KEY_FILE_TOO_LARGE,
 };
 use super::super::jpeg::read_vms_jpeg_header;
 use super::super::*;
 use super::fixtures::VmsFixture;
 use crate::core::limits::SlideLimits;
 use crate::core::registry::OpenBudget;
-
-fn expect_wsi_error<T>(result: Result<T, WsiError>, context: &str) -> WsiError {
-    match result {
-        Ok(_) => panic!("{context}"),
-        Err(error) => error,
-    }
-}
-
-fn invalid_slide_message(error: WsiError) -> String {
-    match error {
-        WsiError::InvalidSlide { message, .. } => message,
-        other => panic!("expected InvalidSlide, got {other:?}"),
-    }
-}
+use crate::test_support::{expect_error, invalid_slide_message};
 
 #[test]
 fn probe_rejects_unreadable_missing_group_and_zero_grid_keys() {
@@ -92,7 +79,7 @@ fn open_reports_missing_group_dimensions_and_shards() {
 
     for (key, expected) in cases {
         fixture.write_key(key);
-        let message = invalid_slide_message(expect_wsi_error(
+        let message = invalid_slide_message(expect_error(
             HamamatsuVmsBackend::new().open(&fixture.path),
             expected,
         ));
@@ -124,7 +111,7 @@ fn open_rejects_invalid_duplicate_and_unsafe_image_mappings() {
 
     for (key, expected) in cases {
         fixture.write_key(key);
-        let message = invalid_slide_message(expect_wsi_error(
+        let message = invalid_slide_message(expect_error(
             HamamatsuVmsBackend::new().open(&fixture.path),
             expected,
         ));
@@ -137,7 +124,7 @@ fn open_wraps_malformed_base_jpeg_as_invalid_slide() {
     let fixture = VmsFixture::complete();
     fs::write(&fixture.image_paths[0], b"not a JPEG").expect("corrupt VMS image shard");
 
-    let message = invalid_slide_message(expect_wsi_error(
+    let message = invalid_slide_message(expect_error(
         HamamatsuVmsBackend::new().open(&fixture.path),
         "malformed base JPEG must fail",
     ));
@@ -158,16 +145,28 @@ fn image_key_suffix_parses_supported_forms_and_rejects_malformed_coordinates() {
     let layered = parse_image_key_suffix(path, "ImageFile(4,2,3)").expect("layered image key");
     assert_eq!((layered.layer, layered.col, layered.row), (4, 2, 3));
 
-    for key in [
-        "ImageFile2,3",
-        "ImageFile(1)",
-        "ImageFile(a,2)",
-        "ImageFile(1,a)",
-        "ImageFile(a,1,2)",
-        "ImageFile(1,a,2)",
-        "ImageFile(1,2,a)",
+    for (key, expected) in [
+        ("ImageFile2,3", "invalid VMS image key suffix: 2,3"),
+        (
+            "ImageFile(1)",
+            "unknown VMS image coordinate arity in ImageFile(1)",
+        ),
+        ("ImageFile(a,2)", "invalid VMS col in ImageFile(a,2)"),
+        ("ImageFile(1,a)", "invalid VMS row in ImageFile(1,a)"),
+        ("ImageFile(a,1,2)", "invalid VMS layer in ImageFile(a,1,2)"),
+        ("ImageFile(1,a,2)", "invalid VMS col in ImageFile(1,a,2)"),
+        ("ImageFile(1,2,a)", "invalid VMS row in ImageFile(1,2,a)"),
+        ("Image", "invalid VMS image key suffix: Image"),
+        (
+            "OtherFile(1,2)",
+            "invalid VMS image key suffix: OtherFile(1,2)",
+        ),
     ] {
-        assert!(parse_image_key_suffix(path, key).is_err(), "accepted {key}");
+        let message = invalid_slide_message(expect_error(
+            parse_image_key_suffix(path, key),
+            "malformed VMS image key must fail",
+        ));
+        assert_eq!(message, expected, "{key}");
     }
 
     let mut group = HashMap::new();
@@ -184,7 +183,7 @@ fn vms_key_file_enforces_its_bounded_input_limit() {
     let path = temp.path().join("oversized.vms");
     fs::write(&path, vec![b'x'; (64 << 10) + 1]).expect("write oversized VMS key");
     assert!(matches!(
-        parse_vms_ini_with_budget(&path, &OpenBudget::new(SlideLimits::default())),
+        parse_key_file(&path, KEY_FILE_TOO_LARGE, &OpenBudget::new(SlideLimits::default())),
         Err(WsiError::InvalidSlide { message, .. }) if message == "VMS key file too large"
     ));
 }
@@ -218,11 +217,4 @@ fn optimisation_offsets_preserve_complete_rows_before_truncation() {
         parse_vms_opt_offsets(Some(&fixture.opt_path), &headers).unwrap(),
         vec![offsets[0][..1].to_vec(), Vec::new()]
     );
-}
-
-#[test]
-fn complete_fixture_paths_are_regular_companions() {
-    let fixture = VmsFixture::complete();
-    assert!(fixture.map_path.is_file());
-    assert!(fixture.macro_path.is_file());
 }

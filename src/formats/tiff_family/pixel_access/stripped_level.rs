@@ -2,7 +2,6 @@ use super::locations::bare_codec_is_self_describing;
 use super::tiled_ifd::{is_lossless_tiff_codec, uncompressed_raw_tile};
 use super::*;
 
-/// The fields of `TileSource::StrippedLevel`, borrowed for one tile read.
 pub(super) struct StrippedLevelSource<'a> {
     pub(super) ifd_id: IfdId,
     pub(super) compression: Compression,
@@ -13,7 +12,6 @@ pub(super) struct StrippedLevelSource<'a> {
 }
 
 impl StrippedLevelSource<'_> {
-    /// `(offset, byte_count)` of strip `index`.
     pub(super) fn strip(&self, index: usize) -> Result<(u64, u64), WsiError> {
         match (
             self.strip_offsets.get(index),
@@ -61,17 +59,12 @@ impl TiffPixelReader {
         }
     }
 
-    /// Raw passthrough of a strip-level tile. A tile that is exactly one
-    /// whole strip, stored as a payload [`RawCompressedTile`] fully describes,
-    /// is returned as stored, which is what assembling its location yields.
-    /// Other tiles of losslessly stored strips return their exact samples as
-    /// `Compression::None`: interleaved 8-bit grayscale or RGB, the pixels
-    /// `read_tile` returns. A tile of JPEG strips is cropped losslessly out
-    /// of the strips it covers, stacked; the crop starts at the MCU boundary
-    /// at or before the tile and [`RawCompressedTile::tile_region`] locates
-    /// the tile in it. A crop that does not fit the lossless-crop limit
-    /// returns the whole strip when the tile lies in one, and fails with
-    /// [`WsiError::ResourceLimit`] when it spans several.
+    /// A tile that is exactly one self-describing strip is returned as stored. Other
+    /// tiles of losslessly stored strips return the samples of `read_tile` as
+    /// `Compression::None`. JPEG strips are stacked and cropped from the MCU boundary
+    /// at or before the tile, and [`RawCompressedTile::tile_region`] locates the tile.
+    /// A crop over the lossless-crop limit returns the whole strip when the tile lies
+    /// in one, and fails with [`WsiError::ResourceLimit`] when it spans several.
     pub(super) fn read_stripped_level_raw_tile(
         &self,
         req: &TileRequest,
@@ -122,9 +115,8 @@ impl TiffPixelReader {
         )
     }
 
-    /// The stored payload of a tile that is exactly one whole strip, when
-    /// [`RawCompressedTile`] describes that payload without its codec
-    /// parameters.
+    /// `None` unless the tile is exactly one whole strip whose payload needs no codec
+    /// parameters beyond what [`RawCompressedTile`] carries.
     fn whole_strip_raw_tile(
         &self,
         stored: &StoredTile,
@@ -158,44 +150,35 @@ impl TiffPixelReader {
             .layout
             .dataset
             .level(req.scene, req.series, req.level)?;
-        let TileLayout::Regular {
-            tile_width,
-            tile_height,
-            tiles_across,
-            tiles_down,
-        } = level.tile_layout
-        else {
-            return Err(WsiError::tile_read(
+        let tile = level.regular_tile(req)?.ok_or_else(|| {
+            WsiError::tile_read(
                 req,
                 "generic stripped TIFF level expects a regular tile layout",
-            ));
-        };
-        let (col, row) = validate_tile_coords(req.col, req.row, req.level.get())?;
-        if u64::from(col) >= tiles_across || u64::from(row) >= tiles_down {
-            return Err(WsiError::tile_read(
-                req,
-                format!("tile is outside the {tiles_across}x{tiles_down} grid"),
-            ));
-        }
+            )
+        })?;
 
         let image_width = u32::try_from(level.dimensions.0)
             .map_err(|_| WsiError::tile_read(req, "generic stripped TIFF width exceeds u32"))?;
         let image_height = u32::try_from(level.dimensions.1)
             .map_err(|_| WsiError::tile_read(req, "generic stripped TIFF height exceeds u32"))?;
-        let x = col * tile_width;
-        let y = row * tile_height;
+        if tile.width == 0 || tile.height == 0 {
+            return Err(WsiError::tile_read(
+                req,
+                format!("tile lies outside the {image_width}x{image_height} level"),
+            ));
+        }
         Ok(StripWindow {
             image_width,
             image_height,
-            x,
-            y,
-            width: tile_width.min(image_width - x),
-            height: tile_height.min(image_height - y),
+            // A nonempty tile starts inside the level, whose size fits in u32.
+            x: tile.x as u32,
+            y: tile.y as u32,
+            width: tile.width,
+            height: tile.height,
         })
     }
 
-    /// Reads an uncompressed window straight from the file, one row span per
-    /// read, so a tile costs only the bytes it covers.
+    /// Reads one row span at a time so a tile costs only the bytes it covers.
     fn read_uncompressed_strip_window(
         &self,
         req: &TileRequest,
@@ -234,8 +217,7 @@ impl TiffPixelReader {
         CpuTile::from_u8_interleaved(window.width, window.height, 3, ColorSpace::Rgb, interleaved)
     }
 
-    /// Raw bytes of `window` in sample plane `plane`, where each stored pixel
-    /// holds `stored_samples` 8-bit samples.
+    /// `stored_samples` counts the 8-bit samples per stored pixel in `plane`.
     fn read_uncompressed_plane_window(
         &self,
         req: &TileRequest,
@@ -284,7 +266,6 @@ impl TiffPixelReader {
         Ok(data)
     }
 
-    /// Copies `window` out of the decoded strips its rows fall in.
     fn compose_decoded_strip_window(
         &self,
         req: &TileRequest,
@@ -372,8 +353,6 @@ impl TiffPixelReader {
         )
     }
 
-    /// Strip `index`, `width` x `height` pixels, decoded once and shared
-    /// through the full-decode cache by every tile that covers it.
     fn decoded_level_strip(
         &self,
         req: &TileRequest,
@@ -425,15 +404,12 @@ impl TiffPixelReader {
                     &data,
                     source.jpeg_tables,
                 );
-                decode_one_jpeg(JpegDecodeJob {
-                    data: Cow::Borrowed(&data),
-                    tables: source.jpeg_tables.map(Cow::Borrowed),
-                    expected_width: width,
-                    expected_height: height,
-                    color_transform: options.color_transform,
-                    force_dimensions: options.force_dimensions,
-                    requested_size: None,
-                })
+                decode_one_jpeg(options.job(
+                    Cow::Borrowed(&data),
+                    source.jpeg_tables,
+                    width,
+                    height,
+                ))
             }
             Compression::Lzw | Compression::Deflate | Compression::Zstd | Compression::PackBits => {
                 self.decode_compressed_tiff_tile_data(

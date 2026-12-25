@@ -184,8 +184,6 @@ fn raw_compressed_tile_build_errors_are_human_readable() {
     }
 }
 
-// --- PlaneSelection ---
-
 #[test]
 fn plane_selection_default_is_origin() {
     let plane = PlaneSelection::default();
@@ -209,8 +207,6 @@ fn tile_entry_constructor_sets_optional_tiff_index() {
     assert_eq!(entry.dimensions, (256, 128));
     assert_eq!(entry.tiff_tile_index, Some(7));
 }
-
-// --- Request builders ---
 
 #[test]
 fn request_builders_default_to_origin_plane() {
@@ -447,5 +443,3 @@ fn request_build_errors_are_human_readable() {
         assert_eq!(err.to_string(), message);
     }
 }
-
-// --- DatasetId ---

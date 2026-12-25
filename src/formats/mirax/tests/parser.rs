@@ -5,19 +5,12 @@ use std::io::{Seek, SeekFrom, Write};
 use super::super::helpers::*;
 use super::super::index::*;
 use super::super::*;
-use super::fixtures::{encode_jpeg, patterned_pixels, write_bytes, MiraxFixture};
+use super::fixtures::{encode_jpeg, error, with_comment_segments, write_bytes, MiraxFixture};
 use crate::core::limits::{SlideLimits, MAX_COMPRESSED_INPUT_BYTES};
 use crate::core::registry::OpenBudget;
 
 fn parse_mirax_ini(path: &Path) -> Result<ParsedIni, WsiError> {
     parse_mirax_ini_with_budget(path, &OpenBudget::new(SlideLimits::default()))
-}
-
-fn error<T>(result: Result<T, WsiError>) -> WsiError {
-    match result {
-        Ok(_) => panic!("operation unexpectedly succeeded"),
-        Err(error) => error,
-    }
 }
 
 #[test]
@@ -121,26 +114,23 @@ fn binary_readers_hash_ranges_and_record_limits_keep_path_context() {
         WsiError::IoWithPath { path, .. } if path == source.path()
     ));
 
-    let record = MiraxRecord {
-        path: source.path().to_path_buf().into(),
-        offset: 1,
-        len: 3,
+    let read_record = |path: &Path, offset, len| {
+        let record = MiraxRecord {
+            path: path.into(),
+            offset,
+            len,
+        };
+        open_and_read_record(&record, MAX_COMPRESSED_INPUT_BYTES)
     };
-    assert_eq!(read_record_bytes(&record).unwrap(), b"bc\x2a");
-    assert_eq!(
-        read_record_bytes_fields(source.path(), 0, 3).unwrap(),
-        b"abc"
-    );
+    assert_eq!(read_record(source.path(), 1, 3).unwrap(), b"bc\x2a");
+    assert_eq!(read_record(source.path(), 0, 3).unwrap(), b"abc");
     assert!(matches!(
-        error(read_record_bytes_fields(source.path(), 8, 8)),
+        error(read_record(source.path(), 8, 8)),
         WsiError::IoWithPath { .. }
     ));
+    let oversized = MAX_COMPRESSED_INPUT_BYTES + 1;
     assert!(matches!(
-        error(read_record_bytes_fields(
-            source.path(),
-            0,
-            MAX_COMPRESSED_INPUT_BYTES + 1,
-        )),
+        error(read_record(source.path(), 0, oversized)),
         WsiError::InvalidSlide { .. }
     ));
 
@@ -164,7 +154,7 @@ fn binary_readers_hash_ranges_and_record_limits_keep_path_context() {
 
     let missing = source.path().with_file_name("missing-mirax-data.bin");
     assert!(matches!(
-        error(read_record_bytes_fields(&missing, 0, 1)),
+        error(read_record(&missing, 0, 1)),
         WsiError::IoWithPath { path, .. } if path == missing
     ));
     assert!(matches!(
@@ -177,20 +167,13 @@ fn binary_readers_hash_ranges_and_record_limits_keep_path_context() {
         )),
         WsiError::IoWithPath { path, .. } if path == missing
     ));
-
-    let rgb = image::RgbImage::from_raw(2, 1, patterned_pixels(2, 1, 4)).unwrap();
-    let tile = rgb_image_to_sample_buffer(rgb);
-    assert_eq!((tile.width(), tile.height(), tile.channels()), (2, 1, 3));
 }
 
 #[test]
 fn associated_jpeg_dimension_probe_falls_back_to_the_complete_record() {
     let temp = tempfile::tempdir().unwrap();
     let data_path = temp.path().join("associated.dat");
-    let mut jpeg = encode_jpeg(13, 7, 30);
-    let mut long_comment = vec![0xff, 0xfe, 0xff, 0xff];
-    long_comment.resize(4 + 65_533, 0);
-    jpeg.splice(2..2, long_comment);
+    let jpeg = with_comment_segments(&encode_jpeg(13, 7, 30), 1);
     write_bytes(&data_path, &jpeg);
     let record = MiraxRecord {
         path: data_path.into(),
@@ -199,15 +182,16 @@ fn associated_jpeg_dimension_probe_falls_back_to_the_complete_record() {
     };
     let mut files = HashMap::new();
 
-    assert_eq!(
-        read_jpeg_dimensions_from_record(Path::new("slide.mrxs"), &mut files, &record).unwrap(),
-        (13, 7)
-    );
-    assert_eq!(files.len(), 1);
-    assert_eq!(
-        read_jpeg_dimensions_from_record(Path::new("slide.mrxs"), &mut files, &record).unwrap(),
-        (13, 7)
-    );
+    for _ in 0..2 {
+        let dimensions = read_jpeg_dimensions_from_record(
+            Path::new("slide.mrxs"),
+            &mut files,
+            &record,
+            MAX_COMPRESSED_INPUT_BYTES,
+        );
+        assert_eq!(dimensions.unwrap(), (13, 7));
+        assert_eq!(files.len(), 1);
+    }
 }
 
 #[test]
@@ -240,16 +224,12 @@ fn position_buffers_activity_and_fallback_grid_cover_sparse_layouts() {
             tile_count_divisor: 1,
             tiles_per_image: 1,
             positions_per_tile: 1,
-            tile_advance_x: 16.0,
-            tile_advance_y: 16.0,
         },
         SlideZoomLevelParams {
             image_concat: 2,
             tile_count_divisor: 1,
             tiles_per_image: 2,
             positions_per_tile: 1,
-            tile_advance_x: 8.0,
-            tile_advance_y: 8.0,
         },
     ];
     let positions = [0, 0, 16, 0, 0, 16, 0, 0];
@@ -363,14 +343,10 @@ fn fractional_edge_tile_dimensions_stay_within_the_backing_image() {
         tile_count_divisor: 1,
         tiles_per_image: 8,
         positions_per_tile: 1,
-        tile_advance_x: 42.5,
-        tile_advance_y: 32.0,
     };
 
     insert_tile(&mut level, &params, image, 297.5, 0.0, 297.5, 0.0, 7, 0);
 
-    // The last 42.5-pixel subtile of a 340-pixel image is resampled from
-    // x = 297.5 onto a 43x32 surface and placed by its exact extent.
     let entry = &level.tiles[&(7, 0)];
     assert_eq!(entry.dimensions, (43, 32));
     assert_eq!(entry.extent(), (42.5, 32.0));
@@ -384,14 +360,7 @@ fn index_header_and_nonhierarchical_lookups_validate_identity_and_formats() {
     let fixture = MiraxFixture::complete();
     let ini = parse_mirax_ini(&fixture.slidedat_path).unwrap();
     assert_eq!(
-        get_nonhier_name_offset(
-            &fixture.path,
-            &ini,
-            2,
-            GROUP_HIERARCHICAL,
-            VALUE_VIMSLIDE_POSITION_BUFFER,
-        )
-        .unwrap(),
+        get_nonhier_name_offset(&fixture.path, &ini, 2, VALUE_VIMSLIDE_POSITION_BUFFER).unwrap(),
         Some(0)
     );
     assert_eq!(
@@ -399,7 +368,6 @@ fn index_header_and_nonhierarchical_lookups_validate_identity_and_formats() {
             &fixture.path,
             &ini,
             2,
-            GROUP_HIERARCHICAL,
             VALUE_SCAN_DATA_LAYER,
             VALUE_SCAN_DATA_LAYER_LABEL,
             KEY_LABEL_IMAGE_TYPE,
@@ -408,15 +376,7 @@ fn index_header_and_nonhierarchical_lookups_validate_identity_and_formats() {
         Some(2)
     );
     assert_eq!(
-        get_nonhier_val_offset(
-            &fixture.path,
-            &ini,
-            2,
-            GROUP_HIERARCHICAL,
-            "absent",
-            "absent",
-        )
-        .unwrap(),
+        get_nonhier_val_offset(&fixture.path, &ini, 2, "absent", "absent").unwrap(),
         None
     );
 

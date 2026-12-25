@@ -102,6 +102,26 @@ def inherited_slide_error(slide, queue):
         queue.put("inherited slide unexpectedly accepted")
 
 
+def run_forked(test, target, slide):
+    """Returns what `target(slide, queue)` reports from a forked child that exits cleanly."""
+    if "fork" not in multiprocessing.get_all_start_methods():
+        test.skipTest("requires the fork start method")
+    ctx = multiprocessing.get_context("fork")
+    queue = ctx.Queue()
+    process = ctx.Process(target=target, args=(slide, queue))
+    process.start()
+    try:
+        result = queue.get(timeout=10)
+    finally:
+        process.join(timeout=10)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+        queue.close()
+    test.assertEqual(process.exitcode, 0)
+    return result
+
+
 class ReaderTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -186,24 +206,12 @@ class ReaderTests(unittest.TestCase):
             wsi_rs.Slide(self.path).read_tiles_compressed(coords)
         self.assertEqual(coords.item_reads, 0)
 
-    def test_workers_open_their_own_slide_and_forked_handles_are_rejected(self):
+    def test_spawned_workers_open_their_own_slide(self):
         with multiprocessing.get_context("spawn").Pool(1) as pool:
             self.assertEqual(pool.apply(read_in_worker, (self.path,)), JPEG)
-        if "fork" not in multiprocessing.get_all_start_methods():
-            return
-        ctx = multiprocessing.get_context("fork")
-        queue = ctx.Queue()
-        process = ctx.Process(target=inherited_slide_error, args=(wsi_rs.Slide(self.path), queue))
-        process.start()
-        try:
-            self.assertIn("fork", queue.get(timeout=10))
-        finally:
-            process.join(timeout=10)
-            if process.is_alive():
-                process.terminate()
-                process.join()
-            queue.close()
-        self.assertEqual(process.exitcode, 0)
+
+    def test_forked_handles_are_rejected(self):
+        self.assertIn("fork", run_forked(self, inherited_slide_error, wsi_rs.Slide(self.path)))
 
 
 if __name__ == "__main__":

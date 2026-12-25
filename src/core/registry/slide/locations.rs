@@ -10,8 +10,8 @@ impl Slide {
     /// tools, or referenced from another container. Formats without location
     /// support return [`WsiError::Unsupported`].
     pub fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
-        let (_, series, _) = self.dataset().level(req.scene, req.series, req.level)?;
-        series.axes.validate_plane(req.plane.get())?;
+        self.dataset()
+            .level_at_plane(req.scene, req.series, req.level, req.plane)?;
         self.source.tile_location(req)
     }
 
@@ -31,8 +31,7 @@ impl Slide {
     ) -> Result<LevelTileLocations, WsiError> {
         let (scene, series, level, plane) =
             (scene.into(), series.into(), level.into(), plane.into());
-        let (_, series_ref, level_ref) = self.dataset().level(scene, series, level)?;
-        series_ref.axes.validate_plane(plane.get())?;
+        let (_, level_ref) = self.dataset().level_at_plane(scene, series, level, plane)?;
         let grid = LevelGrid::of(&level_ref.tile_layout)?;
         let budget = self.limits.tile_index_bytes();
         let entry_bytes = (std::mem::size_of::<LevelTileLocation>()
@@ -81,8 +80,7 @@ fn location_budget_error(budget: u64) -> WsiError {
     }
 }
 
-/// Bytes a level listing keeps alive. Prefix, suffix and table buffers are
-/// shared between tiles, so each distinct buffer is counted once.
+/// Shared prefix, suffix and table buffers count once across a level listing.
 #[derive(Default)]
 struct RetainedBytes {
     total: u64,
@@ -90,7 +88,7 @@ struct RetainedBytes {
 }
 
 impl RetainedBytes {
-    /// Adds one listed location; `None` when the total overflows `u64`.
+    /// Returns `None` when the total overflows `u64`.
     fn add(&mut self, location: &TileLocation) -> Option<u64> {
         let units = match location {
             TileLocation::Stored(stored) => stored.units(),
@@ -120,7 +118,6 @@ struct LevelGrid {
     tile_height: u32,
     tiles_across: u64,
     tiles_down: u64,
-    /// Stored entries of an irregular layout, sorted row-major.
     entries: Option<Vec<(i64, i64)>>,
 }
 

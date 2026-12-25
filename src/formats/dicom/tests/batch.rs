@@ -316,6 +316,30 @@ fn read_tiles_cpu_mixes_cache_hits_and_frame_misses_in_request_order() {
 }
 
 #[test]
+fn read_tiles_cpu_returns_black_tiles_for_sparse_gaps() {
+    let levels = build_levels(
+        Path::new("sparse-cpu.dcm"),
+        vec![test_dicom_image_with_transfer_syntax(
+            "1.2.3.1",
+            DicomGrid::Sparse(HashMap::from([((0, 0), 0)])),
+            uids::JPEG2000_LOSSLESS,
+        )],
+    )
+    .expect("sparse level should build");
+    let reader = reader_for_levels(levels);
+
+    let tiles = reader
+        .read_tiles_cpu(&[tile_request(1, 0), tile_request(7, 7)])
+        .expect("CPU batches synthesize sparse gaps");
+
+    assert_eq!(tiles.len(), 2);
+    for tile in &tiles {
+        assert_eq!((tile.width, tile.height), (512, 512));
+        assert!(tile.data.as_u8().unwrap().iter().all(|&byte| byte == 0));
+    }
+}
+
+#[test]
 fn read_tiles_cpu_reports_the_first_invalid_request_deterministically() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("batch-request-errors.dcm");
@@ -413,24 +437,6 @@ fn extract_encapsulated_frames_batch_preserves_requested_frames() {
 
 #[test]
 fn grouped_frame_read_validates_item_header_from_the_grouped_window() {
-    struct CountingCursor {
-        inner: std::io::Cursor<Vec<u8>>,
-        read_calls: usize,
-    }
-
-    impl std::io::Read for CountingCursor {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            self.read_calls += 1;
-            self.inner.read(buffer)
-        }
-    }
-
-    impl std::io::Seek for CountingCursor {
-        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(position)
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("grouped-read-io-count.dcm");
     write_test_dicom(&path, TestDicomOptions::native(test_rgb_pixel_data()));
@@ -459,10 +465,7 @@ fn grouped_frame_read_validates_item_header_from_the_grouped_window() {
     bytes.extend_from_slice(&DICOM_ITEM_TAG_LE);
     bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&payload);
-    let mut reader = CountingCursor {
-        inner: std::io::Cursor::new(bytes),
-        read_calls: 0,
-    };
+    let mut reader = ObservedCursor::new(bytes);
 
     let extracted = image
         .read_encapsulated_frame_group(&mut reader, &frames, &group)
@@ -499,8 +502,7 @@ fn frame_read_spans_coalesce_within_the_gap_and_window_limits() {
     let gap = BATCH_FRAME_READ_MAX_GAP_BYTES;
     let window = BATCH_FRAME_READ_MAX_SPAN_BYTES;
 
-    // Spans are taken in file order. A gap at the limit joins the read, one
-    // byte more starts another, and a span inside the read leaves its end.
+    // Gap at the limit, gap one byte over, and a span nested in the read.
     assert_eq!(
         grouped(vec![
             span(3, 200 + 2 * gap + 1, 300 + 2 * gap + 1),
@@ -513,7 +515,6 @@ fn frame_read_spans_coalesce_within_the_gap_and_window_limits() {
             (200 + 2 * gap + 1, 300 + 2 * gap + 1, vec![3]),
         ]
     );
-    // A read grows to the window limit and no further.
     assert_eq!(
         grouped(vec![span(0, 0, window - 1), span(1, window - 1, window)]),
         vec![(0, window, vec![0, 1])]
@@ -559,7 +560,6 @@ fn frame_read_span_covers_item_headers_and_payloads_of_every_fragment() {
         ),
         "{error}"
     );
-    // The frame's fragments are checked before its span is measured.
     let error = frame_read_span(path, &frames, 0, 0..0, 3, 4, 5).unwrap_err();
     assert!(
         error

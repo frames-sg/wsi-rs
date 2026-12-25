@@ -1,7 +1,7 @@
 use super::fixtures::{
     build_czi_bytes, metadata_xml, write_fixture, write_u64, AttachmentSpec, SubblockSpec,
 };
-use crate::core::registry::DatasetReader;
+use crate::core::registry::ConfiguredDatasetReader;
 use crate::formats::zeiss::ZeissBackend;
 use crate::WsiError;
 use std::io::Write;
@@ -48,6 +48,24 @@ fn open_rejects_empty_scene_metadata_and_oversized_decoded_subblocks() {
     oversized.pixel_type = 4;
     let error = open_error(&build_czi_bytes(&[oversized], &[], &metadata_xml(1, 1)));
     assert!(error.to_string().contains("decoded subblock"));
+}
+
+#[test]
+fn open_rejects_pixel_types_and_compression_that_tiles_cannot_compose() {
+    // Bgr48, Gray8 and Bgr24 stored as Zstandard.
+    for (pixel_type, compression) in [(4, 0), (0, 0), (3, 5)] {
+        let mut subblock = SubblockSpec::bgr24(0, 0, 1, 1, vec![0; 6]);
+        subblock.pixel_type = pixel_type;
+        subblock.compression = compression;
+        let error = open_error(&build_czi_bytes(&[subblock], &[], &metadata_xml(1, 1)));
+        assert!(
+            matches!(
+                &error,
+                WsiError::UnsupportedFormat(reason) if reason.contains("require Bgr24")
+            ),
+            "{error:?}"
+        );
+    }
 }
 
 #[test]

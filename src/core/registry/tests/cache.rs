@@ -56,10 +56,8 @@ fn read_region_uses_cache() {
 
     let req = region_request(0, 0, 0, PlaneSelection::default(), 0, 0, 100, 100);
 
-    // First read populates cache
     let _ = handle.read_region(&req).unwrap();
 
-    // Verify tile is now cached
     let key = CacheKey {
         dataset_id: DatasetId::new(1),
         scene: 0,
@@ -74,9 +72,8 @@ fn read_region_uses_cache() {
     };
     assert!(cache.get(&key).is_some());
 
-    // Second read should use cache (same result)
     let buf2 = handle.read_region(&req).unwrap();
-    assert_eq!(buf2.data.as_u8().unwrap()[0], 255); // still red
+    assert_eq!(buf2.data.as_u8().unwrap()[0], 255);
 }
 
 #[test]
@@ -117,7 +114,7 @@ fn read_region_bounds_unknown_inputs_and_preserves_cache() {
             batch_reads.clone(),
             batch_tile_count.clone(),
         )),
-        cache,
+        cache.clone(),
     );
 
     let req = region_request(0, 0, 0, PlaneSelection::default(), 0, 0, 512, 256);
@@ -131,6 +128,8 @@ fn read_region_bounds_unknown_inputs_and_preserves_cache() {
     assert_eq!(tile_reads.load(Ordering::SeqCst), 0);
     assert_eq!(batch_reads.load(Ordering::SeqCst), 2);
     assert_eq!(batch_tile_count.load(Ordering::SeqCst), 2);
+    let cold = cache.stats();
+    assert_eq!((cold.hits, cold.misses, cold.puts), (0, 2, 2));
 
     let second = handle.read_region(&req).unwrap();
     assert_eq!(second.data.as_u8().unwrap(), pixels);
@@ -140,42 +139,8 @@ fn read_region_bounds_unknown_inputs_and_preserves_cache() {
         2,
         "second read should be fully satisfied from cache"
     );
-}
-
-#[test]
-fn read_region_bounded_cache_behavior_is_observable_in_internal_stats() {
-    let tile_reads = Arc::new(AtomicUsize::new(0));
-    let batch_reads = Arc::new(AtomicUsize::new(0));
-    let batch_tile_count = Arc::new(AtomicUsize::new(0));
-    let cache = Arc::new(TileCache::new(64 * 1024 * 1024));
-    let handle = Slide::from_source(
-        Box::new(BatchCountingSource::new(
-            tile_reads,
-            batch_reads.clone(),
-            batch_tile_count,
-        )),
-        cache.clone(),
-    );
-
-    let req = region_request(0, 0, 0, PlaneSelection::default(), 0, 0, 512, 256);
-
-    let before = cache.stats();
-    assert_eq!(before.hits, 0);
-    assert_eq!(before.misses, 0);
-
-    let _ = handle.read_region(&req).unwrap();
-    let cold = cache.stats();
-    assert_eq!(batch_reads.load(Ordering::SeqCst), 2);
-    assert_eq!(cold.hits, 0);
-    assert_eq!(cold.misses, 2);
-    assert_eq!(cold.puts, 2);
-
-    let _ = handle.read_region(&req).unwrap();
     let warm = cache.stats();
-    assert_eq!(batch_reads.load(Ordering::SeqCst), 2);
-    assert_eq!(warm.hits, 2);
-    assert_eq!(warm.misses, 2);
-    assert_eq!(warm.puts, 2);
+    assert_eq!((warm.hits, warm.misses, warm.puts), (2, 2, 2));
 }
 
 #[test]

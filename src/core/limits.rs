@@ -175,8 +175,7 @@ impl ReadWork {
         Self { encoded, decoded }
     }
 
-    /// Normal decode work includes the encoded input and two decoded-size
-    /// buffers (codec/staging plus the caller-visible output).
+    /// The two decoded-size buffers are codec staging and the caller-visible output.
     pub(crate) fn ordinary_bytes(self, limit: u64) -> Result<u64, WsiError> {
         let requested = self
             .decoded
@@ -191,8 +190,6 @@ impl ReadWork {
     }
 }
 
-/// Returns `requested` when it fits `limit`, and otherwise the
-/// [`WsiError::ResourceLimit`] naming `resource`.
 pub(crate) fn ensure_within(
     resource: &'static str,
     requested: u64,
@@ -208,7 +205,6 @@ pub(crate) fn ensure_within(
     Ok(requested)
 }
 
-/// Saturating size in memory of `count` entries of `T`.
 pub(crate) fn entry_bytes<T>(count: impl TryInto<u64>) -> u64 {
     count
         .try_into()
@@ -216,9 +212,8 @@ pub(crate) fn entry_bytes<T>(count: impl TryInto<u64>) -> u64 {
         .saturating_mul(u64::try_from(std::mem::size_of::<T>()).unwrap_or(u64::MAX))
 }
 
-/// An empty vector with room for exactly `count` items. A failed allocation
-/// is the [`WsiError::ResourceLimit`] of `resource`, `requested` and `limit`,
-/// which the caller supplies because an allocation has no limit of its own.
+/// A failed allocation reports the caller's `resource`, `requested` and `limit` because an
+/// allocation has no limit of its own.
 pub(crate) fn reserved_vec<T>(
     count: usize,
     resource: &'static str,
@@ -236,8 +231,6 @@ pub(crate) fn reserved_vec<T>(
     Ok(items)
 }
 
-/// An empty map with room for at least `count` entries. A failed allocation
-/// is reported as [`reserved_vec`] reports one.
 pub(crate) fn reserved_map<K: Eq + Hash, V>(
     count: usize,
     resource: &'static str,
@@ -365,7 +358,6 @@ thread_local! {
     static HELD_ADMISSIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Whether this thread is running a read under an ordinary slide reservation.
 pub(crate) fn current_thread_holds_admission() -> bool {
     HELD_ADMISSIONS.with(|held| held.get() != 0)
 }

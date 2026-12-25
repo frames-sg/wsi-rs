@@ -13,8 +13,6 @@ impl DicomFragmentRef {
         self.payload_offset.checked_add(u64::from(self.len))
     }
 
-    /// Whether `header`, the eight bytes at `item_offset`, is an Item header
-    /// of this fragment's length.
     pub(super) fn matches_item_header(&self, header: [u8; 8]) -> bool {
         super::item_tag_and_length(header) == (super::DICOM_ITEM_TAG_LE, self.len)
     }

@@ -1,6 +1,6 @@
 //! Little-endian NGR columns; layout documented by OpenSlide's ImHex pattern.
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::core::limits::ensure_within;
@@ -8,14 +8,14 @@ use crate::core::positioned_file::PositionedFile;
 use crate::core::types::*;
 use crate::error::WsiError;
 
-/// Bytes of one stored pixel: three little-endian 16-bit samples.
+/// Three 16-bit samples.
 const PIXEL_BYTES: u64 = 6;
+pub(super) const MAX_TILE_WIDTH: u32 = 256;
+pub(super) const MAX_TILE_HEIGHT: u32 = 64;
 
 pub(super) struct Ngr {
     file: PositionedFile,
-    path: PathBuf,
-    /// `path`, shared by every tile location.
-    location_path: Arc<Path>,
+    path: Arc<Path>,
     file_len: u64,
     pub width: u32,
     pub height: u32,
@@ -55,7 +55,7 @@ impl Ngr {
         }
         let end = u64::from(width)
             .checked_mul(u64::from(height))
-            .and_then(|n| n.checked_mul(6))
+            .and_then(|n| n.checked_mul(PIXEL_BYTES))
             .and_then(|n| n.checked_add(start))
             .ok_or_else(|| WsiError::invalid_slide(path, "NGR data span overflow"))?;
         if end > length {
@@ -63,8 +63,7 @@ impl Ngr {
         }
         Ok(Self {
             file,
-            path: path.to_path_buf(),
-            location_path: Arc::from(path),
+            path: Arc::from(path),
             file_len: length,
             width,
             height,
@@ -75,8 +74,8 @@ impl Ngr {
 
     // Virtual tiles cap allocations independently of a scanner's column width.
     pub(super) fn level(&self, downsample: f64) -> Level {
-        let tile_width = self.column_width.min(256);
-        let tile_height = self.height.min(64);
+        let tile_width = self.column_width.min(MAX_TILE_WIDTH);
+        let tile_height = self.height.min(MAX_TILE_HEIGHT);
         Level {
             dimensions: (u64::from(self.width), u64::from(self.height)),
             downsample,
@@ -89,30 +88,8 @@ impl Ngr {
         }
     }
 
-    pub(super) fn tile_dimensions(
-        &self,
-        req: &TileRequest,
-    ) -> Result<(u32, u32, u32, u32), WsiError> {
-        let tw = self.column_width.min(256);
-        let th = self.height.min(64);
-        if req.col < 0
-            || req.row < 0
-            || req.col >= i64::from(self.width.div_ceil(tw))
-            || req.row >= i64::from(self.height.div_ceil(th))
-        {
-            return Err(WsiError::tile_read(
-                req,
-                "NGR tile coordinates out of range",
-            ));
-        }
-        let x = req.col as u32 * tw;
-        let y = req.row as u32 * th;
-        Ok((x, y, tw.min(self.width - x), th.min(self.height - y)))
-    }
-
-    pub(super) fn read_tile(&self, req: &TileRequest, limit: u64) -> Result<CpuTile, WsiError> {
-        let (_, _, width, height) = self.tile_dimensions(req)?;
-        let bytes = self.read_tile_bytes(req, limit)?;
+    pub(super) fn read_tile(&self, tile: RegularTile, limit: u64) -> Result<CpuTile, WsiError> {
+        let bytes = self.read_tile_bytes(tile, limit)?;
         let samples = bytes
             .as_chunks::<2>()
             .0
@@ -120,8 +97,8 @@ impl Ngr {
             .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         CpuTile::new(
-            width,
-            height,
+            tile.width,
+            tile.height,
             3,
             ColorSpace::Rgb,
             CpuTileLayout::Interleaved,
@@ -129,22 +106,20 @@ impl Ngr {
         )
     }
 
-    /// The tile's interleaved RGB16 samples in native byte order. They are
-    /// the stored bytes, reordered only on big-endian hosts.
+    /// Returns native-endian samples, so big-endian hosts swap the stored bytes.
     pub(super) fn read_raw_tile(
         &self,
-        req: &TileRequest,
+        tile: RegularTile,
         limit: u64,
     ) -> Result<RawCompressedTile, WsiError> {
-        let (_, _, width, height) = self.tile_dimensions(req)?;
-        let mut bytes = self.read_tile_bytes(req, limit)?;
+        let mut bytes = self.read_tile_bytes(tile, limit)?;
         if cfg!(target_endian = "big") {
             for pair in bytes.as_chunks_mut::<2>().0 {
                 pair.swap(0, 1);
             }
         }
         Ok(RawCompressedTile::builder(Compression::None)
-            .dimensions(width, height)
+            .dimensions(tile.width, tile.height)
             .bits_allocated(16)
             .samples_per_pixel(3)
             .photometric_interpretation(EncodedTilePhotometricInterpretation::Rgb)
@@ -152,13 +127,11 @@ impl Ngr {
             .build()?)
     }
 
-    /// Where the tile's samples are stored. Each NGR column the tile
-    /// crosses is one bare little-endian RGB16 unit (12 significant bits),
-    /// `count` pixels wide:
-    /// one segment per tile row, or a single segment when the tile spans
-    /// the whole column width and its rows are therefore contiguous.
-    pub(super) fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
-        let (x, y, width, height) = self.tile_dimensions(req)?;
+    /// Emits one unit per NGR column crossed. Rows are contiguous, and so form one
+    /// segment, only when the tile spans the whole column width.
+    pub(super) fn tile_location(&self, tile: RegularTile) -> Result<TileLocation, WsiError> {
+        let RegularTile { width, height, .. } = tile;
+        let (x, y) = tile_origin(tile);
         let codec = EncodedCodec::new(
             Compression::None,
             16,
@@ -177,27 +150,21 @@ impl Ngr {
                     .collect()
             };
             units.push(
-                EncodedUnit::builder(
-                    Arc::clone(&self.location_path),
-                    codec.clone(),
-                    span.count,
-                    height,
-                )
-                .segments(rows)
-                .framing(StoredFraming::BarePayload)
-                .tile_region(PixelRect::new(span.dx, 0, span.count, height))
-                .build(self.file_len)?,
+                EncodedUnit::builder(Arc::clone(&self.path), codec.clone(), span.count, height)
+                    .segments(rows)
+                    .framing(StoredFraming::BarePayload)
+                    .tile_region(PixelRect::new(span.dx, 0, span.count, height))
+                    .build(self.file_len)?,
             );
         }
         Ok(TileLocation::Stored(StoredTile::new(width, height, units)?))
     }
 
-    /// Interleaved little-endian RGB16 bytes of the tile, as stored.
-    fn read_tile_bytes(&self, req: &TileRequest, limit: u64) -> Result<Vec<u8>, WsiError> {
-        let (x, y, width, height) = self.tile_dimensions(req)?;
-        let bytes = u64::from(width) * u64::from(height) * PIXEL_BYTES;
-        ensure_within("encoded tile/frame unit", bytes, limit)?;
-        // Maximum 256 × 64 RGB16 pixels, independent of whole-slide size.
+    fn read_tile_bytes(&self, tile: RegularTile, limit: u64) -> Result<Vec<u8>, WsiError> {
+        let RegularTile { width, height, .. } = tile;
+        let (x, y) = tile_origin(tile);
+        ensure_within("encoded tile/frame unit", tile_bytes(width, height), limit)?;
+        // `level` caps a tile at 256 x 64 pixels.
         let row_bytes = width as usize * PIXEL_BYTES as usize;
         let mut data = vec![0u8; row_bytes * height as usize];
         for span in self.column_spans(x, width) {
@@ -212,8 +179,6 @@ impl Ngr {
         Ok(data)
     }
 
-    /// The parts of image columns `x .. x + width` that lie in each NGR
-    /// column, left to right.
     fn column_spans(&self, x: u32, width: u32) -> impl Iterator<Item = ColumnSpan> + '_ {
         let mut dx = 0;
         std::iter::from_fn(move || {
@@ -232,8 +197,6 @@ impl Ngr {
         })
     }
 
-    /// Bytes of `count` pixels starting at column-local `within` on image
-    /// row `row` of NGR column `column`.
     fn pixel_range(&self, column: u32, row: u32, within: u32, count: u32) -> ByteRange {
         // Open validates the complete span, so all in-bounds offsets fit u64.
         let pixel = u64::from(column) * u64::from(self.height) * u64::from(self.column_width)
@@ -244,6 +207,15 @@ impl Ngr {
             u64::from(count) * PIXEL_BYTES,
         )
     }
+}
+
+pub(super) fn tile_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height) * PIXEL_BYTES
+}
+
+/// A tile inside the level starts below the level's `u32` width and height.
+fn tile_origin(tile: RegularTile) -> (u32, u32) {
+    (tile.x as u32, tile.y as u32)
 }
 
 /// Part of a tile that lies in one NGR column.

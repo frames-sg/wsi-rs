@@ -27,11 +27,11 @@ impl MockSource {
 
     fn tile_color(col: i64, row: i64) -> [u8; 3] {
         match (col, row) {
-            (0, 0) => [255, 0, 0],     // red
-            (1, 0) => [0, 255, 0],     // green
-            (0, 1) => [0, 0, 255],     // blue
-            (1, 1) => [255, 255, 255], // white
-            _ => [0, 0, 0],            // black (out of range)
+            (0, 0) => [255, 0, 0],
+            (1, 0) => [0, 255, 0],
+            (0, 1) => [0, 0, 255],
+            (1, 1) => [255, 255, 255],
+            _ => [0, 0, 0],
         }
     }
 }
@@ -100,10 +100,6 @@ impl SlideReader for CountingSource {
             data: CpuTileData::u8(vec![9u8; 256 * 256 * 3]),
         })
     }
-
-    fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-        Err(WsiError::AssociatedImageNotFound(name.into()))
-    }
 }
 
 pub(super) struct BatchCountingSource {
@@ -145,9 +141,5 @@ impl SlideReader for BatchCountingSource {
         reqs.iter()
             .map(|req| self.inner.read_tile_cpu(req))
             .collect()
-    }
-
-    fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-        self.inner.read_associated(name)
     }
 }

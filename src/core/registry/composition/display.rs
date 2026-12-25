@@ -1,9 +1,9 @@
 use super::region::composite_region_from_source;
-use super::resolution::{resolve_tile_miss, validate_region_request};
+use super::resolution::resolve_tile_miss;
 
 use crate::core::cache::{CacheKey, TileCache};
 use crate::core::registry::{SlideReader, DEFAULT_MAX_REGION_PIXELS};
-use crate::core::types::{CpuTile, RegionRequest, TileRequest, TileViewRequest};
+use crate::core::types::{clipped_display_region, CpuTile, TileRequest, TileViewRequest};
 use crate::error::WsiError;
 
 pub(crate) fn read_display_tile_from_source<T: SlideReader + ?Sized>(
@@ -11,30 +11,16 @@ pub(crate) fn read_display_tile_from_source<T: SlideReader + ?Sized>(
     cache: Option<&TileCache>,
     req: &TileViewRequest,
 ) -> Result<CpuTile, WsiError> {
-    let region_request = display_region_request(req);
-    let (_, _, level) = validate_region_request(source.dataset(), &region_request)?;
+    let (_, level) = source
+        .dataset()
+        .level_at_plane(req.scene, req.series, req.level, req.plane)?;
     if let Ok(tile) = level.native_display_tile(req) {
         return read_exact_native_display_tile(source, cache, req, &tile);
     }
 
-    compose_display_tile_fallback(source, cache, req, region_request, level.dimensions)
+    compose_display_tile_fallback(source, cache, req, level.dimensions)
 }
 
-fn display_region_request(req: &TileViewRequest) -> RegionRequest {
-    RegionRequest {
-        scene: req.scene,
-        series: req.series,
-        level: req.level,
-        plane: req.plane,
-        origin_px: (
-            req.col.saturating_mul(i64::from(req.tile_width)),
-            req.row.saturating_mul(i64::from(req.tile_height)),
-        ),
-        size_px: (req.tile_width, req.tile_height),
-    }
-}
-
-/// Reads `native`, the one native tile display request `req` names.
 fn read_exact_native_display_tile<T: SlideReader + ?Sized>(
     source: &T,
     cache: Option<&TileCache>,
@@ -53,22 +39,21 @@ fn read_exact_native_display_tile<T: SlideReader + ?Sized>(
     } else {
         (source.read_tile_cpu(native)?, None)
     };
-    trace_exact_native_display_tile(req, cache, cache_hit, started.as_ref());
+    trace_exact_native_display_tile(req, cache.zip(cache_hit), started.as_ref());
     Ok(tile)
 }
 
 fn trace_exact_native_display_tile(
     req: &TileViewRequest,
-    cache: Option<&TileCache>,
-    cache_hit: Option<bool>,
+    lookup: Option<(&TileCache, bool)>,
     started: Option<&std::time::Instant>,
 ) {
     let Some(started) = started else {
         return;
     };
 
-    match (cache, cache_hit) {
-        (None, None) => tracing::debug!(
+    match lookup {
+        None => tracing::debug!(
             scene = req.scene.get(),
             series = req.series.get(),
             level = req.level.get(),
@@ -80,7 +65,7 @@ fn trace_exact_native_display_tile(
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "wsi display tile read exact native tile"
         ),
-        (Some(cache), Some(true)) => {
+        Some((cache, cache_hit)) => {
             let stats = cache.stats();
             tracing::debug!(
                 scene = req.scene.get(),
@@ -90,25 +75,7 @@ fn trace_exact_native_display_tile(
                 row = req.row,
                 tile_width = req.tile_width,
                 tile_height = req.tile_height,
-                cache_hit = true,
-                cache_entries = stats.entries,
-                cache_current_bytes = stats.current_bytes,
-                cache_capacity_bytes = stats.capacity_bytes,
-                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-                "wsi display tile read exact native tile"
-            );
-        }
-        (Some(cache), Some(false)) => {
-            let stats = cache.stats();
-            tracing::debug!(
-                scene = req.scene.get(),
-                series = req.series.get(),
-                level = req.level.get(),
-                col = req.col,
-                row = req.row,
-                tile_width = req.tile_width,
-                tile_height = req.tile_height,
-                cache_hit = false,
+                cache_hit,
                 cache_entries = stats.entries,
                 cache_current_bytes = stats.current_bytes,
                 cache_capacity_bytes = stats.capacity_bytes,
@@ -118,7 +85,6 @@ fn trace_exact_native_display_tile(
                 "wsi display tile read exact native tile"
             );
         }
-        _ => {}
     }
 }
 
@@ -126,27 +92,10 @@ fn compose_display_tile_fallback<T: SlideReader + ?Sized>(
     source: &T,
     cache: Option<&TileCache>,
     req: &TileViewRequest,
-    region_request: RegionRequest,
     level_dimensions: (u64, u64),
 ) -> Result<CpuTile, WsiError> {
-    let level_w = level_dimensions.0 as i64;
-    let level_h = level_dimensions.1 as i64;
-    if region_request.origin_px.0 >= level_w || region_request.origin_px.1 >= level_h {
-        return Err(WsiError::display_tile_read(
-            req,
-            "display tile origin out of bounds",
-        ));
-    }
-
-    let clipped = RegionRequest {
-        size_px: (
-            req.tile_width
-                .min((level_w - region_request.origin_px.0) as u32),
-            req.tile_height
-                .min((level_h - region_request.origin_px.1) as u32),
-        ),
-        ..region_request
-    };
+    let clipped = clipped_display_region(req, level_dimensions)
+        .ok_or_else(|| WsiError::display_tile_read(req, "display tile origin out of bounds"))?;
     let started = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
     let result = composite_region_from_source(source, cache, &clipped, DEFAULT_MAX_REGION_PIXELS);
     trace_display_tile_composition(req, &result, started.as_ref());

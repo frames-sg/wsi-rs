@@ -1,13 +1,10 @@
-//! Block-grid helpers shared by coefficient-domain JPEG crops and retiles:
-//! matching the coding profiles of j2k-jpeg's extracted windows and assembling
-//! their blocks into one image for re-emission.
+//! DCT block-grid helpers shared by JPEG crops and retiles.
 
 use j2k_jpeg::transcode::{JpegDctCodingMode, JpegDctComponent, JpegDctImage};
 
 use crate::error::WsiError;
 
-/// MCU width and height in pixels: 8 times the largest component sampling
-/// factor in each direction. `None` when a sampling factor is zero.
+/// MCU size in pixels. `None` when every sampling factor in one direction is zero.
 pub(crate) fn dct_mcu_dimensions(image: &JpegDctImage) -> Option<(u32, u32)> {
     let max_h = image
         .components
@@ -26,7 +23,6 @@ pub(crate) fn dct_mcu_dimensions(image: &JpegDctImage) -> Option<(u32, u32)> {
     (mcu_width != 0 && mcu_height != 0).then_some((mcu_width, mcu_height))
 }
 
-/// How a candidate DCT image's coding profile differs from a reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DctProfileMismatch {
     /// The color space or component count differs.
@@ -35,8 +31,7 @@ pub(crate) enum DctProfileMismatch {
     Component(usize),
 }
 
-/// Check that blocks of `candidate` can share one frame with `reference`:
-/// same color space, components, sampling factors, and quant tables.
+/// Check that blocks of `candidate` can share one frame with `reference`.
 pub(crate) fn compare_dct_coding_profile(
     reference: &JpegDctImage,
     candidate: &JpegDctImage,
@@ -62,9 +57,8 @@ pub(crate) fn compare_dct_coding_profile(
     Ok(())
 }
 
-/// Assemble a `width` x `height` baseline sequential DCT image from
-/// per-component quantized blocks laid out on the image's MCU grid, taking
-/// color space, sampling factors, and quant tables from `reference`.
+/// `blocks` holds each component's quantized blocks on the output's MCU grid.
+/// `reference` supplies the color space, sampling factors, and quant tables.
 pub(crate) fn assemble_baseline_dct_image(
     reference: &JpegDctImage,
     width: u32,

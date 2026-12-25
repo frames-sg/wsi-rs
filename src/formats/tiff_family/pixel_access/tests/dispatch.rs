@@ -1,4 +1,177 @@
 use super::*;
+use crate::formats::tiff_family::test_support::{build_tiff_tree, SyntheticIfd, SyntheticTag};
+
+/// One RGB tile, 16x16 for JPEG XR and otherwise 2x2. `samples` is stored as is
+/// except for Deflate, whose tiles are tagged with Predictor 2.
+fn rgb_sample_reader(
+    bits: Option<&[u32]>,
+    sample_format: Option<&[u32]>,
+    compression: Compression,
+    samples: &[u8],
+) -> TiffPixelReader {
+    let (side, compression_tag) = match compression {
+        Compression::JpegXr => (16, 22610),
+        Compression::Deflate => (2, 8),
+        _ => (2, 1),
+    };
+    let mut ifd_tags = vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, side),
+        SyntheticTag::long(tags::IMAGE_LENGTH, side),
+        SyntheticTag::short(tags::COMPRESSION, compression_tag),
+        SyntheticTag::short(tags::PHOTOMETRIC, 2),
+        SyntheticTag::short(tags::SAMPLES_PER_PIXEL, 3),
+        SyntheticTag::long(tags::TILE_WIDTH, side),
+        SyntheticTag::long(tags::TILE_LENGTH, side),
+    ];
+    let payload = if compression == Compression::Deflate {
+        ifd_tags.push(SyntheticTag::short(tags::PREDICTOR, 2));
+        let mut encoder = ZlibEncoder::new(Vec::new(), DeflateCompression::fast());
+        encoder.write_all(samples).unwrap();
+        encoder.finish().unwrap()
+    } else {
+        samples.to_vec()
+    };
+    ifd_tags.push(SyntheticTag::long(
+        tags::TILE_BYTE_COUNTS,
+        payload.len() as u32,
+    ));
+    ifd_tags.push(SyntheticTag::blob_offsets(
+        tags::TILE_OFFSETS,
+        vec![payload],
+    ));
+    ifd_tags.extend(bits.map(|bits| SyntheticTag::long_array(tags::BITS_PER_SAMPLE, bits)));
+    ifd_tags
+        .extend(sample_format.map(|format| SyntheticTag::long_array(tags::SAMPLE_FORMAT, format)));
+    let file = build_tiff_tree(&[SyntheticIfd {
+        tags: ifd_tags,
+        sub_ifds: Vec::new(),
+    }]);
+    build_tiled_reader_from_file(
+        file,
+        side,
+        side,
+        side,
+        side,
+        DatasetId::new(71),
+        compression,
+        None,
+    )
+}
+
+#[test]
+fn jpegxr_tiles_check_the_sample_format_of_every_sample() {
+    let encoded = include_bytes!("../../../../../tests/fixtures/jxr/rgb.jxr");
+    let expected =
+        image::load_from_memory(include_bytes!("../../../../../tests/fixtures/jxr/rgb.ppm"))
+            .unwrap()
+            .into_rgb8();
+    let request = TileRequest::new(0, 0, 0, 0, 0);
+    let read = |format: &[u32]| {
+        rgb_sample_reader(Some(&[8, 8, 8]), Some(format), Compression::JpegXr, encoded)
+            .read_tile_cpu(&request)
+    };
+
+    let tile = read(&[1, 1, 1]).unwrap();
+    assert_eq!(tile.data.as_u8(), Some(expected.as_raw().as_slice()));
+    for format in [[3, 3, 3], [1, 1, 3]] {
+        let err = read(&format).unwrap_err();
+        assert!(
+            err.to_string().contains("contiguous unsigned 8-bit"),
+            "{format:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn rgb16_tiles_decode_alike_from_scalar_and_per_sample_tags() {
+    let samples: Vec<u16> = (0..12).map(|index| 1000 + index * 257).collect();
+    let stored: Vec<u8> = samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    let differenced: Vec<u8> = samples
+        .chunks(6)
+        .flat_map(|row| {
+            (0..6).map(move |index| match index {
+                0..=2 => row[index],
+                _ => row[index].wrapping_sub(row[index - 3]),
+            })
+        })
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let request = TileRequest::new(0, 0, 0, 0, 0);
+
+    for bits in [[16].as_slice(), [16, 16, 16].as_slice()] {
+        for (compression, payload) in [
+            (Compression::None, &stored),
+            (Compression::Deflate, &differenced),
+        ] {
+            let reader = rgb_sample_reader(Some(bits), Some(&[1, 1, 1]), compression, payload);
+            let tile = reader.read_tile_cpu(&request).unwrap();
+            assert_eq!(
+                tile.data.as_u16(),
+                Some(samples.as_slice()),
+                "{bits:?} {compression:?}"
+            );
+            let TileLocation::Stored(location) = reader.tiff_tile_location(&request).unwrap()
+            else {
+                panic!("tile should be stored");
+            };
+            let unit = location.single_unit().unwrap();
+            assert_eq!(unit.codec().bits_per_sample(), 16);
+            let raw = reader.read_raw_compressed_tile(&request).unwrap();
+            assert_eq!(raw.bits_allocated(), 16);
+
+            let ifd_id = reader.container.top_ifds()[0];
+            assert_eq!(
+                reader
+                    .tiled_ifd_jp2k_format(ifd_id, Compression::Jp2kRgb)
+                    .unwrap(),
+                (16, 3, EncodedTilePhotometricInterpretation::Rgb)
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_bits_per_sample_decodes_as_8_bit() {
+    let samples: Vec<u8> = (0..12).collect();
+    let reader = rgb_sample_reader(None, None, Compression::None, &samples);
+    let tile = reader
+        .read_tile_cpu(&TileRequest::new(0, 0, 0, 0, 0))
+        .unwrap();
+    assert_eq!(tile.data.as_u8(), Some(samples.as_slice()));
+}
+
+#[test]
+fn mixed_sample_tags_are_rejected_instead_of_read_as_8_bit() {
+    let request = TileRequest::new(0, 0, 0, 0, 0);
+    let mixed_bits = Some([8, 16, 8].as_slice());
+    let mixed_format = Some([1, 1, 3].as_slice());
+    for (bits, format) in [(mixed_bits, None), (Some([8].as_slice()), mixed_format)] {
+        for compression in [Compression::None, Compression::Deflate] {
+            let reader = rgb_sample_reader(bits, format, compression, &[0; 24]);
+            assert!(reader.read_tile_cpu(&request).is_err());
+            assert!(reader.read_raw_compressed_tile(&request).is_err());
+            assert!(matches!(
+                reader.tiff_tile_location(&request),
+                Err(WsiError::Unsupported { .. })
+            ));
+        }
+    }
+
+    let reader = rgb_sample_reader(mixed_bits, None, Compression::None, &[0; 24]);
+    let ifd_id = reader.container.top_ifds()[0];
+    assert!(matches!(
+        reader.tiled_ifd_jp2k_format(ifd_id, Compression::Jp2kRgb),
+        Err(WsiError::Unsupported { .. })
+    ));
+
+    // Signed samples stored once per sample are as unsupported as a scalar tag.
+    let reader = rgb_sample_reader(Some(&[8]), Some(&[2, 2, 2]), Compression::None, &[0; 12]);
+    let err = reader.read_tile_cpu(&request).unwrap_err();
+    assert!(err.to_string().contains("format=2"), "{err}");
+}
 
 #[test]
 fn tile_presence_distinguishes_missing_payload_from_acquired_black_pixels() {
@@ -163,7 +336,7 @@ fn dispatch_fallbacks_and_associated_metadata_errors_are_contextual() {
         },
     );
     let error = reader
-        .read_tiles_cpu_with_backend(std::slice::from_ref(&request), BackendRequest::Auto)
+        .read_tiles_cpu(std::slice::from_ref(&request))
         .unwrap_err();
     assert!(error
         .to_string()
@@ -178,7 +351,7 @@ fn dispatch_fallbacks_and_associated_metadata_errors_are_contextual() {
         },
     );
     let decoded = reader
-        .read_tiles_cpu_with_backend(std::slice::from_ref(&request), BackendRequest::Auto)
+        .read_tiles_cpu(std::slice::from_ref(&request))
         .unwrap();
     assert_eq!((decoded[0].width, decoded[0].height), (8, 8));
     assert!(reader.read_raw_compressed_display_tile(&view).is_err());
@@ -318,8 +491,7 @@ fn subtile_batches_decode_each_stored_tile_once_with_a_one_tile_cache() {
             .flat_map(|col| (0..2).map(move |row| ((col, row), TileEntry::new((0.0, 0.0), (4, 4)))))
             .collect(),
     };
-    // The private cache holds one stored tile. Seed stored tile 0 with a
-    // stand-in decode; decoding it again after an eviction yields red cells.
+    // Eviction would decode tile 0 again and replace the blue stand-in with red.
     reader.full_decode_cache = FullDecodeCache::new(8 * 8 * 3);
     let stand_in = [10, 10, 200];
     reader.full_decode_cache.put(
@@ -383,7 +555,7 @@ fn mixed_batch_declines_a_missing_tile_before_reading_payloads() {
         TileRequest::new(0, 0, 0, 1, 0),
     ];
     assert!(reader
-        .decode_tiled_ifd_mixed_batch(&requests, BackendRequest::Cpu)
+        .decode_tiled_ifd_mixed_batch(&requests)
         .expect("a sparse batch must decline before reading any payload")
         .is_none());
 }
@@ -444,9 +616,7 @@ fn malformed_jp2k_batch_preserves_tile_request_context() {
         2,
     );
     let request = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
-    let error = reader
-        .read_tiles_cpu_with_backend(&[request], BackendRequest::Auto)
-        .unwrap_err();
+    let error = reader.read_tiles_cpu(&[request]).unwrap_err();
     assert!(matches!(error, WsiError::TileRead { col: 0, row: 0, .. }));
 }
 
@@ -528,17 +698,13 @@ fn tiled_ifd_raw_passthrough_reports_layout_and_table_errors() {
     assert!(err.to_string().contains("empty TIFF tiles"));
 
     let err = empty_jp2k_reader
-        .decode_tiled_ifd_jpeg_batch(
-            &[TileRequest::new(0usize, 0usize, 0u32, 0, 0)],
-            BackendRequest::Auto,
-        )
+        .decode_tiled_ifd_jpeg_batch(&[TileRequest::new(0usize, 0usize, 0u32, 0, 0)])
         .unwrap_err();
     assert!(err.to_string().contains("non-JPEG tile source"));
 }
 
 #[test]
 fn tiled_ifd_raw_edge_tiles_report_the_stored_image_and_mark_the_tile() {
-    // A 12x10 level in one 16x16 JPEG tile: the edge tile is clipped.
     let jpeg = build_tiled_jpeg_reader(12, 10, 16, 16, &[encode_solid_rgb_jpeg(16, 16, [9, 9, 9])]);
     let ifd_id = *jpeg.container.top_ifds().first().unwrap();
     let req = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
@@ -554,7 +720,6 @@ fn tiled_ifd_raw_edge_tiles_report_the_stored_image_and_mark_the_tile() {
     assert_eq!(unit.stored_size(), (raw.width(), raw.height()));
     assert_eq!(unit.source_region(), raw.tile_region());
 
-    // A JPEG smaller than its tile cannot hold it.
     let short = build_tiled_jpeg_reader(12, 10, 16, 16, &[encode_solid_rgb_jpeg(8, 8, [9, 9, 9])]);
     let ifd_id = *short.container.top_ifds().first().unwrap();
     let err = short
@@ -565,7 +730,6 @@ fn tiled_ifd_raw_edge_tiles_report_the_stored_image_and_mark_the_tile() {
         "{err}"
     );
 
-    // The 16x12 codestream as the edge tile of a 12x10 level.
     let codestream = include_bytes!("../../../../../tests/fixtures/jp2k/rgb_nomct.j2k").to_vec();
     let jp2k = build_tiled_encoded_reader(
         12,
@@ -585,7 +749,6 @@ fn tiled_ifd_raw_edge_tiles_report_the_stored_image_and_mark_the_tile() {
     assert_eq!((raw.width(), raw.height()), (16, 12));
     assert_eq!(raw.tile_region(), PixelRect::new(0, 0, 12, 10));
 
-    // A codestream that is exactly the tile has no region to mark.
     let codestream = include_bytes!("../../../../../tests/fixtures/jp2k/rgb_nomct.j2k").to_vec();
     let exact = build_tiled_encoded_reader(
         16,
@@ -603,6 +766,44 @@ fn tiled_ifd_raw_edge_tiles_report_the_stored_image_and_mark_the_tile() {
         .read_tiled_ifd_raw_jp2k_tile(&req, ifd_id, Compression::Jp2kRgb)
         .unwrap();
     assert_eq!(raw.tile_region(), PixelRect::new(0, 0, 16, 12));
+}
+
+#[test]
+fn tiled_ifd_levels_past_u32_keep_whole_tiles_and_check_their_index() {
+    let jpeg_tiles = [encode_solid_rgb_jpeg(8, 8, [200, 10, 10])];
+    let mut reader = build_tiled_jpeg_reader(8, 8, 8, 8, &jpeg_tiles);
+    let ifd_id = reader.container.top_ifds()[0];
+    let level = &mut reader.layout.dataset.scenes[0].series[0].levels[0];
+    level.dimensions = (1 << 32, 8);
+    level.tile_layout = TileLayout::Regular {
+        tile_width: 8,
+        tile_height: 8,
+        tiles_across: 1 << 29,
+        tiles_down: 1,
+    };
+
+    let first = TileRequest::new(0, 0, 0, 0, 0);
+    let tile = reader.read_tile_cpu(&first).unwrap();
+    assert_eq!((tile.width, tile.height), (8, 8));
+    let last = TileRequest::new(0, 0, 0, (1 << 29) - 1, 0);
+    assert_eq!(
+        reader
+            .tiled_ifd_tile_index_and_dimensions(&last, ifd_id)
+            .unwrap(),
+        ((1 << 29) - 1, 8, 8)
+    );
+
+    reader.layout.dataset.scenes[0].series[0].levels[0].tile_layout = TileLayout::Regular {
+        tile_width: 8,
+        tile_height: 8,
+        tiles_across: u64::MAX,
+        tiles_down: 2,
+    };
+    let err = reader
+        .tiled_ifd_tile_index_and_dimensions(&TileRequest::new(0, 0, 0, 1, 1), ifd_id)
+        .unwrap_err();
+    assert!(matches!(err, WsiError::TileRead { col: 1, row: 1, .. }));
+    assert!(err.to_string().contains("tile index overflows"), "{err}");
 }
 
 #[test]
@@ -660,14 +861,11 @@ fn sparse_philips_and_generic_tiles_preserve_transparency_in_single_and_batch_re
     }
 }
 
-/// Sample at column `x` of row `row` in strip `strip` of the stripped-level
-/// fixture.
 fn stripped_level_sample(strip: u8, row: u8, x: u32) -> u8 {
     (x as u8).wrapping_add(strip * 50 + row)
 }
 
-/// A 300 x 4 Deflate grayscale TIFF in two 2-row strips, so the two tiles
-/// across share each strip.
+/// Both tiles across the 300-pixel width share each strip.
 fn build_stripped_level_tiff() -> NamedTempFile {
     let strips: Vec<Vec<u8>> = (0..2u8)
         .map(|strip| {
@@ -688,20 +886,7 @@ fn stripped_level_reader(
 ) -> TiffPixelReader {
     let container = Arc::new(TiffContainer::open(file.path()).unwrap());
     let ifd_id = container.top_ifds()[0];
-    let mut source = TileSource::StrippedLevel {
-        ifd_id,
-        compression: Compression::Deflate,
-        jpeg_tables: None,
-        rows_per_strip: 2,
-        strip_offsets: container
-            .get_u64_array(ifd_id, tags::STRIP_OFFSETS)
-            .unwrap()
-            .to_vec(),
-        strip_byte_counts: container
-            .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)
-            .unwrap()
-            .to_vec(),
-    };
+    let mut source = stripped_level_source(&container, ifd_id, Compression::Deflate, None, 2);
     edit_source(&mut source);
     let layout = single_series_layout(
         DatasetId::new(41),
@@ -726,8 +911,7 @@ fn stripped_level_tiles_share_each_decoded_strip() {
         .collect();
     assert_eq!(left.as_u8().unwrap(), expected_left);
 
-    // Replace decoded strip 0: the right tile must take its rows from the
-    // cache, not decode the strip again.
+    // The stand-in proves the right tile reuses cached strip 0.
     let stand_in = vec![7u8; 300 * 2];
     reader.full_decode_cache.put(
         FullDecodeKey::Strip { ifd_id, index: 0 },
@@ -803,7 +987,6 @@ fn stripped_level_reports_inconsistent_sources_as_tile_errors() {
         assert!(err.to_string().contains(expected), "{expected}: {err}");
     }
 
-    // Decoded strips must match the level width and agree with each other.
     let reader = stripped_level_reader(&file, |_| {});
     let ifd_id = reader.container.top_ifds()[0];
     let gray = |width| {

@@ -2,11 +2,27 @@ pub(crate) mod locations;
 
 use crate::{
     AxesShape, ChannelInfo, CpuTile, Dataset, DatasetId, Level, LevelIdx, PlaneIdx, PlaneSelection,
-    RegionRequest, SampleType, Scene, SceneId, Series, SeriesId, TileLayout,
+    RegionRequest, SampleType, Scene, SceneId, Series, SeriesId, TileLayout, WsiError,
 };
 
-/// Remove the leading JFIF declaration from a jpeg-encoder fixture before
-/// assigning untransformed RGB semantics to its component samples.
+/// `Result::expect_err` for success types without `Debug`.
+#[track_caller]
+pub(crate) fn expect_error<T>(result: Result<T, WsiError>, context: &str) -> WsiError {
+    match result {
+        Ok(_) => panic!("{context}"),
+        Err(error) => error,
+    }
+}
+
+#[track_caller]
+pub(crate) fn invalid_slide_message(error: WsiError) -> String {
+    match error {
+        WsiError::InvalidSlide { message, .. } => message,
+        other => panic!("expected InvalidSlide, got {other:?}"),
+    }
+}
+
+/// Removes the JFIF segment so tests can assign untransformed RGB semantics to the samples.
 pub(crate) fn jpeg_without_jfif(jpeg: &[u8]) -> Vec<u8> {
     assert_eq!(&jpeg[..4], &[0xff, 0xd8, 0xff, 0xe0]);
     assert_eq!(&jpeg[6..11], b"JFIF\0");
@@ -16,7 +32,6 @@ pub(crate) fn jpeg_without_jfif(jpeg: &[u8]) -> Vec<u8> {
     output
 }
 
-/// One marker segment of a test JPEG and the bytes it occupies.
 pub(crate) struct JpegTestSegment<'a> {
     pub(crate) marker: u8,
     /// Offset of the marker's `0xFF` prefix.
@@ -26,8 +41,7 @@ pub(crate) struct JpegTestSegment<'a> {
     pub(crate) payload: &'a [u8],
 }
 
-/// The marker segments of a well-formed test JPEG after its SOI, through its
-/// first SOS (or its EOI when it has no scan), as j2k-jpeg walks them.
+/// Excludes SOI and stops after the first SOS, or after EOI when there is no scan.
 pub(crate) fn jpeg_segments_through_first_scan(jpeg: &[u8]) -> Vec<JpegTestSegment<'_>> {
     let mut segments = Vec::new();
     for segment in j2k_jpeg::iter_segments(jpeg) {
@@ -97,6 +111,12 @@ pub(crate) fn regular_rgb_dataset_for_test(
             )],
         }],
     )
+}
+
+pub(crate) fn load_fixture_rgb(ppm_bytes: &[u8]) -> image::RgbImage {
+    image::load_from_memory_with_format(ppm_bytes, image::ImageFormat::Pnm)
+        .expect("load reference PPM")
+        .into_rgb8()
 }
 
 pub(crate) fn assert_cpu_tile_matches_rgb_fixture_with_tolerance(
@@ -173,22 +193,14 @@ pub(crate) fn required_fixture_path(variable: &str) -> std::path::PathBuf {
 
 pub(crate) fn required_corpus_fixture(alias: &str) -> std::path::PathBuf {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let manifest = wsi_rs_test_support::corpus::load_manifest(
-        &root.join("tests/fixtures/parity_corpus.public.toml"),
-    )
-    .expect("public corpus manifest");
-    let entry = manifest
-        .slides
-        .iter()
-        .find(|entry| entry.alias == alias)
-        .unwrap_or_else(|| panic!("corpus alias {alias} is missing from the manifest"));
-    wsi_rs_test_support::corpus::resolve_entry_path(entry, root)
+    let entry =
+        wsi_rs_test_support::corpus::public_entry(alias).unwrap_or_else(|error| panic!("{error}"));
+    wsi_rs_test_support::corpus::resolve_entry_path(&entry, root)
         .unwrap_or_else(|| panic!("required corpus fixture {alias} is missing; run scripts/parity-corpus-fetch.sh {alias}"))
 }
 
-/// Moves the file at `path` aside and writes a byte-identical copy in its
-/// place: the same bytes, but a different file to identity checks. Returns
-/// where the original now lives; handles opened on it keep reading it.
+/// Replaces `path` with a byte-identical copy that identity checks see as a
+/// different file. Returns the moved original, which open handles keep reading.
 #[cfg(unix)]
 pub(crate) fn replace_file_with_copy(path: &std::path::Path) -> std::path::PathBuf {
     let bytes = std::fs::read(path).expect("read the file to replace");

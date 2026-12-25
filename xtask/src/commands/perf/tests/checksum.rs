@@ -1,8 +1,6 @@
 use super::*;
 use serde_json::{json, Value};
 
-// These tests build captures as JSON. Each adapter parses it the way
-// `perf-compare` does before it validates a capture.
 fn validate_capture_checksums(capture: &Value) -> Result<(), String> {
     super::validate_capture_checksums(&CaptureDocument::parse(capture)?)
 }
@@ -188,8 +186,7 @@ fn numerical_parity_uses_the_tolerance_recorded_for_each_corpus_entry() {
         "a lossless entry must match exactly"
     );
 
-    // A capture written before tolerances were recorded keeps the rule it was
-    // gated by, which allowed any `/j2k` group the JPEG 2000 tolerance.
+    // Without a recorded tolerance, the `/j2k` group suffix selects the JPEG 2000 tolerance.
     let (reference, mut legacy) = captures(&lossless, 1, 0.01);
     legacy["slide_manifest"][0]
         .as_object_mut()

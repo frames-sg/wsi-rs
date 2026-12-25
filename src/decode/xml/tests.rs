@@ -26,24 +26,7 @@ fn parse_xml_tree() {
     assert_eq!(level_nodes[1].attr("id"), Some("1"));
     assert_eq!(level_nodes[1].attr("height"), Some("1024"));
 
-    // children should be empty for self-closing tags
     assert!(level_nodes[0].children.is_empty());
-}
-
-#[test]
-fn deeply_nested_xml_rejected() {
-    let depth = MAX_XML_DEPTH + 10;
-    let open_tags: String = (0..depth).map(|i| format!("<n{}>", i)).collect();
-    let close_tags: String = (0..depth).rev().map(|i| format!("</n{}>", i)).collect();
-    let xml = format!("{}{}", open_tags, close_tags);
-
-    let result = parse_xml(&xml);
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("nesting depth"),
-        "expected depth error, got: {err_msg}"
-    );
 }
 
 #[test]

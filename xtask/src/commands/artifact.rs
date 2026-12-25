@@ -69,9 +69,8 @@ pub(super) fn smoke(arguments: Vec<String>) -> Result<(), String> {
     )
 }
 
-/// Run the artifact gate during RC preflight when the platform workflow has
-/// configured its inputs.  Source-only local preflight remains usable; the
-/// release workflow always configures these variables for every artifact cell.
+/// Lets maintainers include an artifact in a manual `rc-preflight` by setting all four variables.
+/// Skips when none is set, as in the RC workflow, whose artifact jobs call `artifact-smoke`.
 pub(super) fn smoke_configured() -> Result<(), String> {
     let values = [
         env::var("WSI_RS_OPENSLIDE_ARTIFACT").ok(),
@@ -176,8 +175,6 @@ fn validate_metadata(library: &Path, metadata_path: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// The stdout of the binary inspection tool `program`, run with `flags` on
-/// `library`.
 fn inspect(program: &str, flags: &[&str], library: &Path) -> Result<String, String> {
     capture(
         program,
@@ -408,6 +405,17 @@ fn compile_and_run_smoke(
     ));
     fs::create_dir(&scratch)
         .map_err(|err| format!("create smoke directory {}: {err}", scratch.display()))?;
+    let result = compile_and_run_smoke_in(&scratch, library, include_dir, platform);
+    let _ = fs::remove_dir_all(&scratch);
+    result
+}
+
+fn compile_and_run_smoke_in(
+    scratch: &Path,
+    library: &Path,
+    include_dir: &Path,
+    platform: ArtifactPlatform,
+) -> Result<(), String> {
     let source = scratch.join("openslide-smoke.c");
     fs::write(&source, smoke_source(platform))
         .map_err(|err| format!("write C smoke source {}: {err}", source.display()))?;

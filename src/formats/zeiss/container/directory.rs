@@ -120,7 +120,6 @@ pub(super) fn parse_directory(
             rect,
             stored_size,
             m_index,
-            pyramid_type: SubBlockPyramidType::from_raw(fixed[22]),
         };
         update_statistics(&mut statistics, &info)?;
         subblocks.push(info);
@@ -132,7 +131,6 @@ fn update_statistics(
     statistics: &mut SubBlockStatistics,
     entry: &DirectorySubBlockInfo,
 ) -> Result<(), WsiError> {
-    statistics.subblock_count += 1;
     statistics.bounding_box = Some(match statistics.bounding_box {
         Some(rect) => rect
             .checked_union(entry.rect)
@@ -149,18 +147,6 @@ fn update_statistics(
     }
     for (dimension, value) in entry.coordinate.iter() {
         statistics.dim_bounds.update_value(dimension, value);
-    }
-    if let Some(m_index) = entry.m_index {
-        statistics.min_m_index = Some(
-            statistics
-                .min_m_index
-                .map_or(m_index, |value| value.min(m_index)),
-        );
-        statistics.max_m_index = Some(
-            statistics
-                .max_m_index
-                .map_or(m_index, |value| value.max(m_index)),
-        );
     }
     if let Some(scene_index) = entry.coordinate.get(Dimension::S) {
         let scene = statistics

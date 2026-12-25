@@ -1,5 +1,3 @@
-//! VSI companion discovery and ordered public scene assembly.
-
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;

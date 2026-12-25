@@ -1,7 +1,8 @@
 use super::super::fractional_u8::{pixman_bilinear_interpolate, unorm8_to_float};
 use super::super::integral::{compose_dense_integral_u8_rows, DenseIntegralU8Hit};
-use super::super::output::crop_rgb_interleaved_u8_buffer;
+use super::super::output::{crop_interleaved_samples, crop_rgb_interleaved_u8_buffer};
 use super::*;
+use crate::core::registry::Slide;
 use crate::core::types::{Dataset, DatasetId, TileEntry, TileLayout, TileRequest};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -67,6 +68,42 @@ fn hit_at(dest_x: i64, dest_y: i64, dest_x_f64: f64, dest_y_f64: f64) -> TileHit
     }
 }
 
+/// A hit with the Pixman destination that fractional and irregular layouts
+/// give every tile.
+fn pixman_hit(x: f64, y: f64) -> TileHit {
+    TileHit {
+        cairo_fixed_dest: Some((x, y)),
+        ..hit_at(x.round() as i64, y.round() as i64, x, y)
+    }
+}
+
+/// Straight RGBA from painting `tiles` in order over whole-image float
+/// coverage, which direct RGBA composition must match.
+fn float_composition<'a>(
+    tiles: impl IntoIterator<Item = (&'a TileHit, &'a CpuTile)>,
+    shape: CompositionShape,
+) -> Vec<u8> {
+    let pixels = shape.width * shape.height;
+    let mut color = vec![0; pixels * 3];
+    let mut coverage = vec![0.0; pixels];
+    for (hit, tile) in tiles {
+        if is_alpha_source(tile) {
+            blit_alpha_source_saturating_u8(&mut color, &mut coverage, tile, hit, shape).unwrap();
+        } else {
+            let data = tile.as_u8().unwrap();
+            blit_fractional_saturating_u8(&mut color, &mut coverage, data, tile, hit, shape);
+        }
+    }
+    unpremultiply_u8(&mut color, &coverage, 3);
+    color
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(coverage)
+        .flat_map(|(&[r, g, b], alpha)| [r, g, b, contract_pixman_unorm8(alpha)])
+        .collect()
+}
+
 fn tile(data: CpuTileData, width: u32) -> Arc<CpuTile> {
     Arc::new(CpuTile {
         width,
@@ -120,46 +157,58 @@ fn streaming_region_resolves_one_source_tile_at_a_time() {
     assert_eq!(source.batch_reads.load(Ordering::SeqCst), 0);
 }
 
+/// Serves two side-by-side tiles exactly as given.
+struct TilePairSource {
+    dataset: Dataset,
+    tiles: [CpuTile; 2],
+}
+
+impl TilePairSource {
+    fn new(tiles: [CpuTile; 2]) -> Self {
+        let dataset = crate::test_support::regular_rgb_dataset_for_test(
+            DatasetId::new(80),
+            "s0",
+            "ser0",
+            crate::test_support::RegularLevelForTest {
+                dimensions: (4, 1),
+                tile_width: 2,
+                tile_height: 1,
+                tiles_across: 2,
+                tiles_down: 1,
+            },
+        );
+        Self { dataset, tiles }
+    }
+}
+
+impl SlideReader for TilePairSource {
+    fn dataset(&self) -> &Dataset {
+        &self.dataset
+    }
+
+    fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
+        Ok(self.tiles[req.col as usize].clone())
+    }
+}
+
 #[test]
 fn regular_regions_preserve_mixed_rgb_and_rgba_tiles_in_either_read_order() {
-    struct MixedSource {
-        dataset: Dataset,
-        rgba_first: bool,
-    }
-    impl SlideReader for MixedSource {
-        fn dataset(&self) -> &Dataset {
-            &self.dataset
-        }
-        fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
-            if (req.col == 0) == self.rgba_first {
-                CpuTile::from_u8_interleaved(
-                    2,
-                    1,
-                    4,
-                    ColorSpace::Rgba,
-                    vec![0, 0, 0, 0, 70, 80, 90, 128],
-                )
-            } else {
-                CpuTile::from_u8_interleaved(2, 1, 3, ColorSpace::Rgb, [10, 20, 30].repeat(2))
-            }
-        }
-    }
     for rgba_first in [false, true] {
-        let source = MixedSource {
-            dataset: crate::test_support::regular_rgb_dataset_for_test(
-                DatasetId::new(80),
-                "s0",
-                "ser0",
-                crate::test_support::RegularLevelForTest {
-                    dimensions: (4, 1),
-                    tile_width: 2,
-                    tile_height: 1,
-                    tiles_across: 2,
-                    tiles_down: 1,
-                },
+        let mut tiles = [
+            CpuTile::from_u8_interleaved(2, 1, 3, ColorSpace::Rgb, [10, 20, 30].repeat(2)),
+            CpuTile::from_u8_interleaved(
+                2,
+                1,
+                4,
+                ColorSpace::Rgba,
+                vec![0, 0, 0, 0, 70, 80, 90, 128],
             ),
-            rgba_first,
-        };
+        ]
+        .map(Result::unwrap);
+        if rgba_first {
+            tiles.reverse();
+        }
+        let source = TilePairSource::new(tiles);
         let request = RegionRequest::new(0usize, 0usize, 0u32, (-1, 0), (6, 1));
         let rgb = [10, 20, 30, 255].repeat(2);
         let rgba = vec![0, 0, 0, 0, 70, 80, 90, 128];
@@ -185,7 +234,7 @@ fn regular_regions_preserve_mixed_rgb_and_rgba_tiles_in_either_read_order() {
 
 #[test]
 fn fractional_u8_composition_saturates_prior_integral_tile() {
-    let hits = [hit(0, 0.0), hit(2, 1.5)];
+    let hits = [pixman_hit(0.0, 0.0), pixman_hit(1.5, 0.0)];
     let tiles = [
         tile(CpuTileData::u8(vec![0, 0]), 2),
         tile(CpuTileData::u8(vec![255, 255]), 2),
@@ -198,14 +247,12 @@ fn fractional_u8_composition_saturates_prior_integral_tile() {
 
 #[test]
 fn integral_rgba_composition_preserves_gaps_overlap_and_later_alpha_sources() {
-    let hits: Vec<_> = [-1, 1, 2]
-        .into_iter()
-        .map(|x| {
-            let mut hit = hit(x, x as f64);
-            hit.cairo_fixed_dest = Some((x as f64, 0.0));
-            hit
-        })
-        .collect();
+    let hits = [-1.0, 1.0, 2.0].map(|x| pixman_hit(x, 0.0));
+    let shape = CompositionShape {
+        width: 5,
+        height: 2,
+        channels: 3,
+    };
     let first =
         CpuTile::from_u8_interleaved(3, 2, 3, ColorSpace::Rgb, [10, 20, 30].repeat(6)).unwrap();
     let second =
@@ -215,35 +262,14 @@ fn integral_rgba_composition_preserves_gaps_overlap_and_later_alpha_sources() {
         CpuTile::from_u8_interleaved(2, 2, 4, ColorSpace::Rgba, [200, 100, 50, 128].repeat(4))
             .unwrap(),
     ] {
+        let tiles = [&first, &second, &last];
         let mut composer = RegionComposer::new(5, 2, &first, true, &hits).unwrap();
-        let mut reference = vec![0; 5 * 2 * 3];
-        let mut coverage = vec![0.0; 5 * 2];
-        let shape = CompositionShape {
-            width: 5,
-            height: 2,
-            channels: 3,
-        };
-        for (hit, tile) in hits.iter().zip([&first, &second, &last]) {
+        for (hit, tile) in hits.iter().zip(tiles) {
             composer.blit(hit, tile).unwrap();
-            if is_alpha_source(tile) {
-                blit_alpha_source_saturating_u8(&mut reference, &mut coverage, tile, hit, shape)
-                    .unwrap();
-            } else {
-                blit_fractional_saturating_u8(
-                    &mut reference,
-                    &mut coverage,
-                    tile.as_u8().unwrap(),
-                    tile,
-                    hit,
-                    shape,
-                );
-            }
         }
         let actual = composer.finish().unwrap().into_rgba().unwrap();
-        assert_eq!(
-            actual.as_raw(),
-            &unpremultiplied_rgba_u8(&reference, &coverage)
-        );
+        let expected = float_composition(hits.iter().zip(tiles), shape);
+        assert_eq!(actual.as_raw(), &expected);
         assert_eq!(actual.get_pixel(0, 0).0, [10, 20, 30, 255]);
         assert_eq!(actual.get_pixel(1, 0).0, [10, 20, 30, 255]);
         assert_eq!(actual.get_pixel(2, 0).0, [40, 50, 60, 255]);
@@ -292,40 +318,19 @@ fn direct_rgba_bands_match_complete_float_composition() {
                     CpuTile::from_u8_interleaved(tile_width, tile_height, 3, ColorSpace::Rgb, data)
                 }
                 .unwrap();
-                // Whole and fractional placements, including off-canvas origins.
                 let position = |extent: usize, next: &mut dyn FnMut(u64) -> u64| {
                     let whole = next(extent as u64 + 24) as f64 - 20.0;
                     whole + [0.0, next(64) as f64 / 64.0][next(2) as usize]
                 };
                 let (x, y) = (position(width, &mut next), position(height, &mut next));
-                let mut hit = hit_at(x.floor() as i64, y.floor() as i64, x, y);
-                hit.cairo_fixed_dest = Some((x, y));
+                let mut hit = pixman_hit(x, y);
                 hit.cairo_rgb24 = next(2) == 0;
                 (hit, tile)
             })
             .collect();
 
-        let mut reference = vec![0; width * height * 3];
-        let mut coverage = vec![0.0; width * height];
-        for (hit, tile) in &tiles {
-            if is_alpha_source(tile) {
-                blit_alpha_source_saturating_u8(&mut reference, &mut coverage, tile, hit, shape)
-                    .unwrap();
-            } else {
-                let data = tile.as_u8().unwrap();
-                blit_fractional_saturating_u8(
-                    &mut reference,
-                    &mut coverage,
-                    data,
-                    tile,
-                    hit,
-                    shape,
-                );
-            }
-        }
-        let expected = unpremultiplied_rgba_u8(&reference, &coverage);
+        let expected = float_composition(tiles.iter().map(|(hit, tile)| (hit, tile)), shape);
 
-        // One-row, odd, table-sized and complete-clip bands.
         for bands in [(0, 1), (100, 1), (0, 16), (usize::MAX, 1)] {
             let mut actual = vec![0; width * height * 4];
             let mut scratch = RgbaBandScratch::default();
@@ -359,56 +364,29 @@ fn direct_rgba_preserves_fractional_filtering_and_partial_coverage() {
     let rgba =
         CpuTile::from_u8_interleaved(5, 4, 4, ColorSpace::Rgba, [200, 100, 50, 128].repeat(20))
             .unwrap();
+    let shape = CompositionShape {
+        width: 3,
+        height: 2,
+        channels: 3,
+    };
     for positions in [
         [(0.25, 0.375), (1.0, 1.0), (0.0, 0.0)],
         [(-1.25, -1.375), (0.0, 0.0), (1.0, 1.0)],
     ] {
         for rgb24 in [false, true] {
-            let hits: Vec<_> = positions
-                .into_iter()
-                .map(|(x, y)| {
-                    let mut hit = hit_at(x as i64, y as i64, x, y);
-                    hit.cairo_fixed_dest = Some((x, y));
-                    hit.cairo_rgb24 = rgb24;
-                    hit
-                })
-                .collect();
+            let hits = positions.map(|(x, y)| {
+                let mut hit = pixman_hit(x, y);
+                hit.cairo_rgb24 = rgb24;
+                hit
+            });
             for tiles in [[&rgb, &rgba, &rgb], [&rgba, &rgb, &rgb]] {
                 let mut composer = RegionComposer::new(3, 2, tiles[0], true, &hits).unwrap();
-                let mut reference = vec![0; 3 * 2 * 3];
-                let mut coverage = vec![0.0; 3 * 2];
-                let shape = CompositionShape {
-                    width: 3,
-                    height: 2,
-                    channels: 3,
-                };
                 for (hit, tile) in hits.iter().zip(tiles) {
                     composer.blit(hit, tile).unwrap();
-                    if is_alpha_source(tile) {
-                        blit_alpha_source_saturating_u8(
-                            &mut reference,
-                            &mut coverage,
-                            tile,
-                            hit,
-                            shape,
-                        )
-                        .unwrap();
-                    } else {
-                        blit_fractional_saturating_u8(
-                            &mut reference,
-                            &mut coverage,
-                            tile.as_u8().unwrap(),
-                            tile,
-                            hit,
-                            shape,
-                        );
-                    }
                 }
                 let actual = composer.finish().unwrap().into_rgba().unwrap();
-                assert_eq!(
-                    actual.as_raw(),
-                    &unpremultiplied_rgba_u8(&reference, &coverage)
-                );
+                let expected = float_composition(hits.iter().zip(tiles), shape);
+                assert_eq!(actual.as_raw(), &expected);
             }
         }
     }
@@ -416,7 +394,7 @@ fn direct_rgba_preserves_fractional_filtering_and_partial_coverage() {
 
 #[test]
 fn fractional_u8_composition_matches_cairo_saturate_rounding() {
-    let hits = [hit_at(0, -1, 0.0, -0.871_526_272_621_85)];
+    let hits = [pixman_hit(0.0, -0.871_526_272_621_85)];
     let tiles = [tile_2d(CpuTileData::u8(vec![236, 0, 241, 64]), 2, 2)];
 
     let composed = compose_region_tiles(&hits, &tiles, 2, 1, false).unwrap();
@@ -426,7 +404,7 @@ fn fractional_u8_composition_matches_cairo_saturate_rounding() {
 
 #[test]
 fn fractional_u8_composition_samples_all_four_bilinear_neighbors() {
-    let hits = [hit_at(0, 0, 0.5, 0.5)];
+    let hits = [pixman_hit(0.5, 0.5)];
     let tiles = [tile_2d(CpuTileData::u8(vec![0, 64, 128, 255]), 2, 2)];
 
     let composed = compose_region_tiles(&hits, &tiles, 3, 3, false).unwrap();
@@ -445,7 +423,7 @@ fn pixman_bilinear_interpolation_preserves_fused_operation_order() {
         (1.0 - distance_x) * distance_y,
         distance_x * distance_y,
     ];
-    let values = [247, 242, 246, 243].map(|value| unorm8_to_float(value, true));
+    let values = [247, 242, 246, 243].map(unorm8_to_float);
 
     assert_eq!(
         pixman_bilinear_interpolate(values, weights).to_bits(),
@@ -463,8 +441,8 @@ fn unpremultiply_rounds_every_channel_and_alpha_alike_in_each_output_shape() {
         alpha => ((u16::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8,
     };
     for alpha in 0..=u8::MAX {
-        let premultiplied: Vec<u8> = (0..=u8::MAX).flat_map(|channel| [channel; 3]).collect();
         let coverage = vec![f32::from(alpha) / 255.0; 256];
+        assert_eq!(contract_pixman_unorm8(coverage[0]), alpha);
         let expected: Vec<u8> = (0..=u8::MAX)
             .flat_map(|channel| [straight(channel, alpha); 3])
             .collect();
@@ -475,15 +453,9 @@ fn unpremultiply_rounds_every_channel_and_alpha_alike_in_each_output_shape() {
             .flat_map(|&[r, g, b]| [r, g, b, alpha])
             .collect();
 
-        let mut rgb = premultiplied.clone();
+        let mut rgb: Vec<u8> = (0..=u8::MAX).flat_map(|channel| [channel; 3]).collect();
         unpremultiply_u8(&mut rgb, &coverage, 3);
         assert_eq!(rgb, expected, "alpha {alpha}");
-
-        assert_eq!(
-            unpremultiplied_rgba_u8(&premultiplied, &coverage),
-            expected_rgba,
-            "alpha {alpha}"
-        );
 
         let mut rgba: Vec<u8> = (0..=u8::MAX)
             .flat_map(|channel| [channel, channel, channel, alpha])
@@ -574,6 +546,12 @@ fn composition_rejects_planar_and_mixed_sample_tiles() {
     let error = compose_region_tiles(&[hit(0, 0.0), hit(1, 1.0)], &channel_mismatch, 2, 1, false)
         .expect_err("mixed channel counts must be rejected");
     assert!(error.to_string().contains("channel count mismatch"));
+
+    let source = TilePairSource::new(channel_mismatch.map(Arc::unwrap_or_clone));
+    let request = RegionRequest::new(0usize, 0usize, 0u32, (0, 0), (4, 1));
+    let batched = composite_region_from_source_in_batches(&source, None, &request, 16, 1)
+        .expect_err("batched reads must reject mixed channel counts");
+    assert_eq!(batched.to_string(), error.to_string());
 }
 
 #[test]
@@ -594,8 +572,6 @@ fn dense_row_planner_rejects_gaps_and_truncated_tiles_and_clips_overflow() {
         height: 1,
         channels: 1,
     };
-    // A placement whose far edge passes the i64 range lies off the output
-    // and clips away like any other, beside a tile that covers the output.
     let valid_hit = hit(0, 0.0);
     let overflow_hits = [
         hit_at(0, i64::MAX, 0.0, i64::MAX as f64),
@@ -781,11 +757,25 @@ fn rgb_crop_rejects_wrong_sample_type_and_output_size_overflow() {
     assert!(error
         .to_string()
         .contains("destination byte count overflow"));
+
+    // This byte count fits `usize` but exceeds `isize::MAX`, so reserving it would panic.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let error = crop_rgb_interleaved_u8_buffer(&oversized, 0, 0, u32::MAX, 1 << 30)
+            .expect_err("crop larger than its source must fail");
+        assert!(error.to_string().contains("source row is out of bounds"));
+    }
+
+    // The source has enough samples, but the crop spills into the second row.
+    assert_eq!(
+        crop_interleaved_samples(&[0u8, 1, 2, 3], 1, 2, 1, 0, 2, 1),
+        Err("source row is out of bounds")
+    );
 }
 
 #[test]
 fn compositor_boundaries_report_missing_alpha_and_output_size_overflow() {
-    let fractional_hit = hit(0, 0.5);
+    let fractional_hit = pixman_hit(0.5, 0.0);
     let source = tile(CpuTileData::u8(vec![1]), 1);
     let mut output = CpuTileData::u8(vec![0]);
     let shape = CompositionShape {
@@ -871,14 +861,15 @@ fn bounded_region_batches_preserve_pixels_and_do_not_load_the_whole_region() {
     assert_eq!(source.single_reads.load(Ordering::SeqCst), 8);
 }
 
-/// Two vertically stacked 4x4 tiles that overlap by 1.5 rows, as stitched
-/// Ventana and MIRAX tiles do. Each tile is one solid value.
+/// Two vertically stacked 4x4 tiles that overlap by 1.5 rows, like stitched
+/// Ventana and MIRAX tiles.
 struct OverlappingRowsSource {
     dataset: Dataset,
+    color_space: ColorSpace,
 }
 
 impl OverlappingRowsSource {
-    fn new(offset_x: f64) -> Self {
+    fn new(color_space: ColorSpace, offset_x: f64) -> Self {
         let mut dataset = crate::test_support::regular_rgb_dataset_for_test(
             DatasetId::new(79),
             "s0",
@@ -900,7 +891,10 @@ impl OverlappingRowsSource {
             extra_tiles: (1, 0, 0, 0),
             tiles,
         };
-        Self { dataset }
+        Self {
+            dataset,
+            color_space,
+        }
     }
 }
 
@@ -911,7 +905,8 @@ impl SlideReader for OverlappingRowsSource {
 
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
         let value = if req.row == 0 { 10 } else { 200 };
-        CpuTile::from_u8_interleaved(4, 4, 3, ColorSpace::Rgb, vec![value; 4 * 4 * 3])
+        let samples = [value, 90, 160].repeat(4 * 4);
+        CpuTile::from_u8_interleaved(4, 4, 3, self.color_space.clone(), samples)
     }
 }
 
@@ -919,31 +914,86 @@ impl SlideReader for OverlappingRowsSource {
 fn overlapping_irregular_tiles_keep_the_lower_tile_like_openslide() {
     // OpenSlide paints tilemaps from the bottom-right tile back to the top-left
     // under SATURATE, so the first-painted lower tile owns the overlap rows
-    // 2.5..4. Painting top-down let the upper tile win instead.
+    // 2.5..4.
     for offset_x in [0.0, 0.25] {
-        let source = OverlappingRowsSource::new(offset_x);
+        let source = OverlappingRowsSource::new(ColorSpace::Rgb, offset_x);
         let req = RegionRequest::new(0usize, 0usize, 0u32, (0, 0), (4, 6));
         let region =
             composite_fractional_region_from_source(&source, None, &req, (0.0, 0.0), 64).unwrap();
         let rgba = region.into_rgba().unwrap().into_raw();
         let red_at = |x: usize, y: usize| rgba[(y * 4 + x) * 4];
-        // Column 2 is fully inside both tiles for either horizontal offset.
         assert_eq!(red_at(2, 1), 10, "upper tile alone, offset_x={offset_x}");
         assert_eq!(red_at(2, 3), 200, "overlap belongs to the lower tile");
         assert_eq!(red_at(2, 5), 200, "lower tile alone, offset_x={offset_x}");
     }
 }
 
-/// A hit with the Pixman destination that irregular layouts give every tile.
-fn pixman_hit(dest_x: i64) -> TileHit {
-    let mut hit = hit(dest_x, dest_x as f64);
-    hit.cairo_fixed_dest = Some((dest_x as f64, 0.0));
-    hit
+#[test]
+fn fractional_ycbcr_regions_convert_color_and_keep_gaps_transparent() {
+    let source = OverlappingRowsSource::new(ColorSpace::YCbCr, 0.25);
+    let req = RegionRequest::new(0usize, 0usize, 0u32, (0, 0), (6, 6));
+
+    let direct = composite_fractional_region_from_source(&source, None, &req, (0.0, 0.0), 64);
+    let plan = RegionReadPlan::new(source.dataset(), &req, Some((0.0, 0.0)), 64).unwrap();
+    let batched = composite_region_from_plan(&source, None, &req, plan, &[1, 2]);
+    let slide = Slide::from_source_with_cache_bytes(Box::new(source), 1 << 20);
+    let public = slide.read_region_subpixel(&req, (0.0, 0.0));
+
+    for region in [direct, batched, public] {
+        let region = region.unwrap();
+        assert_eq!(region.color_space, ColorSpace::Rgba);
+        let rgba = region.into_rgba().unwrap();
+        // Upper tile, lower tile, the lower tile's 75% covered edge, then a gap.
+        assert_eq!(
+            [(2, 1), (2, 5), (0, 5), (5, 1)].map(|(x, y)| rgba.get_pixel(x, y).0),
+            [
+                [55, 0, 0, 255],
+                [245, 190, 133, 255],
+                [242, 190, 130, 192],
+                [0; 4]
+            ]
+        );
+    }
+}
+
+#[test]
+fn empty_subpixel_regions_are_transparent_only_for_u8_tiles() {
+    for color_space in [ColorSpace::Rgb, ColorSpace::YCbCr] {
+        let source = OverlappingRowsSource::new(color_space.clone(), 0.25);
+        let req = RegionRequest::new(0usize, 0usize, 0u32, (5, 0), (2, 3));
+
+        let whole_pixel = composite_region_from_source(&source, None, &req, 6).unwrap();
+        assert_eq!(whole_pixel.color_space, color_space);
+        assert_eq!(whole_pixel.data.as_u8(), Some(&[0; 2 * 3 * 3][..]));
+
+        let direct = composite_fractional_region_from_source(&source, None, &req, (5.0, 0.0), 6);
+        let slide = Slide::from_source_with_cache_bytes(Box::new(source), 1 << 20);
+        let public = slide.read_region_subpixel(&req, (0.0, 0.0));
+        for region in [direct, public] {
+            let region = region.unwrap();
+            assert_eq!(region.color_space, ColorSpace::Rgba);
+            assert_eq!(region.data.as_u8(), Some(&[0; 2 * 3 * 4][..]));
+        }
+    }
+
+    // ZVI JPEG planes decode to 8 bits even when their series declares 16.
+    let rgb8 = CpuTile::from_u8_interleaved(2, 1, 3, ColorSpace::Rgb, vec![9; 6]).unwrap();
+    let gray16 = Arc::unwrap_or_clone(tile(CpuTileData::u16(vec![9; 2]), 2));
+    let req = RegionRequest::new(0usize, 0usize, 0u32, (6, 0), (2, 1));
+    let [from_u8, from_u16] = [rgb8, gray16].map(|decoded| {
+        let mut source = TilePairSource::new([decoded.clone(), decoded]);
+        source.dataset.scenes[0].series[0].sample_type = SampleType::Uint16;
+        composite_fractional_region_from_source(&source, None, &req, (6.5, 0.0), 2).unwrap()
+    });
+    assert_eq!(from_u8.color_space, ColorSpace::Rgba);
+    assert_eq!(from_u8.data.as_u8(), Some(&[0; 2 * 4][..]));
+    assert_eq!(from_u16.color_space, ColorSpace::Grayscale);
+    assert_eq!(from_u16.data.as_u16(), Some(&[0; 2][..]));
 }
 
 #[test]
 fn pixman_positioned_u16_tiles_keep_their_samples() {
-    let hits = [pixman_hit(0), pixman_hit(3)];
+    let hits = [pixman_hit(0.0, 0.0), pixman_hit(3.0, 0.0)];
     let tiles = [
         tile(CpuTileData::u16(vec![1000, 2000]), 2),
         tile(CpuTileData::u16(vec![3000, 4000]), 2),
@@ -962,7 +1012,7 @@ fn pixman_positioned_u16_tiles_keep_their_samples() {
 
 #[test]
 fn pixman_positioned_integral_u8_tiles_leave_gaps_empty() {
-    let hits = [pixman_hit(0), pixman_hit(3)];
+    let hits = [pixman_hit(0.0, 0.0), pixman_hit(3.0, 0.0)];
     let tiles = [
         tile(CpuTileData::u8(vec![10, 20]), 2),
         tile(CpuTileData::u8(vec![30, 40]), 2),

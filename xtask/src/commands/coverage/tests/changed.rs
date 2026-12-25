@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::process::git_in;
 
 #[test]
 fn summarize_changed_coverage_reports_missing_files() {
@@ -151,9 +152,6 @@ fn portable_changed_coverage_candidates_match_the_lcov_surface() {
     assert!(!is_production_coverage_path(Path::new(
         "src/decode/jp2k/metal.rs"
     )));
-    assert!(!is_production_coverage_path(Path::new(
-        "src/formats/dicom/reader/device.rs"
-    )));
 }
 
 #[test]
@@ -161,53 +159,50 @@ fn repository_relative_changed_files_are_read_from_the_git_root() {
     let root = tempfile::tempdir().unwrap();
     let relative = PathBuf::from("src/lib.rs");
     std::fs::create_dir_all(root.path().join("src")).unwrap();
-    std::fs::write(root.path().join(&relative), "fn covered() {}\n").unwrap();
+    std::fs::write(root.path().join(&relative), "fn covered() {\n}\n").unwrap();
     let mut lines = HashMap::new();
 
     add_repo_file_lines(&mut lines, root.path(), &relative).unwrap();
 
-    assert_eq!(lines[&relative], BTreeSet::from([1]));
+    assert_eq!(lines[&relative], BTreeSet::from([1, 2]));
 }
 
 #[test]
 fn coverage_candidates_skip_test_harness_paths() {
-    assert!(is_coverage_candidate(Path::new("src/lib.rs")));
-    assert!(is_coverage_candidate(Path::new(
-        "wsi-rs-openslide-shim/src/lib.rs"
-    )));
-    assert!(!is_coverage_candidate(Path::new(
-        "src/formats/foo/tests.rs"
-    )));
-    assert!(!is_coverage_candidate(Path::new(
-        "src/formats/foo/tests/fixtures.rs"
-    )));
-    assert!(!is_coverage_candidate(Path::new(
-        "src/core/registry/tests/cache.rs"
-    )));
-    assert!(!is_coverage_candidate(Path::new(
-        "src/formats/tiff_family/test_support.rs"
-    )));
-    assert!(!is_coverage_candidate(Path::new("tests/integration.rs")));
-    assert!(!is_coverage_candidate(Path::new("benches/read_paths.rs")));
-    assert!(!is_coverage_candidate(Path::new(
-        "fuzz/fuzz_targets/open_wsi_bytes.rs"
-    )));
-    assert!(is_coverage_candidate(Path::new(
-        "xtask/src/commands/perf.rs"
-    )));
-    assert!(is_coverage_candidate(Path::new("perf-runner/src/main.rs")));
+    for path in [
+        "src/lib.rs",
+        "wsi-rs-openslide-shim/src/lib.rs",
+        "xtask/src/commands/perf.rs",
+        "perf-runner/src/main.rs",
+    ] {
+        assert!(is_production_coverage_path(Path::new(path)), "{path}");
+    }
+    for path in [
+        "src/formats/foo/tests.rs",
+        "src/formats/foo/tests/fixtures.rs",
+        "src/core/registry/tests/cache.rs",
+        "src/formats/tiff_family/test_support.rs",
+        "tests/integration.rs",
+        "benches/read_paths.rs",
+        "fuzz/fuzz_targets/open_wsi_bytes.rs",
+    ] {
+        assert!(!is_production_coverage_path(Path::new(path)), "{path}");
+    }
 }
 
 #[test]
 fn options_parse_overrides_defaults() {
-    let options = ChangedCoverageOptions::parse(vec![
-        "--base".into(),
-        "origin/dev".into(),
-        "--lcov".into(),
-        "coverage/lcov.info".into(),
-        "--threshold".into(),
-        "85.5".into(),
-    ])
+    let options = ChangedCoverageOptions::parse(
+        vec![
+            "--base".into(),
+            "origin/dev".into(),
+            "--lcov".into(),
+            "coverage/lcov.info".into(),
+            "--threshold".into(),
+            "85.5".into(),
+        ],
+        Some("70".into()),
+    )
     .unwrap();
 
     assert_eq!(
@@ -231,11 +226,23 @@ fn options_reject_missing_unknown_and_out_of_range_values() {
         (vec!["--help"], "usage: cargo xtask coverage-changed"),
         (vec!["unknown"], "unknown coverage-changed argument"),
     ] {
-        assert!(
-            ChangedCoverageOptions::parse(arguments.into_iter().map(str::to_string).collect())
-                .unwrap_err()
-                .contains(expected)
-        );
+        let arguments = arguments.into_iter().map(str::to_string).collect();
+        let error = ChangedCoverageOptions::parse(arguments, None).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn threshold_environment_override_is_validated_like_the_flag() {
+    let options = ChangedCoverageOptions::parse(Vec::new(), Some("85.5".into())).unwrap();
+    assert_eq!(options.threshold, 85.5);
+
+    for (value, expected) in [
+        ("invalid", "invalid WSI_RS_COVERAGE_THRESHOLD"),
+        ("101", "between 0 and 100"),
+    ] {
+        let error = ChangedCoverageOptions::parse(Vec::new(), Some(value.into())).unwrap_err();
+        assert!(error.contains(expected), "{error}");
     }
 }
 
@@ -258,27 +265,43 @@ fn repository_collection_helpers_report_real_and_invalid_git_inputs() {
     assert!(root.join("Cargo.toml").is_file());
 
     let changed = changed_rust_lines("HEAD").unwrap();
-    assert!(changed.keys().all(|path| is_coverage_candidate(path)));
+    assert!(changed.keys().all(|p| is_production_coverage_path(p)));
     assert!(changed_rust_lines("definitely-not-a-git-revision").is_err());
-
-    let mut paths = BTreeSet::new();
-    collect_git_paths(&mut paths, &["ls-files", "--", "Cargo.toml"]).unwrap();
-    assert!(paths.contains(Path::new("Cargo.toml")));
-    assert!(collect_git_paths(
-        &mut paths,
-        &["ls-files", "--error-unmatch", "definitely-missing"]
-    )
-    .is_err());
-
-    let source = tempfile::Builder::new().suffix(".rs").tempfile().unwrap();
-    std::fs::write(source.path(), "one\ntwo\nthree\n").unwrap();
-    let mut lines = HashMap::new();
-    add_file_lines(&mut lines, source.path()).unwrap();
-    assert_eq!(lines[source.path()], BTreeSet::from([1, 2, 3]));
 
     let missing_root = root.join("definitely-missing-directory");
     let mut changed = HashMap::new();
-    assert!(collect_git_diff_lines(&mut changed, &missing_root, &["diff", "--name-only"]).is_err());
+    assert!(collect_git_diff_lines(&mut changed, &missing_root, &[]).is_err());
     assert!(untracked_rust_paths(&missing_root).is_err());
     assert!(add_repo_file_lines(&mut changed, root.as_path(), Path::new("missing.rs")).is_err());
+}
+
+#[test]
+fn changed_lines_are_collected_when_git_config_drops_diff_prefixes() {
+    let repository = tempfile::tempdir().unwrap();
+    let root = repository.path();
+    git_in(root, &["init", "--quiet"]).unwrap();
+    // An explicit file keeps an inherited GIT_DIR from redirecting this write.
+    let config = root.join(".git").join("config");
+    let config = config.to_str().unwrap();
+    for (name, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.external", "missing-diff-tool"),
+        ("color.ui", "always"),
+    ] {
+        git_in(root, &["config", "--file", config, name, value]).unwrap();
+    }
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "fn covered() {}\n").unwrap();
+    git_in(root, &["add", "src/lib.rs"]).unwrap();
+    assert!(git_in(root, &["diff", "--cached", "--no-ext-diff"])
+        .unwrap()
+        .contains("+++ src/lib.rs"));
+
+    let mut lines = HashMap::new();
+    collect_git_diff_lines(&mut lines, root, &["--cached"]).unwrap();
+
+    assert_eq!(
+        lines,
+        HashMap::from([(PathBuf::from("src/lib.rs"), BTreeSet::from([1]))])
+    );
 }

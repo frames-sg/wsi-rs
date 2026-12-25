@@ -1,7 +1,3 @@
-//! Tolerance metrics and diff dumps for parity comparisons.
-
-use std::path::PathBuf;
-
 pub(crate) use wsi_rs_test_support::corpus::Tolerance;
 
 #[derive(Debug, Clone)]
@@ -12,7 +8,6 @@ pub(crate) struct CompareReport {
     pub psnr_db: f64,
     pub alpha_exact: bool,
     pub passed: bool,
-    pub diff_dump: Option<PathBuf>,
 }
 
 pub(crate) fn compare_rgba(actual: &[u8], expected: &[u8], tol: Tolerance) -> CompareReport {
@@ -36,7 +31,6 @@ pub(crate) fn compare_rgba(actual: &[u8], expected: &[u8], tol: Tolerance) -> Co
             psnr_db: f64::INFINITY,
             alpha_exact: true,
             passed: true,
-            diff_dump: None,
         };
     }
 
@@ -63,9 +57,8 @@ pub(crate) fn compare_rgba(actual: &[u8], expected: &[u8], tol: Tolerance) -> Co
         }
     }
 
-    // JP2K tolerances apply independently to color channels. Alpha is geometry
-    // and coverage information, so it is always exact and never allowed to
-    // dilute the RGB mean with a fourth channel of zeros.
+    // Alpha is coverage information, so it must match exactly and must not dilute
+    // the RGB mean with a channel of zeros.
     let n = (actual.len() / 4 * 3) as f64;
     let mean_abs = sum_abs as f64 / n;
     let mse = sum_sq as f64 / n;
@@ -83,7 +76,6 @@ pub(crate) fn compare_rgba(actual: &[u8], expected: &[u8], tol: Tolerance) -> Co
         psnr_db,
         alpha_exact,
         passed,
-        diff_dump: None,
     }
 }
 

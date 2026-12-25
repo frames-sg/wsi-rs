@@ -42,6 +42,5 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
-# The only Git dependency is the first-party dicom-rs fork. J2K and JXR come
-# from crates.io. See SUPPLY_CHAIN.md.
+# First-party dicom-rs fork. See SUPPLY_CHAIN.md.
 allow-git = ["https://github.com/frames-sg/dicom-rs"]

@@ -179,17 +179,13 @@ fn numerical_parity_matches(
     {
         return false;
     }
-    // Alpha never uses a tolerance; `alpha_exact` is checked above.
     let tolerance = declared_pixel_tolerance(after, key);
     proof.max_abs <= tolerance.max_abs
         && proof.max_mean_abs.is_finite()
         && (0.0..=tolerance.mean_abs).contains(&proof.max_mean_abs)
 }
 
-/// The corpus parity tolerance the capture recorded for the cell's slide.
-///
-/// Captures written before tolerances were recorded keep the rule they were
-/// gated by: one per benchmark-group suffix, and exact for any other group.
+/// Older captures lack a recorded tolerance and keep the benchmark-group rule that gated them.
 fn declared_pixel_tolerance(capture: &CaptureDocument, key: &ChecksumKey) -> Tolerance {
     let recorded = capture
         .slide_manifest
@@ -385,7 +381,6 @@ fn required_cell_map(capture: &CaptureDocument) -> Result<BTreeMap<RequiredCell,
     Ok(cells)
 }
 
-/// The output cell one workload of `run` belongs to, and its pixel checksum.
 fn workload_checksum(
     run: &CaptureRun,
     slide_sha256: &str,

@@ -6,11 +6,11 @@ use super::frame_index::batch_io::{
 use super::frame_index::model::{DicomExtendedOffsetTables, DicomFragmentRef};
 use super::frame_index::offset_tables::{
     build_encapsulated_frame_index, checked_padded_fragment_len,
-    frame_ranges_from_extended_offsets, read_basic_offset_table_at, read_extended_offset_tables_le,
+    frame_ranges_from_extended_offsets, read_basic_offset_table_at,
     read_extended_offset_tables_with_reader, validate_basic_offset_table_len,
 };
 use super::frame_index::raw_little_endian::{
-    read_exact_at, scan_encapsulated_frames_raw_little_endian_controlled,
+    read_exact_at, scan_encapsulated_frames,
     scan_raw_encapsulated_pixel_sequence_with_reader_controlled,
 };
 use super::frame_index::validation::preflight_compressed_frame;
@@ -54,7 +54,8 @@ fn scan_encapsulated_frames_raw_little_endian(
     path: &Path,
     number_of_frames: u32,
 ) -> Result<Option<DicomEncapsulatedFrames>, WsiError> {
-    scan_encapsulated_frames_raw_little_endian_controlled(
+    scan_encapsulated_frames(
+        &mut File::open(path).unwrap(),
         path,
         JPEG_TRANSFER_SYNTAX,
         number_of_frames,
@@ -63,9 +64,19 @@ fn scan_encapsulated_frames_raw_little_endian(
     .map(|index| index.map(|index| index.frames))
 }
 
+pub(super) fn open_metadata_object_until(
+    path: &Path,
+    stop_tag: dicom_core::Tag,
+) -> Result<OpenedDicomMetadata, WsiError> {
+    let budget = OpenBudget::new(SlideLimits::default());
+    open_metadata_object_until_with_budget(path, stop_tag, budget.as_ref())
+}
+
 pub(super) fn parse_metadata_object_full(path: &Path) -> Result<ParsedDicomMetadata, WsiError> {
     let budget = OpenBudget::new(SlideLimits::default());
-    parse_metadata_object_full_with_budget(path, budget.as_ref())
+    let mut meta = parse_metadata_before_functional_groups(path, budget.as_ref())?;
+    meta.read_functional_groups()?;
+    Ok(meta)
 }
 
 pub(super) fn parse_sparse_tile_map(
@@ -102,13 +113,6 @@ impl DicomSlide {
 }
 
 impl DicomImage {
-    pub(super) fn read_encapsulated_fragments(
-        &self,
-        fragments: &[DicomFragmentRef],
-    ) -> Result<Vec<u8>, WsiError> {
-        frame_index::read_encapsulated_fragments(&self.frame_store.path, fragments)
-    }
-
     pub(super) fn read_encapsulated_frame_group<R: Read + Seek>(
         &self,
         file: &mut R,

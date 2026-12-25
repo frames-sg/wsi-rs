@@ -7,17 +7,17 @@ use serde_json::{json, Value};
 use wsi_rs_perf::{Engine, DEFAULT_CACHE_BYTES, PINNED_OPENSLIDE_VERSION};
 use wsi_rs_test_support::corpus::corpus_cache_dir;
 
-use super::capture::WorkerMatrix;
+use super::capture::{CaptureEngine, WorkerMatrix};
 use super::comparison::{P95_MIN_SAMPLE_COUNT, P99_MIN_SAMPLE_COUNT, REGRESSION_RATIO};
 use super::manifest::SlideSpec;
 use super::worker::{
     cache_bytes, default_public_fixture, performance_gpu_feature, required_version_prefix,
-    result_dir, WORKER_BINARY,
+    result_dir, PREVIOUS_LIBRARY_ENV, WORKER_BINARY,
 };
 use super::PERF_CAPTURE_SCHEMA_VERSION;
 use crate::commands::process::{git_dirty, git_lenient, run_capture_lenient, workspace_root};
 
-const TRACKED_ENV_VARS: [&str; 20] = [
+const TRACKED_ENV_VARS: [&str; 21] = [
     "RUSTFLAGS",
     "RAYON_NUM_THREADS",
     "WSI_RS_SHIM_JP2K_CPU_THREADS",
@@ -31,6 +31,7 @@ const TRACKED_ENV_VARS: [&str; 20] = [
     "WSI_RS_OPENSLIDE_LIBRARY",
     "OPENSLIDE_LIB_PATH",
     "WSI_RS_BENCH_WSI_RS_LIBRARY",
+    PREVIOUS_LIBRARY_ENV,
     "WSI_RS_TILE_CACHE_BYTES",
     "WSI_RS_DISPLAY_TILE_CACHE_BYTES",
     "WSI_RS_FULL_DECODE_CACHE_BYTES",
@@ -40,7 +41,6 @@ const TRACKED_ENV_VARS: [&str; 20] = [
     "WSI_RS_PERF_PINNED_HOST_ID",
 ];
 
-/// The slides, repeats, worker counts and workloads shared by one capture run.
 pub(super) struct CapturePlan<'a> {
     pub(super) repeats: u32,
     pub(super) slides: &'a [SlideSpec],
@@ -48,31 +48,13 @@ pub(super) struct CapturePlan<'a> {
     pub(super) planned_workloads: &'a [String],
 }
 
-/// The library a capture measured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CaptureSubject {
-    /// The workspace's wsi-rs build or the pinned OpenSlide library.
-    Current(Engine),
-    /// A previous release's wsi-rs shim, run by the workspace's worker.
-    PreviousRelease,
-}
-
-impl CaptureSubject {
-    fn library(self) -> Engine {
-        match self {
-            Self::Current(library) => library,
-            Self::PreviousRelease => Engine::WsiRs,
-        }
-    }
-}
-
 pub(super) fn capture_summary(
     label: &str,
-    subject: CaptureSubject,
+    engine: CaptureEngine,
     plan: &CapturePlan<'_>,
     runs: Vec<Value>,
 ) -> Result<Value, String> {
-    let metadata = capture_metadata(subject, plan, &runs)?;
+    let metadata = capture_metadata(engine, plan, &runs)?;
     Ok(json!({
         "schema_version": PERF_CAPTURE_SCHEMA_VERSION,
         "kind": "wsi_rs-perf-capture",
@@ -92,11 +74,11 @@ pub(super) fn capture_summary(
 }
 
 fn capture_metadata(
-    subject: CaptureSubject,
+    engine: CaptureEngine,
     plan: &CapturePlan<'_>,
     runs: &[Value],
 ) -> Result<Value, String> {
-    let library = subject.library();
+    let library = engine.library();
     let (slides, worker_matrix) = (plan.slides, plan.worker_matrix);
     let build_features = performance_gpu_feature()?.into_iter().collect::<Vec<_>>();
     let codec_thread_budget_enforced = runs
@@ -169,24 +151,22 @@ fn capture_metadata(
             "flamegraph": "optional diagnostic artifact; not a benchmark gate",
         }
     });
-    // The workspace's git state and Cargo.lock describe the current build, not
-    // a previous release's prebuilt shim; that capture records the shim itself.
-    match subject {
-        CaptureSubject::Current(_) => {
+    // Workspace Git state and Cargo.lock do not describe the previous release's prebuilt shim.
+    match engine {
+        CaptureEngine::WsiRs | CaptureEngine::OpenSlide => {
             metadata["git"] = git_metadata();
             metadata["benchmark"]["rust_codec_dependencies"] = serde_json::to_value(
                 rust_codec_dependencies(&workspace_root().join("Cargo.lock"))?,
             )
             .map_err(|error| error.to_string())?;
         }
-        CaptureSubject::PreviousRelease => {
+        CaptureEngine::PreviousRelease => {
             metadata["previous_release"] = previous_release_identity(runs)?;
         }
     }
     Ok(metadata)
 }
 
-/// The single shim every previous-release run loaded, as the worker reported it.
 fn previous_release_identity(runs: &[Value]) -> Result<Value, String> {
     let mut identities = Vec::<[Value; 3]>::new();
     for run in runs {
@@ -254,6 +234,7 @@ fn rust_codec_dependencies(path: &Path) -> Result<BTreeMap<String, Vec<String>>,
 fn is_codec_dependency(name: &str) -> bool {
     name.starts_with("j2k")
         || name.starts_with("jpeg")
+        || name.starts_with("jxr")
         || name.starts_with("zstd")
         || name.starts_with("dicom-")
         || matches!(name, "image" | "png" | "flate2" | "weezl")

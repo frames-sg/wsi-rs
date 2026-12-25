@@ -7,16 +7,14 @@ use std::os::unix::fs::MetadataExt;
 
 use crate::error::WsiError;
 
-/// Filesystem identity used to decide whether parsed slide data can be reused:
-/// short-lived probe-to-open caches, and MIRAX indexes shared across handles
-/// for as long as any handle is open.
+/// Decides whether parsed slide data can be reused by short-lived
+/// probe-to-open caches and by MIRAX indexes, which are shared while any
+/// handle is open.
 ///
-/// Including metadata prevents a parsed object from being reused after the
-/// path has been replaced or modified. A rewrite in place that keeps the same
-/// length and inode within one modification-time tick is not detected, so on
-/// filesystems with coarse timestamps such a rewrite can reuse stale data.
-/// Probe-to-open entries are consumed on open, so directory identities do not
-/// need to fingerprint every child.
+/// An in-place rewrite that keeps the length and inode within one
+/// modification-time tick goes undetected, so filesystems with coarse
+/// timestamps can reuse stale data. Directory identities need not fingerprint
+/// children because probe-to-open entries are consumed on open.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct FileIdentity {
     canonical_path: PathBuf,
@@ -55,15 +53,13 @@ impl FileIdentity {
         self.length
     }
 
-    /// Modification time in nanoseconds since the Unix epoch, when the
-    /// filesystem reports one.
+    /// Nanoseconds since the Unix epoch.
     pub(crate) fn modified_ns(&self) -> Option<u128> {
         self.modified_ns
     }
 
-    /// Opens `path` and fails with `InvalidSlide` carrying `message` unless
-    /// the opened file is `expected`. The identity comes from the open file,
-    /// so the path cannot be swapped between the check and the open.
+    /// The identity comes from the open file, so the path cannot be swapped between the check
+    /// and the open.
     pub(crate) fn open_verified(
         path: &Path,
         expected: &Self,
@@ -74,14 +70,10 @@ impl FileIdentity {
         Ok(file)
     }
 
-    /// Fails with `InvalidSlide` carrying `message` unless the file now at
-    /// `path` is this one.
     pub(crate) fn ensure_matches(&self, path: &Path, message: &str) -> Result<(), WsiError> {
         self.ensure_same(&Self::from_path(path)?, path, message)
     }
 
-    /// Fails with `InvalidSlide` carrying `message` unless `actual` is this
-    /// identity.
     pub(crate) fn ensure_same(
         &self,
         actual: &Self,

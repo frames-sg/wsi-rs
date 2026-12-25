@@ -33,13 +33,7 @@ impl DisplayWindow {
     }
 }
 
-fn into_owned_vec<T: Clone>(samples: Arc<Vec<T>>) -> Vec<T> {
-    Arc::try_unwrap(samples).unwrap_or_else(|shared| shared.as_ref().clone())
-}
-
 impl CpuTile {
-    /// The three samples of pixel `idx` of a three-channel tile, in channel
-    /// order, from either layout.
     fn triplet_at<T: Copy>(&self, samples: &[T], idx: usize) -> [T; 3] {
         match self.layout {
             CpuTileLayout::Interleaved => {
@@ -61,7 +55,6 @@ impl CpuTile {
         self.validate_invariants()?;
         let (pixels, kind) = match &self.data {
             CpuTileData::U16(samples) => (self.window_samples(samples, window, include_alpha), ""),
-            // Float RGB converts from interleaved samples only.
             CpuTileData::F32(_) if self.channels == 3 && self.layout == CpuTileLayout::Planar => {
                 (None, "F32 ")
             }
@@ -82,13 +75,9 @@ impl CpuTile {
         })
     }
 
-    /// Scales one-channel or three-channel samples through `window` to 8-bit
-    /// RGB, each pixel followed by an opaque alpha when `include_alpha` is
-    /// set. `None` for any other channel count.
+    /// Returns `None` unless the tile has one or three channels.
     ///
-    /// Kept out of line: inlined into its caller, the `u16` and `f32`
-    /// instantiations compete for registers, and the `f32` gray loop measured
-    /// 12% slower.
+    /// Inlining makes the `u16` and `f32` instantiations compete for registers.
     #[inline(never)]
     fn window_samples<T: Copy + Into<f64>>(
         &self,
@@ -115,8 +104,7 @@ impl CpuTile {
                 output.push(255);
             }
         };
-        // Gray walks the slice: indexing each sample costs a bounds check
-        // per pixel on the path wide fluorescence planes take.
+        // Iterate gray samples directly to avoid a bounds check per pixel.
         if self.channels == 1 {
             samples.iter().for_each(|&sample| push([scale(sample); 3]));
         } else {
@@ -138,9 +126,7 @@ impl CpuTile {
             .expect("validated samples produce exactly one RGBA pixel per input pixel"))
     }
 
-    /// Uint8 samples as interleaved RGB, followed by each pixel's alpha (255
-    /// unless the source has alpha) when `INCLUDE_ALPHA` is set. The output
-    /// shape is fixed at compilation, so pixels need no runtime alpha switch.
+    /// `INCLUDE_ALPHA` is const so the pixel loops need no runtime alpha switch.
     fn u8_display_bytes<const INCLUDE_ALPHA: bool>(
         &self,
         bytes: &[u8],
@@ -246,7 +232,7 @@ impl CpuTile {
                 layout: CpuTileLayout::Interleaved,
                 data: CpuTileData::U8(bytes),
             } => Ok(
-                image::RgbaImage::from_raw(width, height, into_owned_vec(bytes))
+                image::RgbaImage::from_raw(width, height, Arc::unwrap_or_clone(bytes))
                     .expect("validated RGBA storage matches image dimensions"),
             ),
             buffer => buffer.to_rgba(),
@@ -302,7 +288,7 @@ impl CpuTile {
                 layout: CpuTileLayout::Interleaved,
                 data: CpuTileData::U8(bytes),
             } => Ok(
-                image::RgbImage::from_raw(width, height, into_owned_vec(bytes))
+                image::RgbImage::from_raw(width, height, Arc::unwrap_or_clone(bytes))
                     .expect("validated RGB storage matches image dimensions"),
             ),
             buffer => buffer.to_rgb(),

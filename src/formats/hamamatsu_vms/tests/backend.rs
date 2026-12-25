@@ -1,5 +1,6 @@
 use std::fs;
 
+use super::super::jpeg::read_vms_jpeg_header;
 use super::super::*;
 use super::fixtures::VmsFixture;
 use crate::core::registry::Slide;
@@ -128,10 +129,37 @@ fn configured_metadata_limit_rejects_vms_ini_before_open_allocations() {
 }
 
 #[test]
-fn backend_default_and_empty_level_return_defined_results() {
-    let _backend = HamamatsuVmsBackend::default();
+fn configured_index_limit_accumulates_across_vms_shards() {
+    let fixture = VmsFixture::complete();
+    // Covers the shard list and the first shard's two offset vectors, not the second's.
+    let index_bytes = 2 * 64 + 4 * 2 * 16;
+    let limits = crate::SlideLimits::default()
+        .with_tile_index_bytes(index_bytes)
+        .unwrap();
+
+    let error = HamamatsuVmsBackend::new()
+        .open_with_config(
+            &fixture.path,
+            BackendOpenConfig::new(CacheConfig::deterministic(), limits),
+        )
+        .err();
+    assert!(
+        matches!(
+            error,
+            Some(WsiError::ResourceLimit {
+                resource: "tile/frame index",
+                limit,
+                ..
+            }) if limit == index_bytes
+        ),
+        "expected a tile index limit error, got {error:?}"
+    );
+}
+
+#[test]
+fn level_without_jpeg_shards_is_rejected() {
     assert!(matches!(
-        VmsLevel::new(Path::new("slide.vms"), Vec::new(), 1, 1),
+        VmsLevel::new(Path::new("slide.vms"), Vec::new(), 1),
         Err(WsiError::InvalidSlide { path, message })
             if path == Path::new("slide.vms") && message.contains("no JPEG shards")
     ));
@@ -206,6 +234,72 @@ fn vms_reader_rejects_signed_and_grid_tile_bounds() {
             reader.read_tile_cpu(&request),
             Err(WsiError::TileRead { .. })
         ));
+    }
+}
+
+#[test]
+fn second_row_offset_at_the_scan_start_does_not_alias_the_first_row() {
+    let fixture = VmsFixture::complete();
+    let read_second_row = || {
+        HamamatsuVmsBackend::new()
+            .open(&fixture.path)
+            .expect("open synthetic VMS")
+            .read_tile_cpu(&TileRequest::new(0, 0, 0, 0, 1))
+            .expect("read second-row VMS tile")
+    };
+    let expected = read_second_row();
+
+    let scan_start = read_vms_jpeg_header(&fixture.image_paths[0])
+        .unwrap()
+        .header
+        .len() as u64;
+    let mut opt = fs::read(&fixture.opt_path).unwrap();
+    opt[40..48].copy_from_slice(&scan_start.to_le_bytes());
+    fs::write(&fixture.opt_path, opt).unwrap();
+
+    assert!(
+        read_second_row().as_u8() == expected.as_u8(),
+        "bogus second-row offset changed the decoded pixels"
+    );
+}
+
+#[test]
+fn vms_reads_reject_nonzero_planes() {
+    let (fixture, slide) = open_public_slide();
+    let reader = HamamatsuVmsBackend::new()
+        .open(&fixture.path)
+        .expect("open synthetic VMS");
+    let origin = TileRequest::new(0, 0, 0, 0, 0);
+    slide.read_tile(&origin).expect("read plane zero first");
+
+    for (plane, expected_axis) in [
+        (PlaneSelection { z: 1, c: 0, t: 0 }, "z"),
+        (PlaneSelection { z: 0, c: 1, t: 0 }, "c"),
+        (PlaneSelection { z: 0, c: 0, t: 1 }, "t"),
+    ] {
+        let request = origin.clone().with_plane(plane);
+        let batch = [origin.clone(), request.clone()];
+        let view = TileViewRequest::new(0, 0, 0, 0, 0, 64, 8).with_plane(plane);
+        for (route, error) in [
+            ("single", reader.read_tile_cpu(&request).err()),
+            ("batch", reader.read_tiles_cpu(&batch).err()),
+            ("raw", reader.read_raw_compressed_tile(&request).err()),
+            (
+                "raw display",
+                reader.read_raw_compressed_display_tile(&view).err(),
+            ),
+            ("location", reader.tile_location(&request).err()),
+            ("slide", slide.read_tile(&request).err()),
+        ] {
+            assert!(
+                matches!(
+                    &error,
+                    Some(WsiError::PlaneOutOfRange { axis, value: 1, max: 0 })
+                        if axis == expected_axis
+                ),
+                "{route} read on axis {expected_axis}: {error:?}"
+            );
+        }
     }
 }
 

@@ -12,8 +12,7 @@ pub(super) struct TiffJpegDecodeOptions {
 }
 
 impl TiffJpegDecodeOptions {
-    /// The decode job for `data`, a `width` x `height` JPEG that takes any
-    /// tables it lacks from the IFD's shared `tables`.
+    /// `data` takes any JPEG tables it lacks from the IFD's shared `tables`.
     pub(super) fn job<'a>(
         self,
         data: Cow<'a, [u8]>,
@@ -28,7 +27,6 @@ impl TiffJpegDecodeOptions {
             expected_height: height,
             color_transform: self.color_transform,
             force_dimensions: self.force_dimensions,
-            requested_size: None,
         }
     }
 }

@@ -36,7 +36,7 @@ impl VmsSlide {
         let budget = OpenBudget::new(config.limits);
         let sources = load_vms_sources(path, config.cache_config, budget.as_ref())?;
         let parts = build_levels_and_properties(path, sources)?;
-        assemble_slide(parts)
+        assemble_slide(parts, config.limits.encoded_unit_bytes())
     }
 }
 
@@ -45,7 +45,7 @@ fn load_vms_sources(
     cache_config: CacheConfig,
     budget: &OpenBudget,
 ) -> Result<VmsSources, WsiError> {
-    let mut ini = parse_vms_ini_with_budget(path, budget)?;
+    let mut ini = parse_key_file(path, KEY_FILE_TOO_LARGE, budget)?;
     let group = ini.groups.remove(GROUP_VMS).ok_or_else(|| {
         WsiError::invalid_slide(path, "missing [Virtual Microscope Specimen] group")
     })?;
@@ -153,14 +153,14 @@ fn load_vms_sources(
             header,
             row_starts,
             &mut private_cache_budget,
-            budget.limits().encoded_unit_bytes(),
+            budget,
         )?));
     }
     let map_image = Arc::new(VmsJpeg::parse_with_private_cache_budget(
         &map_path,
         Vec::new(),
         &mut private_cache_budget,
-        budget.limits().encoded_unit_bytes(),
+        budget,
     )?);
 
     Ok(VmsSources {
@@ -180,8 +180,8 @@ fn build_levels_and_properties(
     path: &Path,
     sources: VmsSources,
 ) -> Result<VmsDatasetParts, WsiError> {
-    let base_level = VmsLevel::new(path, sources.base_images, sources.num_cols, 1)?;
-    let map_level = VmsLevel::new(path, vec![sources.map_image], 1, 1)?;
+    let base_level = VmsLevel::new(path, sources.base_images, sources.num_cols)?;
+    let map_level = VmsLevel::new(path, vec![sources.map_image], 1)?;
     let mut properties = key_file_properties(
         &sources.group,
         sources.quickhash,
@@ -229,15 +229,10 @@ fn build_levels_and_properties(
     })
 }
 
-fn assemble_slide(mut parts: VmsDatasetParts) -> Result<VmsSlide, WsiError> {
-    let encoded_unit_bytes = parts
-        .levels
-        .first()
-        .and_then(|level| level.jpegs.first())
-        .map(|jpeg| jpeg.encoded_unit_bytes)
-        .ok_or_else(|| {
-            WsiError::invalid_slide(Path::new(""), "VMS slide created no JPEG sources")
-        })?;
+fn assemble_slide(
+    mut parts: VmsDatasetParts,
+    encoded_unit_bytes: u64,
+) -> Result<VmsSlide, WsiError> {
     let mut associated_images = HashMap::new();
     let mut associated_files = HashMap::new();
     if let Some(macro_path) = parts.macro_path.filter(|path| path.is_file()) {

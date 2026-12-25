@@ -51,8 +51,6 @@ fn wsi_pixel_contract_rejects_unsupported_samples_and_output_sizes() {
 fn region_decodes_bound_their_own_output_not_the_whole_image() {
     let bytes = include_bytes!("../../../../tests/fixtures/jp2k/rgb_nomct.j2k");
     let mut info = parse_codestream_header(bytes).unwrap();
-    // An image past the decoded limit keeps a valid component contract, so its
-    // regions stay decodable.
     info.image_width = u32::MAX;
     assert!(validate_component_contract(&info).is_ok());
     let width = 1 << 16;

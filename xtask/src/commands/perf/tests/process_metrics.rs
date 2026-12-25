@@ -1,17 +1,5 @@
 use super::*;
 
-/// Annotates a run written as JSON, as these tests build it. Anything that
-/// is not a run is left unchanged.
-fn annotate_run_resource_usage(run: &mut serde_json::Value, stderr: &[u8]) {
-    let Ok(mut typed) = serde_json::from_value::<CaptureRun>(run.clone()) else {
-        return;
-    };
-    super::annotate_run_resource_usage(&mut typed, stderr);
-    if let Ok(value) = serde_json::to_value(typed) {
-        *run = value;
-    }
-}
-
 #[test]
 fn resource_usage_parsers_capture_cpu_time_on_both_benchmark_hosts() {
     assert_eq!(
@@ -33,10 +21,11 @@ fn resource_usage_annotation_records_supported_host_metrics() {
     } else {
         "User time (seconds): 0.75\nSystem time (seconds): 0.10\nMaximum resident set size (kbytes): 12\n"
     };
-    let mut run = serde_json::json!({"kind": "run"});
+    let mut run = CaptureRun::default();
 
     annotate_run_resource_usage(&mut run, stderr.as_bytes());
 
+    let run = serde_json::to_value(run).expect("run JSON");
     if cfg!(any(target_os = "macos", target_os = "linux")) {
         assert_eq!(run["cpu_user_seconds"], 0.75);
         assert_eq!(run["cpu_system_seconds"], 0.10);
@@ -45,10 +34,6 @@ fn resource_usage_annotation_records_supported_host_metrics() {
         assert!(run[PEAK_RSS_METRIC].as_u64().is_some_and(|rss| rss > 0));
         assert!(run["rss_method"].is_string());
     }
-
-    let mut scalar = serde_json::json!(1);
-    annotate_run_resource_usage(&mut scalar, stderr.as_bytes());
-    assert_eq!(scalar, 1);
 }
 
 #[test]

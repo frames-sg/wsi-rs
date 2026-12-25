@@ -1,17 +1,17 @@
 use super::super::*;
 use super::fixtures::*;
-
-// ── Detection and IFD classification ──────────────────────────────
+use crate::formats::tiff_family::test_support::{
+    build_ndpi, build_ndpi_with_strips, build_tiff, SyntheticTag,
+};
 
 #[test]
 fn detect_ndpi_container() {
-    // Build a TIFF file with NDPI marker tag
-    let file = build_synthetic_tiff(
-        &[vec![
-            long_tag(256, 1024), // IMAGE_WIDTH
-            long_tag(257, 768),  // IMAGE_LENGTH
+    let file = build_ndpi(
+        &[],
+        vec![vec![
+            long_tag(tags::IMAGE_WIDTH, 1024),
+            long_tag(tags::IMAGE_LENGTH, 768),
         ]],
-        true, // ndpi=true adds tag 65420
     );
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -21,8 +21,10 @@ fn detect_ndpi_container() {
 
 #[test]
 fn reject_non_ndpi_container() {
-    // Build a normal TIFF without NDPI marker
-    let file = build_synthetic_tiff(&[vec![long_tag(256, 1024), long_tag(257, 768)]], false);
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 1024),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 768),
+    ]]);
 
     let container = TiffContainer::open(file.path()).unwrap();
     let interpreter = NdpiInterpreter;
@@ -30,51 +32,17 @@ fn reject_non_ndpi_container() {
 }
 
 #[test]
-fn ifd_classification_macro_vs_pyramid() {
-    // Build an NDPI with two IFDs:
-    // IFD 0: SOURCELENS=40.0 (pyramid)
-    // IFD 1: SOURCELENS=-1.0 (macro)
-    // Both need valid strip offsets; detect() doesn't require valid JPEG data.
-    let file = build_synthetic_tiff(
-        &[
-            vec![
-                long_tag(256, 2048),    // IMAGE_WIDTH
-                long_tag(257, 1536),    // IMAGE_LENGTH
-                float_tag(65421, 40.0), // SOURCELENS
-                long_tag(273, 0),       // STRIP_OFFSETS (invalid, but detect doesn't care)
-                long_tag(279, 0),       // STRIP_BYTE_COUNTS
-            ],
-            vec![
-                long_tag(256, 800),         // IMAGE_WIDTH
-                long_tag(257, 600),         // IMAGE_LENGTH
-                float_tag(65421, -1.0_f32), // SOURCELENS = macro
-                long_tag(273, 0),
-                long_tag(279, 0),
-            ],
-        ],
-        true,
-    );
-
-    let container = TiffContainer::open(file.path()).unwrap();
-    let interpreter = NdpiInterpreter;
-    assert!(interpreter.detect(&container));
-
-    // Verify IFD count
-    assert_eq!(container.top_ifds().len(), 2);
-}
-
-#[test]
 fn interpret_no_pyramid_levels_returns_error() {
-    // An NDPI file where all IFDs are macro images (SOURCELENS=-1)
-    let file = build_synthetic_tiff(
-        &[vec![
-            long_tag(256, 800),
-            long_tag(257, 600),
-            float_tag(65421, -1.0_f32),
-            long_tag(273, 100),
-            long_tag(279, 500),
+    // Only a macro IFD (SOURCELENS -1).
+    let file = build_ndpi(
+        &[],
+        vec![vec![
+            long_tag(tags::IMAGE_WIDTH, 800),
+            long_tag(tags::IMAGE_LENGTH, 600),
+            float_tag(tags::NDPI_SOURCELENS, -1.0),
+            long_tag(tags::STRIP_OFFSETS, 100),
+            long_tag(tags::STRIP_BYTE_COUNTS, 500),
         ]],
-        true,
     );
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -89,11 +57,8 @@ fn interpret_no_pyramid_levels_returns_error() {
     );
 }
 
-// ── Full interpret() with embedded JPEG ───────────────────────────
-
 #[test]
 fn interpret_single_level() {
-    // Single pyramid level at SOURCELENS=40
     let file = build_ndpi_with_jpeg_strips(&[(1024, 768, 40.0, 0)]);
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -110,24 +75,15 @@ fn interpret_single_level() {
     assert!((series.levels[0].downsample - 1.0).abs() < 0.001);
     assert_eq!(series.axes.z, 1);
 
-    // Verify tile source exists
-    let key = TileSourceKey {
-        scene: 0usize,
-        series: 0usize,
-        level: 0u32,
-        z: 0,
-        c: 0,
-        t: 0,
-    };
+    let key = TileSourceKey::plane0(0);
     assert!(layout.tile_sources.contains_key(&key));
 }
 
 #[test]
 fn interpret_multi_level_sorted() {
-    // Two pyramid levels -- interpreter should sort largest first
     let file = build_ndpi_with_jpeg_strips(&[
-        (512, 384, 20.0, 0),   // smaller (level 1)
-        (2048, 1536, 40.0, 0), // larger (level 0)
+        (512, 384, 20.0, 0), // Level 2 after the missing 2x level is synthesized.
+        (2048, 1536, 40.0, 0),
     ]);
 
     let container = TiffContainer::open(file.path()).unwrap();
@@ -137,7 +93,6 @@ fn interpret_multi_level_sorted() {
     let series = &layout.dataset.scenes[0].series[0];
     assert_eq!(series.levels.len(), 10);
 
-    // Level 0 should be the larger image
     assert_eq!(series.levels[0].dimensions, (2048, 1536));
     assert!((series.levels[0].downsample - 1.0).abs() < 0.001);
 
@@ -149,7 +104,6 @@ fn interpret_multi_level_sorted() {
 
 #[test]
 fn interpret_z_stack() {
-    // Two IFDs at same SOURCELENS but different FOCAL_PLANEs
     let file = build_ndpi_with_jpeg_strips(&[
         (1024, 768, 40.0, 0), // z=0
         (1024, 768, 40.0, 1), // z=1
@@ -160,19 +114,10 @@ fn interpret_z_stack() {
     let layout = interpreter.interpret(&container).unwrap();
 
     let series = &layout.dataset.scenes[0].series[0];
-    // Same SOURCELENS -> complete synthetic power-of-two pyramid, z=2
     assert_eq!(series.levels.len(), 9);
     assert_eq!(series.axes.z, 2);
 
-    // Both z planes should have tile sources
-    let key_z0 = TileSourceKey {
-        scene: 0usize,
-        series: 0usize,
-        level: 0u32,
-        z: 0,
-        c: 0,
-        t: 0,
-    };
+    let key_z0 = TileSourceKey::plane0(0);
     let key_z1 = TileSourceKey {
         scene: 0usize,
         series: 0usize,
@@ -186,8 +131,45 @@ fn interpret_z_stack() {
 }
 
 #[test]
+fn interpret_sizes_restart_tiles_for_the_level_and_each_plane() {
+    let file = build_ndpi_with_dri_planes(&[0.0, 1.0], &[]);
+    let container = TiffContainer::open(file.path()).unwrap();
+    let layout = NdpiInterpreter.interpret(&container).unwrap();
+
+    // Ten 16x16 MCUs per restart interval.
+    let series = &layout.dataset.scenes[0].series[0];
+    assert_eq!(series.axes.z, 2);
+    assert!(matches!(
+        series.levels[0].tile_layout,
+        TileLayout::WholeLevel {
+            width: 256,
+            height: 128,
+            virtual_tile_width: 160,
+            virtual_tile_height: 16,
+        }
+    ));
+    for (z, plane_ifd) in container.top_ifds().iter().enumerate() {
+        let key = TileSourceKey {
+            z: z as u32,
+            ..TileSourceKey::plane0(0)
+        };
+        let TileSource::NdpiJpeg {
+            ifd_id,
+            tiles_across,
+            tiles_down,
+            restart_interval,
+            ..
+        } = &layout.tile_sources[&key]
+        else {
+            panic!("plane {z} has restart markers");
+        };
+        assert_eq!(ifd_id, plane_ifd);
+        assert_eq!((*tiles_across, *tiles_down, *restart_interval), (2, 8, 10));
+    }
+}
+
+#[test]
 fn interpret_macro_associated_image() {
-    // One pyramid + one macro
     let file = build_ndpi_with_jpeg_strips(&[
         (2048, 1536, 40.0, 0), // pyramid
         (800, 600, -1.0, 0),   // macro
@@ -197,15 +179,12 @@ fn interpret_macro_associated_image() {
     let interpreter = NdpiInterpreter;
     let layout = interpreter.interpret(&container).unwrap();
 
-    // Should have macro in associated images
     assert!(layout.dataset.associated_images.contains_key("macro"));
     let macro_img = &layout.dataset.associated_images["macro"];
     assert_eq!(macro_img.dimensions, (800, 600));
 
-    // Should have macro in associated sources
     assert!(layout.associated_sources.contains_key("macro"));
 
-    // Pyramid should still work
     assert_eq!(layout.dataset.scenes[0].series[0].levels.len(), 10);
 }
 
@@ -214,8 +193,8 @@ fn interpret_preserves_jpeg_tables_for_macro_image() {
     let jpeg_tables = [0xFF, 0xD8, 0xFF, 0xD9];
     let file = build_ndpi_with_strips(
         &[
-            (2048, 1536, 40.0, 0, 7), // pyramid
-            (800, 600, -1.0, 0, 7),   // JPEG macro
+            (2048, 1536, 40.0, 0, Some(7)), // pyramid
+            (800, 600, -1.0, 0, Some(7)),   // JPEG macro
         ],
         Some(jpeg_tables),
     );
@@ -237,11 +216,34 @@ fn interpret_preserves_jpeg_tables_for_macro_image() {
 }
 
 #[test]
+fn interpret_skips_macro_with_missing_or_unequal_strip_arrays() {
+    let two_short_offsets = (tags::STRIP_OFFSETS, 3, 2, [100, 0, 200, 0]);
+    for strips in [
+        vec![long_tag(tags::STRIP_OFFSETS, 100)],
+        vec![long_tag(tags::STRIP_BYTE_COUNTS, 500)],
+        vec![two_short_offsets, long_tag(tags::STRIP_BYTE_COUNTS, 500)],
+    ] {
+        let mut macro_ifd = vec![
+            long_tag(tags::IMAGE_WIDTH, 800),
+            long_tag(tags::IMAGE_LENGTH, 600),
+            float_tag(tags::NDPI_SOURCELENS, -1.0),
+        ];
+        macro_ifd.extend(strips);
+        let file = build_ndpi_with_dri_planes(&[0.0], &[macro_ifd]);
+
+        let container = TiffContainer::open(file.path()).unwrap();
+        let layout = NdpiInterpreter.interpret(&container).unwrap();
+        assert!(layout.dataset.associated_images.is_empty());
+        assert!(layout.associated_sources.is_empty());
+    }
+}
+
+#[test]
 fn negative_two_sourcelens_is_not_exposed_as_public_thumbnail() {
     let file = build_ndpi_with_strips(
         &[
-            (2048, 1536, 40.0, 0, 7), // pyramid
-            (196, 572, -2.0, 0, 1),   // thumbnail
+            (2048, 1536, 40.0, 0, Some(7)), // pyramid
+            (196, 572, -2.0, 0, Some(1)),   // thumbnail
         ],
         None,
     );
@@ -264,32 +266,20 @@ fn interpret_properties_parsed() {
     let interpreter = NdpiInterpreter;
     let layout = interpreter.interpret(&container).unwrap();
 
-    // Vendor should always be set
     assert_eq!(layout.dataset.properties.vendor(), Some("hamamatsu"));
 }
 
 #[test]
 fn interpret_mcu_geometry_determines_tile_source() {
-    // The tiny test JPEG won't have a DRI marker, so it should
-    // produce NdpiFullDecode (restart_interval == 0)
+    // The fixture JPEG has no DRI marker, so its level needs a full decode.
     let file = build_ndpi_with_jpeg_strips(&[(1024, 768, 40.0, 0)]);
 
     let container = TiffContainer::open(file.path()).unwrap();
     let interpreter = NdpiInterpreter;
     let layout = interpreter.interpret(&container).unwrap();
 
-    let key = TileSourceKey {
-        scene: 0usize,
-        series: 0usize,
-        level: 0u32,
-        z: 0,
-        c: 0,
-        t: 0,
-    };
-    let source = layout.tile_sources.get(&key).unwrap();
-    // Our synthetic JPEG has no DRI -> NdpiFullDecode
-    match source {
-        TileSource::NdpiFullDecode { .. } => {} // expected
+    match &layout.tile_sources[&TileSourceKey::plane0(0)] {
+        TileSource::NdpiFullDecode { .. } => {}
         other => panic!("expected NdpiFullDecode, got: {:?}", other),
     }
 }
@@ -314,18 +304,7 @@ fn interpret_adds_synthetic_power_of_two_levels_between_sparse_physical_ifds() {
         "synthetic source tiles must remain bounded independently of level size"
     );
 
-    match layout
-        .tile_sources
-        .get(&TileSourceKey {
-            scene: 0usize,
-            series: 0usize,
-            level: 1u32,
-            z: 0,
-            c: 0,
-            t: 0,
-        })
-        .unwrap()
-    {
+    match &layout.tile_sources[&TileSourceKey::plane0(1)] {
         TileSource::SyntheticDownsample { base_level, factor } => {
             assert_eq!(*base_level, 0);
             assert_eq!(*factor, 2);
@@ -333,34 +312,12 @@ fn interpret_adds_synthetic_power_of_two_levels_between_sparse_physical_ifds() {
         other => panic!("expected SyntheticDownsample, got: {:?}", other),
     }
 
-    match layout
-        .tile_sources
-        .get(&TileSourceKey {
-            scene: 0usize,
-            series: 0usize,
-            level: 2u32,
-            z: 0,
-            c: 0,
-            t: 0,
-        })
-        .unwrap()
-    {
+    match &layout.tile_sources[&TileSourceKey::plane0(2)] {
         TileSource::NdpiFullDecode { .. } => {}
         other => panic!("expected physical NDPI level, got: {:?}", other),
     }
 
-    match layout
-        .tile_sources
-        .get(&TileSourceKey {
-            scene: 0usize,
-            series: 0usize,
-            level: 3,
-            z: 0,
-            c: 0,
-            t: 0,
-        })
-        .unwrap()
-    {
+    match &layout.tile_sources[&TileSourceKey::plane0(3)] {
         TileSource::SyntheticDownsample { base_level, factor } => {
             assert_eq!(*base_level, 2);
             assert_eq!(*factor, 2);
@@ -377,18 +334,7 @@ fn interpret_points_consecutive_synthetic_levels_at_nearest_physical_base() {
     let interpreter = NdpiInterpreter;
     let layout = interpreter.interpret(&container).unwrap();
 
-    match layout
-        .tile_sources
-        .get(&TileSourceKey {
-            scene: 0usize,
-            series: 0usize,
-            level: 2u32,
-            z: 0,
-            c: 0,
-            t: 0,
-        })
-        .unwrap()
-    {
+    match &layout.tile_sources[&TileSourceKey::plane0(2)] {
         TileSource::SyntheticDownsample { base_level, factor } => {
             assert_eq!(*base_level, 0);
             assert_eq!(*factor, 4);
@@ -396,18 +342,7 @@ fn interpret_points_consecutive_synthetic_levels_at_nearest_physical_base() {
         other => panic!("expected SyntheticDownsample, got: {:?}", other),
     }
 
-    match layout
-        .tile_sources
-        .get(&TileSourceKey {
-            scene: 0usize,
-            series: 0usize,
-            level: 3,
-            z: 0,
-            c: 0,
-            t: 0,
-        })
-        .unwrap()
-    {
+    match &layout.tile_sources[&TileSourceKey::plane0(3)] {
         TileSource::NdpiFullDecode { .. } => {}
         other => panic!("expected physical NDPI level, got: {:?}", other),
     }

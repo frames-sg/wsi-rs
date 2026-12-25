@@ -1,6 +1,5 @@
 use super::model::VmsJpeg;
 use super::{jpeg::read_vms_jpeg_header, *};
-use crate::core::limits::MAX_COMPRESSED_INPUT_BYTES;
 use j2k_jpeg::JpegView as J2kJpegView;
 
 impl VmsJpeg {
@@ -18,7 +17,7 @@ impl VmsJpeg {
             path,
             row_starts,
             &mut private_cache_budget,
-            MAX_COMPRESSED_INPUT_BYTES,
+            &OpenBudget::new(crate::SlideLimits::default()),
         )
     }
 }

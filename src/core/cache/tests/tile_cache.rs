@@ -87,10 +87,6 @@ fn private_cache_budget_is_byte_weighted_and_bounds_aggregate_capacity() {
         .map(|_| PrivateCache::<u32, u32>::new(budget.allocate_share()))
         .collect::<Vec<_>>();
 
-    assert!(
-        caches.iter().map(PrivateCache::capacity_bytes).sum::<u64>()
-            <= config.private_cache_budget_bytes()
-    );
     assert_eq!(
         caches.iter().map(PrivateCache::capacity_bytes).sum::<u64>(),
         config.private_cache_budget_bytes()
@@ -264,12 +260,6 @@ fn stats_count_hits_misses_puts_evictions_and_oversize_rejections() {
 fn cache_configuration_defaults_and_poison_recovery_cover_every_public_operation() {
     let config = CacheConfig::default().with_display_tile_bytes(321);
     assert_eq!(config.display_tile_budget(), 321);
-    assert_eq!(
-        TileCache::shared_default_with_hint(123)
-            .stats()
-            .capacity_bytes,
-        123
-    );
     assert_eq!(
         TileCache::default().stats().capacity_bytes,
         DEFAULT_TILE_CACHE_SIZE

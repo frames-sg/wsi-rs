@@ -162,7 +162,6 @@ fn progressive_tile_only_requires_first_scan_huffman_tables() {
     assert_eq!(decoded(&frame), decoded(&source));
 }
 
-/// The stored bytes of the `marker` segments of `stream`, in order.
 fn segments_of(stream: &[u8], marker: u8) -> Vec<u8> {
     jpeg_segments_through_first_scan(stream)
         .into_iter()
@@ -174,14 +173,11 @@ fn segments_of(stream: &[u8], marker: u8) -> Vec<u8> {
 #[test]
 fn only_the_kinds_of_shared_tables_a_tile_lacks_are_merged() {
     let source = jpeg(false);
-    // Shared tables of both kinds, as TIFF writers store them.
     let (_, tables) = abbreviated(&source, |_, _| true);
     let (dqt, dht) = (segments_of(&tables, 0xDB), segments_of(&tables, 0xC4));
     assert!(!dqt.is_empty() && !dht.is_empty());
 
     for (missing, shared) in [(0xDB, &dqt), (0xC4, &dht)] {
-        // The tile defines the other kind itself: only `missing` is merged,
-        // right after SOI, and the tile's own bytes follow unchanged.
         let (tile, _) = abbreviated(&source, |marker, _| marker == missing);
         let mut expected = tile[..2].to_vec();
         expected.extend_from_slice(shared);
@@ -192,7 +188,6 @@ fn only_the_kinds_of_shared_tables_a_tile_lacks_are_merged() {
         }
     }
 
-    // Segments of other kinds in the shared stream are never merged.
     let mut with_comment = tables[..2].to_vec();
     with_comment.extend_from_slice(&[0xFF, 0xFE, 0, 4, b'h', b'i']);
     with_comment.extend_from_slice(&tables[2..]);
@@ -209,7 +204,6 @@ fn only_the_kinds_of_shared_tables_a_tile_lacks_are_merged() {
 fn shared_tables_that_do_not_complete_the_tile_are_an_error() {
     let source = jpeg(false);
     let (tile, tables) = abbreviated(&source, |_, _| true);
-    // Quantization tables only: the tile's Huffman tables stay undefined.
     let mut dqt_only = tables[..2].to_vec();
     dqt_only.extend_from_slice(&segments_of(&tables, 0xDB));
     dqt_only.extend_from_slice(&[0xFF, 0xD9]);
@@ -226,9 +220,8 @@ fn shared_tables_that_do_not_complete_the_tile_are_an_error() {
             "{result:?}"
         );
     }
-    // A stream that is not a JPEG table stream offers nothing.
     assert!(merge_missing_jpeg_tables(tile.clone(), Some(&[0, 1, 2, 3])).is_err());
-    // Tiles must be SOI/EOI-delimited before anything is merged.
+    // Missing SOI, then missing EOI.
     for bad in [&tile[2..], &tile[..tile.len() - 2]] {
         assert!(matches!(
             merge_missing_jpeg_tables(bad.to_vec(), Some(&tables)),
@@ -260,7 +253,6 @@ fn tile_j2k_cannot_assemble_is_unsupported_not_handed_on() {
         );
     }
 
-    // Shared tables with a malformed definition fail the same way.
     let (tile, tables) = abbreviated(&jpeg(false), |_, _| true);
     let mut malformed = tables.clone();
     let dht = malformed
@@ -275,7 +267,6 @@ fn tile_j2k_cannot_assemble_is_unsupported_not_handed_on() {
     );
 }
 
-/// Zero the size of the first SOF0 of `jpeg`.
 fn with_zero_sof_size(jpeg: &[u8]) -> Vec<u8> {
     let sof = jpeg_segments_through_first_scan(jpeg)
         .into_iter()
@@ -291,7 +282,6 @@ fn with_zero_sof_size(jpeg: &[u8]) -> Vec<u8> {
 fn complete_tile_stating_a_zero_size_is_returned_as_stored() {
     let zero = with_zero_sof_size(&jpeg(false));
     assert_eq!(merge_missing_jpeg_tables(zero.clone(), None).unwrap(), zero);
-    // Raw passthrough of a baseline frame still needs its size.
     assert!(matches!(
         standalone_jpeg_frame_owned(zero, None),
         Err(WsiError::Unsupported { reason }) if reason.contains("nonzero SOF dimensions")
@@ -330,12 +320,10 @@ fn bytes_outside_marker_segments_are_skipped_as_libjpeg_skips_them() {
     );
     assert!(jpeg_header_reaches_scan(&stray));
     assert!(!jpeg_header_reaches_scan(&stray[..sof]));
-    // A complete tile is handed on exactly as stored.
     for frame in rebuilt_frames(&stray, None) {
         assert_eq!(frame, stray);
     }
 
-    // An abbreviated one gets its tables; the stray bytes are not kept.
     let (tile, tables) = abbreviated(&source, |_, _| true);
     let mut stray_tile = tile.clone();
     stray_tile.insert(2, 0x00);
@@ -345,7 +333,6 @@ fn bytes_outside_marker_segments_are_skipped_as_libjpeg_skips_them() {
         merge_missing_jpeg_tables(tile, Some(&tables)).unwrap()
     );
 
-    // Stray bytes are skipped a bounded number of times.
     let mut riddled = source.clone();
     for _ in 0..17 {
         riddled.splice(2..2, [0xFF, 0xFE, 0, 2, 0x00]);
@@ -369,7 +356,6 @@ fn baseline_frame_is_the_last_sof0_and_other_processes_are_refused() {
 
     let last = parse_baseline_jpeg_frame_info(&double_sof).unwrap();
     assert_eq!((last.width, last.height), (16, 16));
-    // The frame handed on whole is the first one of any coding process.
     let first = parse_jpeg_frame_info(&double_sof).unwrap();
     assert_eq!((first.width, first.height), (48, 32));
 
@@ -392,9 +378,7 @@ fn baseline_frame_is_the_last_sof0_and_other_processes_are_refused() {
 }
 
 #[test]
-fn frame_sizes_past_the_decoder_limit_are_still_described_for_passthrough() {
-    // JPEG allows 65535 pixels a side; j2k-jpeg decodes up to 65500. Raw
-    // passthrough hands such a frame on, so it must still be described.
+fn frame_sizes_up_to_the_jpeg_limit_are_described_for_passthrough() {
     let mut wide = jpeg(false);
     let sof = jpeg_segments_through_first_scan(&wide)
         .into_iter()
@@ -402,7 +386,10 @@ fn frame_sizes_past_the_decoder_limit_are_still_described_for_passthrough() {
         .unwrap()
         .start;
     wide[sof + 7..sof + 9].copy_from_slice(&65_535u16.to_be_bytes());
-    assert!(j2k_jpeg::Decoder::inspect(&wide).is_err());
+    assert_eq!(
+        j2k_jpeg::Decoder::inspect(&wide).unwrap().dimensions,
+        (65_535, 16)
+    );
     let frame = parse_baseline_jpeg_frame_info(&wide).unwrap();
     assert_eq!((frame.width, frame.height), (65_535, 16));
 
@@ -423,7 +410,6 @@ fn frame_sizes_past_the_decoder_limit_are_still_described_for_passthrough() {
     assert!(parse_baseline_jpeg_frame_info(&truncated).is_err());
 }
 
-/// A header through SOS with a DRI of `interval` MCUs in front of the scan.
 fn header_with_restart_interval(interval: u16) -> Vec<u8> {
     let source = jpeg(false);
     let sos = jpeg_segments_through_first_scan(&source).pop().unwrap();
@@ -437,7 +423,7 @@ fn header_with_restart_interval(interval: u16) -> Vec<u8> {
 #[test]
 fn restart_interval_is_zeroed_in_the_header_only() {
     let mut header = header_with_restart_interval(8);
-    // An APP payload that holds DRI-like bytes must not be touched.
+    // DRI-like bytes inside an APP payload.
     let decoy = [0xFF, 0xE1, 0, 8, 0xFF, 0xDD, 0, 4, 0, 9];
     header.splice(2..2, decoy);
     let dri = header
@@ -465,8 +451,7 @@ fn restart_interval_is_zeroed_in_the_header_only() {
         None
     );
 
-    // Headers without a restart interval, or with entropy-coded bytes that
-    // look like one after the scan header, are left alone.
+    // DRI-like bytes after the scan header are left alone.
     let mut plain = jpeg(false);
     plain.splice(plain.len() - 2..plain.len() - 2, [0xFF, 0xDD, 0, 4, 0, 7]);
     let before = plain.clone();
@@ -543,7 +528,6 @@ fn color_hint_reads_the_first_adobe_or_frame_segment() {
         );
         assert_eq!(jpeg_segment_color_hint(&adobe), expected);
     }
-    // Shared tables carry no frame, an empty or truncated stream no hint.
     let (_, tables) = abbreviated(&source, |_, _| true);
     for stream in [tables.as_slice(), &[], &source[..3], &[0, 1, 2, 3]] {
         assert_eq!(

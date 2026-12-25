@@ -1,7 +1,7 @@
 use super::super::TileSource;
 use super::metadata::{DimensionOrder, PlaneShape};
 use super::*;
-use crate::core::registry::{DatasetReader, FormatProbe};
+use crate::core::registry::{ConfiguredDatasetReader, FormatProbe};
 use crate::core::types::*;
 use crate::formats::tiff_family::layout::generic::GenericTiffInterpreter;
 use crate::formats::tiff_family::test_support::{build_tiff_tree, SyntheticIfd, SyntheticTag};
@@ -9,8 +9,7 @@ use crate::formats::tiff_family::TiffFamilyBackend;
 
 const OME_NS: &str = "http://www.openmicroscopy.org/Schemas/OME/2016-06";
 
-/// Uncompressed tiled plane whose every sample equals `fill` (truncated to
-/// 8 bits for 8-bit planes).
+/// Uncompressed tiled plane filled with the low `bits` of `fill`.
 fn plane(
     width: u32,
     height: u32,
@@ -54,8 +53,7 @@ fn ome(images: &str) -> String {
     )
 }
 
-/// The palom/tifffile brightfield layout: one interleaved RGB plane whose
-/// pyramid is in SubIFDs.
+/// Interleaved RGB with a SubIFD pyramid, as palom and tifffile write it.
 fn brightfield_xml(physical_size: &str) -> String {
     ome(&format!(
         r#"<Image ID="Image:0" Name="Image0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="64" SizeY="48" SizeC="3" SizeZ="1" SizeT="1" Interleaved="true" {physical_size}><Channel ID="Channel:0:0" SamplesPerPixel="3"/><TiffData IFD="0" PlaneCount="1"/></Pixels></Image>"#
@@ -268,8 +266,6 @@ fn unmapped_plane_is_rejected() {
 
 #[test]
 fn tiff_data_first_coordinates_and_dimension_order_route_planes() {
-    // XYZCT with 2 Z and 2 C: linear plane = z + 2c. IFDs are listed out of
-    // order and each TiffData names its plane explicitly.
     let xml = ome(
         r#"<Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="16" SizeY="16" SizeC="2" SizeZ="2" SizeT="1"><Channel SamplesPerPixel="1"/><Channel SamplesPerPixel="1"/><TiffData IFD="0" FirstZ="1" FirstC="1"/><TiffData IFD="1" FirstZ="0" FirstC="0"/><TiffData IFD="2" FirstZ="0" FirstC="1"/><TiffData IFD="3" FirstZ="1" FirstC="0"/></Pixels></Image>"#,
     );
@@ -305,8 +301,7 @@ fn tiff_data_first_coordinates_and_dimension_order_route_planes() {
     }
 }
 
-/// A one-tile grayscale z-stack whose planes z=0 and z=1 are filled with 17
-/// and 93.
+/// Planes z=0 and z=1 hold 17 and 93.
 fn z_stack_file() -> tempfile::NamedTempFile {
     let xml = ome(
         r#"<Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="16" SizeY="16" SizeC="1" SizeZ="2" SizeT="1"><Channel SamplesPerPixel="1"/><TiffData IFD="0" PlaneCount="2"/></Pixels></Image>"#,
@@ -323,8 +318,6 @@ fn z_stack_file() -> tempfile::NamedTempFile {
     build_tiff_tree(&ifds)
 }
 
-/// The first sample of the only tile of each plane of a [`z_stack_file`]
-/// cache.
 fn z_stack_cache_pixels(cache: &std::path::Path) -> Vec<u8> {
     let cached = crate::Slide::open(cache).unwrap();
     (0..2)
@@ -360,8 +353,7 @@ fn partial_svcache_merges_tiles_of_different_ome_planes() {
             .with_plane(PlaneSelection::new(z, 0, 0))
     };
 
-    // The deeper plane first, so the cache merged into holds a tile outside
-    // plane 0.
+    // Write z=1 first so the merge target holds a tile outside plane 0.
     assert_eq!(
         crate::build_svcache_tiles(source.path(), &cache, &[tile(1)]).unwrap(),
         1
@@ -382,7 +374,6 @@ fn plane_shape_follows_dimension_order() {
         t: 4,
         order: DimensionOrder::parse("XYCTZ").unwrap(),
     };
-    // C fastest, then T, then Z.
     assert_eq!(shape.index(0, 1, 0), Some(1));
     assert_eq!(shape.index(0, 0, 1), Some(2));
     assert_eq!(shape.index(1, 0, 0), Some(8));
@@ -465,7 +456,12 @@ fn stripped_associated_image_keeps_its_strip_tables() {
                 SyntheticTag::long_array(tags::STRIP_BYTE_COUNTS, &[1, 2]),
             ],
         ),
-        stripped(32, 16, Vec::new()),
+        // Tables on an uncompressed image are not kept.
+        stripped(
+            32,
+            16,
+            vec![SyntheticTag::bytes(tags::JPEG_TABLES, tables.clone())],
+        ),
     ]);
     let container = TiffContainer::open(file.path()).unwrap();
     let layout = OmeTiffInterpreter.interpret(&container).unwrap();
@@ -606,6 +602,58 @@ fn unsupported_variants_fail_with_specific_errors() {
         assert!(
             error.contains(expected),
             "expected '{expected}' in: {error}"
+        );
+    }
+}
+
+/// Replaces the BitsPerSample that `plane` writes third, or drops it for `None`.
+fn with_bits(mut plane_tags: Vec<SyntheticTag>, bits: Option<&[u32]>) -> Vec<SyntheticTag> {
+    let replacement = bits.map(|bits| SyntheticTag::long_array(tags::BITS_PER_SAMPLE, bits));
+    plane_tags.splice(2..3, replacement);
+    plane_tags
+}
+
+#[test]
+fn rgb_planes_with_per_sample_bits_decode_as_the_reported_type() {
+    let xml = ome(
+        r#"<Image ID="Image:0"><Pixels DimensionOrder="XYCZT" Type="uint16" SizeX="16" SizeY="16" SizeC="3" SizeZ="1" SizeT="1"><Channel SamplesPerPixel="3"/><TiffData IFD="0" PlaneCount="1"/></Pixels></Image>"#,
+    );
+    let file = build_tiff_tree(&[SyntheticIfd {
+        tags: with_description(
+            with_bits(plane(16, 16, 16, 3, 16, 1000), Some(&[16, 16, 16])),
+            &xml,
+        ),
+        sub_ifds: Vec::new(),
+    }]);
+
+    let reader = TiffFamilyBackend::new().open(file.path()).unwrap();
+    assert_eq!(
+        reader.dataset().scenes[0].series[0].sample_type,
+        SampleType::Uint16
+    );
+    let tile = reader
+        .read_tile_cpu(&tile_request(0, PlaneSelection::default()))
+        .unwrap();
+    assert_eq!(
+        tile.data.as_u16(),
+        Some([1000u16; 16 * 16 * 3].as_slice()),
+        "RGB16 samples must not be read as bytes"
+    );
+}
+
+#[test]
+fn planes_with_missing_or_mixed_bits_do_not_match_ome_xml() {
+    for bits in [None, Some([8, 16, 8].as_slice())] {
+        let error = interpret_error(&build_tiff_tree(&[SyntheticIfd {
+            tags: with_description(
+                with_bits(plane(64, 48, 16, 3, 8, 0), bits),
+                &brightfield_xml(""),
+            ),
+            sub_ifds: Vec::new(),
+        }]));
+        assert!(
+            error.contains("mixed or unknown bits"),
+            "{bits:?}: unexpected error: {error}"
         );
     }
 }

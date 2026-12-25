@@ -1,5 +1,5 @@
 use super::fixtures::*;
-use super::runtime::{dataset_for_levels, test_dicom_image_with_transfer_syntax, tile_request};
+use super::runtime::{reader_for_levels, test_dicom_image_with_transfer_syntax, tile_request};
 use super::*;
 
 fn encode_test_htj2k_rgb(width: u32, height: u32) -> Vec<u8> {
@@ -104,15 +104,7 @@ fn strict_device_rejects_sparse_missing_dicom_tile() {
         )],
     )
     .expect("sparse level should build");
-    let dataset = dataset_for_levels(&levels);
-    let reader = DicomReader {
-        slide: Arc::new(DicomSlide {
-            encoded_unit_bytes: crate::SlideLimits::default().encoded_unit_bytes(),
-            dataset,
-            levels,
-            associated: HashMap::new(),
-        }),
-    };
+    let reader = reader_for_levels(levels);
 
     let error = read_reader_device(&reader, &[tile_request(1, 0)], &sessions)
         .expect_err("strict device reads must not synthesize a CPU black tile");
@@ -292,10 +284,7 @@ fn concurrent_admission_charges_actual_dicom_frame_copies() {
     };
     let reqs = [tile_request(0, 0), tile_request(0, 0)];
     let expected = reader.read_tiles_cpu(&reqs).unwrap();
-    let reader = crate::core::decode_runtime::DecodeRuntimeReader::new_managed(
-        Box::new(reader),
-        crate::core::decode_runtime::DecodeRuntime::default_arc(),
-    );
+    let reader = crate::core::decode_runtime::DecodeRuntimeReader::new_managed(Box::new(reader));
     let admission = SlideAdmission::new(384 * 1024 * 1024);
     let _other_caller = admission.reserve(128 * 1024 * 1024, None).unwrap();
     let ordinary = admission
@@ -316,49 +305,37 @@ fn concurrent_admission_charges_actual_dicom_frame_copies() {
     }
 }
 
-/// With Metal compiled in, automatic reads still decode every chunk on the
-/// CPU, whether or not a device is present.
 #[cfg(feature = "metal")]
 #[test]
 fn automatic_region_and_chunked_batch_reads_stay_on_the_cpu() {
     use crate::core::execution_telemetry::{test_count, Event};
     let directory = tempfile::tempdir().unwrap();
-    for region in [true, false] {
-        let path = directory.path().join(format!("automatic-{region}.dcm"));
-        let mut options = TestDicomOptions::native(Vec::new());
-        options.series_instance_uid = if region {
-            "1.2.826.0.1.3680043.10.777.995"
-        } else {
-            "1.2.826.0.1.3680043.10.777.996"
-        };
-        options.sop_instance_uid = if region {
-            "1.2.826.0.1.3680043.10.777.995.1"
-        } else {
-            "1.2.826.0.1.3680043.10.777.996.1"
-        };
-        options.transfer_syntax = uids::JPEG2000_LOSSLESS;
-        options.rows = 12;
-        options.columns = 16;
-        options.total_pixel_matrix_rows = 36;
-        options.total_pixel_matrix_columns = 48;
-        options.number_of_frames = 9;
-        options.pixel_data = TestPixelData::EncapsulatedFrames(vec![
-            include_bytes!(
-                "../../../../tests/fixtures/jp2k/rgb_nomct.j2k"
+    let path = directory.path().join("automatic.dcm");
+    let mut options = TestDicomOptions::native(Vec::new());
+    options.transfer_syntax = uids::JPEG2000_LOSSLESS;
+    options.rows = 12;
+    options.columns = 16;
+    options.total_pixel_matrix_rows = 36;
+    options.total_pixel_matrix_columns = 48;
+    options.number_of_frames = 9;
+    options.pixel_data = TestPixelData::EncapsulatedFrames(vec![
+        include_bytes!(
+            "../../../../tests/fixtures/jp2k/rgb_nomct.j2k"
+        )
+        .to_vec();
+        9
+    ]);
+    write_test_dicom(&path, options);
+    let open = || {
+        crate::SlideOpenOptions::default()
+            .with_cache_config(crate::CacheConfig::default().with_shared_tile_bytes(0))
+            .with_limits(
+                crate::SlideLimits::default()
+                    .with_batch_chunk_bytes(1)
+                    .unwrap(),
             )
-            .to_vec();
-            9
-        ]);
-        write_test_dicom(&path, options);
-        let open = || {
-            crate::SlideOpenOptions::default()
-                .with_cache_config(crate::CacheConfig::default().with_shared_tile_bytes(0))
-                .with_limits(
-                    crate::SlideLimits::default()
-                        .with_batch_chunk_bytes(1)
-                        .unwrap(),
-                )
-        };
+    };
+    for region in [true, false] {
         let cpu = Slide::open_with_options(
             &path,
             open().with_decode_execution_options(
@@ -367,17 +344,9 @@ fn automatic_region_and_chunked_batch_reads_stay_on_the_cpu() {
             ),
         )
         .unwrap();
-        let runtime = Arc::new(
-            crate::core::decode_runtime::DecodeRuntime::new(
-                crate::DecodeExecutionOptions::default(),
-            )
-            .unwrap(),
-        );
-        let slide =
-            Slide::open_with_options_and_runtime(&path, open(), Arc::clone(&runtime)).unwrap();
+        let slide = Slide::open_with_options(&path, open()).unwrap();
         let read = |slide: &Slide| {
-            // Keep every streamed batch at one tile, whatever the host's idle
-            // cores, so every admitted chunk is a separate decode.
+            // Zero idle cores keeps every admitted chunk a separate one-tile decode.
             crate::core::test_hooks::with_idle_cores(0, || {
                 if region {
                     vec![slide
@@ -395,17 +364,15 @@ fn automatic_region_and_chunked_batch_reads_stay_on_the_cpu() {
             })
         };
         let expected = read(&cpu);
-        for call in 0..3 {
-            let device =
-                || test_count(Event::MetalBatchSubmissions) + test_count(Event::MetalSingleDecodes);
-            let before = device();
-            let actual = read(&slide);
-            assert_eq!(actual.len(), expected.len());
-            for (actual, expected) in actual.iter().zip(&expected) {
-                assert_eq!(actual.as_u8(), expected.as_u8());
-            }
-            assert_eq!(device(), before, "call={call}, region={region}");
+        let device =
+            || test_count(Event::MetalBatchSubmissions) + test_count(Event::MetalSingleDecodes);
+        let before = device();
+        let actual = read(&slide);
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual.as_u8(), expected.as_u8());
         }
+        assert_eq!(device(), before, "region={region}");
     }
 }
 

@@ -1,6 +1,7 @@
 use super::fixtures::*;
-use crate::core::registry::{DatasetReader, FormatProbe, ProbeConfidence, SlideReader};
-use crate::core::types::{RegionRequest, TileRequest, TileViewRequest};
+use crate::core::hash::Quickhash1;
+use crate::core::registry::{ConfiguredDatasetReader, FormatProbe, ProbeConfidence, SlideReader};
+use crate::core::types::{PlaneSelection, RegionRequest, TileRequest, TileViewRequest};
 use crate::formats::zeiss::slide::{ZeissReader, ZeissSlide};
 use crate::formats::zeiss::{ZeissBackend, FILE_MAGIC};
 use crate::WsiError;
@@ -66,13 +67,13 @@ fn generated_czi_opens_with_metadata_levels_and_regions() {
     );
     assert_eq!(dataset.associated_images["label"].dimensions, (2, 1));
     assert_eq!(dataset.associated_images["macro"].dimensions, (1, 1));
+    // The fixture stores bytes 0..=31 as its two header GUIDs, hashed in file order.
+    let mut quickhash = Quickhash1::new();
+    quickhash.update(&std::array::from_fn::<u8, 32, _>(|index| index as u8));
+    quickhash.hash_string(&metadata_xml(4, 2));
     assert_eq!(
-        dataset
-            .properties
-            .get("openslide.quickhash-1")
-            .expect("quickhash property")
-            .len(),
-        64
+        dataset.properties.get("openslide.quickhash-1"),
+        quickhash.finish().as_deref()
     );
 }
 
@@ -100,14 +101,6 @@ fn generated_czi_reads_tiles_batches_levels_and_cache_hits() {
     assert_eq!(
         reduced.data.as_u8(),
         Some([28, 29, 30, 31, 32, 33].as_slice())
-    );
-    assert_eq!(
-        slide
-            .scene_level_image(0, 1)
-            .expect("reuse composed level")
-            .data
-            .as_u8(),
-        reduced.data.as_u8()
     );
 
     let reader = ZeissBackend
@@ -160,15 +153,6 @@ fn generated_czi_reads_tiles_batches_levels_and_cache_hits() {
     .is_err());
     let poison_target = poisoned_slide.clone();
     assert!(std::panic::catch_unwind(AssertUnwindSafe(move || {
-        let _guard = poison_target
-            .level_cache
-            .lock()
-            .expect("unpoisoned level cache");
-        panic!("poison level cache for recovery test");
-    }))
-    .is_err());
-    let poison_target = poisoned_slide.clone();
-    assert!(std::panic::catch_unwind(AssertUnwindSafe(move || {
         let _guard = poison_target.czi.lock().expect("unpoisoned CZI reader");
         panic!("poison CZI reader for recovery test");
     }))
@@ -187,7 +171,7 @@ fn generated_czi_reads_tiles_batches_levels_and_cache_hits() {
     assert_eq!((recovered.width, recovered.height), (4, 2));
     let recovered = recovery_slide
         .scene_level_image(0, 0)
-        .expect("poisoned level cache recovers");
+        .expect("poisoned CZI reader recovers");
     assert_eq!((recovered.width, recovered.height), (4, 2));
 }
 
@@ -335,6 +319,44 @@ fn generated_czi_reports_index_bounds_and_corrupt_input_context() {
         Err(error) => error,
     };
     assert!(error.to_string().contains("magic"));
+}
+
+#[test]
+fn single_decoded_reads_reject_planes_outside_the_dataset_axes() {
+    let fixture = main_fixture();
+    let reader = ZeissReader {
+        slide: Arc::new(ZeissSlide::parse(fixture.path()).expect("parse generated CZI")),
+    };
+    let default_plane = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
+    for cached in [false, true] {
+        if cached {
+            reader
+                .read_tile_cpu(&default_plane)
+                .expect("cache the default-plane tile");
+        }
+        for (axis, plane) in [
+            ("z", PlaneSelection::new(1, 0, 0)),
+            ("c", PlaneSelection::new(0, 1, 0)),
+            ("t", PlaneSelection::new(0, 0, 1)),
+        ] {
+            let req = default_plane.clone().with_plane(plane);
+            for error in [
+                reader.read_tile_cpu(&req).expect_err("single read"),
+                reader
+                    .read_tiles_cpu(std::slice::from_ref(&req))
+                    .expect_err("one-tile batch"),
+            ] {
+                assert!(
+                    matches!(
+                        &error,
+                        WsiError::PlaneOutOfRange { axis: actual, value: 1, max: 0 }
+                            if actual == axis
+                    ),
+                    "cached={cached}: {error:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

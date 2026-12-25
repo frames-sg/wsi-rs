@@ -3,6 +3,8 @@ use std::io::Write;
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
 use tempfile::NamedTempFile;
 
+use crate::formats::tiff_family::container::tags;
+
 pub(crate) fn encode_test_jpeg(image: &image::RgbImage) -> Vec<u8> {
     let mut encoded = Vec::new();
     JpegEncoder::new(&mut encoded, 50)
@@ -16,14 +18,13 @@ pub(crate) fn encode_test_jpeg(image: &image::RgbImage) -> Vec<u8> {
     encoded
 }
 
+#[derive(Clone)]
 pub(crate) struct SyntheticTag {
     tag: u16,
     tiff_type: u16,
     count: u32,
     inline_value: [u8; 4],
     ool_data: Option<Vec<u8>>,
-    /// Payloads `build_tiff_tree` writes into the file; the tag's values are
-    /// their offsets.
     blobs: Vec<Vec<u8>>,
 }
 
@@ -62,15 +63,18 @@ impl SyntheticTag {
     }
 
     pub(crate) fn short(tag: u16, value: u16) -> Self {
-        let mut inline_value = [0; 4];
-        inline_value[..2].copy_from_slice(&value.to_le_bytes());
+        Self::short_array(tag, &[value])
+    }
+
+    pub(crate) fn short_array(tag: u16, values: &[u16]) -> Self {
+        let data = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         Self {
-            tag,
             tiff_type: 3,
-            count: 1,
-            inline_value,
-            ool_data: None,
-            blobs: Vec::new(),
+            count: values.len() as u32,
+            ..Self::bytes(tag, data)
         }
     }
 
@@ -106,21 +110,28 @@ impl SyntheticTag {
         }
     }
 
-    /// BigTIFF LONG8 value. Write it with `build_bigtiff`, whose 8-byte value
-    /// slot holds it inline.
+    /// Use with `build_bigtiff`, whose 8-byte value slot holds it inline.
     pub(crate) fn long8(tag: u16, value: u64) -> Self {
+        Self::long8_array(tag, &[value])
+    }
+
+    /// Use with `build_bigtiff`.
+    pub(crate) fn long8_array(tag: u16, values: &[u64]) -> Self {
+        let data = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         Self {
             tag,
             tiff_type: 16,
-            count: 1,
+            count: values.len() as u32,
             inline_value: [0; 4],
-            ool_data: Some(value.to_le_bytes().to_vec()),
+            ool_data: Some(data),
             blobs: Vec::new(),
         }
     }
 
-    /// LONG array holding the file offsets of `blobs`, which
-    /// `build_tiff_tree` writes into the file. Use for tile or strip offsets.
+    /// LONG file offsets of tile or strip `blobs`, which `build_bigtiff` does not support.
     pub(crate) fn blob_offsets(tag: u16, blobs: Vec<Vec<u8>>) -> Self {
         Self {
             tag,
@@ -140,14 +151,12 @@ impl SyntheticTag {
     }
 }
 
-/// A top-level IFD for `build_tiff_tree` and the SubIFDs written beneath it.
 pub(crate) struct SyntheticIfd {
     pub(crate) tags: Vec<SyntheticTag>,
     pub(crate) sub_ifds: Vec<Vec<SyntheticTag>>,
 }
 
-/// Build a little-endian classic TIFF whose top-level IFDs may carry SubIFDs
-/// (tag 330, type IFD). All IFDs come first; out-of-line values and blobs follow.
+/// Little-endian classic TIFF. All IFDs precede out-of-line values and blobs.
 pub(crate) fn build_tiff_tree(ifds: &[SyntheticIfd]) -> NamedTempFile {
     const HEADER_LEN: u32 = 8;
     let ifd_len = |tag_count: usize| 2 + 12 * tag_count as u32 + 4;
@@ -242,8 +251,7 @@ fn write_tree_ifd(
     out.extend_from_slice(&next.to_le_bytes());
 }
 
-/// Build a little-endian BigTIFF with chained top-level IFDs. Values of up to
-/// 8 bytes sit in the entry; longer ones follow all IFDs.
+/// Little-endian BigTIFF. Values longer than 8 bytes follow all IFDs.
 pub(crate) fn build_bigtiff(ifds: &[Vec<SyntheticTag>]) -> NamedTempFile {
     const HEADER_LEN: u64 = 16;
     assert!(
@@ -296,70 +304,103 @@ pub(crate) fn build_bigtiff(ifds: &[Vec<SyntheticTag>]) -> NamedTempFile {
     file
 }
 
-pub(crate) fn build_tiff(ifds: &[Vec<SyntheticTag>]) -> NamedTempFile {
-    assert!(
-        ifds.iter().flatten().all(|tag| tag.blobs.is_empty()),
-        "blob offsets need build_tiff_tree"
-    );
+/// Entries are (width, height, source_lens, focal_plane, compression_tag). Each IFD has
+/// one strip of at most 64x64 pixels, raw for compression 1 and JPEG otherwise.
+pub(crate) fn build_ndpi_with_strips(
+    entries: &[(u32, u32, f32, i32, Option<u16>)],
+    macro_jpeg_tables: Option<[u8; 4]>,
+) -> NamedTempFile {
+    let strips: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|&(w, h, _, _, compression)| {
+            let (w, h) = (w.min(64), h.min(64));
+            if compression == Some(1) {
+                vec![0u8; w as usize * h as usize * 3]
+            } else {
+                encode_test_jpeg(&image::RgbImage::new(w, h))
+            }
+        })
+        .collect();
+
+    let mut strip_offset = 8u32;
+    let mut ifds = Vec::new();
+    for (&(w, h, lens, focal, compression), strip) in entries.iter().zip(&strips) {
+        let byte_count = strip.len() as u32;
+        let mut ifd_tags: Vec<InlineTag> = vec![
+            (tags::IMAGE_WIDTH, 4, 1, w.to_le_bytes()),
+            (tags::IMAGE_LENGTH, 4, 1, h.to_le_bytes()),
+            (tags::STRIP_OFFSETS, 4, 1, strip_offset.to_le_bytes()),
+            (tags::STRIP_BYTE_COUNTS, 4, 1, byte_count.to_le_bytes()),
+            (tags::NDPI_SOURCELENS, 11, 1, lens.to_le_bytes()),
+        ];
+        if let Some(compression) = compression {
+            let [low, high] = compression.to_le_bytes();
+            ifd_tags.push((tags::COMPRESSION, 3, 1, [low, high, 0, 0]));
+        }
+        if focal != 0 {
+            let focal = (focal as f32).to_le_bytes();
+            ifd_tags.push((tags::NDPI_FOCAL_PLANE, 11, 1, focal));
+        }
+        if lens == -1.0 && compression == Some(7) {
+            if let Some(tables) = macro_jpeg_tables {
+                ifd_tags.push((tags::JPEG_TABLES, 1, tables.len() as u32, tables));
+            }
+        }
+        strip_offset += byte_count;
+        ifds.push(ifd_tags);
+    }
+    build_ndpi(&strips.concat(), ifds)
+}
+
+/// `(tag, type, count, value)` of an IFD entry whose value is inline.
+pub(crate) type InlineTag = (u16, u16, u32, [u8; 4]);
+
+/// Little-endian NDPI: `data` follows the 8-byte header, and the IFDs follow `data`.
+/// Adds the NDPI marker to the first IFD.
+pub(crate) fn build_ndpi(data: &[u8], ifds: Vec<Vec<InlineTag>>) -> NamedTempFile {
     let mut buf = Vec::new();
     buf.extend_from_slice(b"II");
     buf.extend_from_slice(&42u16.to_le_bytes());
-    let first_ifd_offset_pos = buf.len();
-    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(8 + data.len() as u32).to_le_bytes());
+    buf.extend_from_slice(data);
 
-    let mut ool_offsets = Vec::new();
-    for (ifd_idx, tags) in ifds.iter().enumerate() {
-        for (tag_idx, tag) in tags.iter().enumerate() {
-            if let Some(data) = &tag.ool_data {
-                let offset = buf.len() as u32;
-                buf.extend_from_slice(data);
-                ool_offsets.push((ifd_idx, tag_idx, offset));
-            }
+    let ifd_count = ifds.len();
+    for (index, mut ifd_tags) in ifds.into_iter().enumerate() {
+        if index == 0 {
+            ifd_tags.push((tags::NDPI_MARKER, 4, 1, 1u32.to_le_bytes()));
         }
-    }
+        ifd_tags.sort_by_key(|tag| tag.0);
 
-    let mut ifd_offsets = Vec::new();
-    let mut next_ifd_patch_positions = Vec::new();
-    for (ifd_idx, tags) in ifds.iter().enumerate() {
-        let ifd_offset = buf.len() as u32;
-        ifd_offsets.push(ifd_offset);
-
-        let mut sorted = tags.iter().enumerate().collect::<Vec<_>>();
-        sorted.sort_by_key(|(_, tag)| tag.tag);
-
-        buf.extend_from_slice(&(sorted.len() as u16).to_le_bytes());
-        for (orig_idx, tag) in sorted {
-            buf.extend_from_slice(&tag.tag.to_le_bytes());
-            buf.extend_from_slice(&tag.tiff_type.to_le_bytes());
-            buf.extend_from_slice(&tag.count.to_le_bytes());
-            if tag.ool_data.is_some() {
-                let offset = ool_offsets
-                    .iter()
-                    .find(|(ii, ti, _)| *ii == ifd_idx && *ti == orig_idx)
-                    .map(|(_, _, offset)| *offset)
-                    .unwrap();
-                buf.extend_from_slice(&offset.to_le_bytes());
-            } else {
-                buf.extend_from_slice(&tag.inline_value);
-            }
+        buf.extend_from_slice(&(ifd_tags.len() as u16).to_le_bytes());
+        for (tag, tiff_type, count, value) in &ifd_tags {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&tiff_type.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(value);
         }
-
-        let next_pos = buf.len();
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        next_ifd_patch_positions.push(next_pos);
-    }
-
-    if let Some(first_ifd_offset) = ifd_offsets.first() {
-        buf[first_ifd_offset_pos..first_ifd_offset_pos + 4]
-            .copy_from_slice(&first_ifd_offset.to_le_bytes());
-    }
-    for idx in 0..ifd_offsets.len().saturating_sub(1) {
-        let pos = next_ifd_patch_positions[idx];
-        buf[pos..pos + 4].copy_from_slice(&ifd_offsets[idx + 1].to_le_bytes());
+        // NDPI uses 8-byte next-IFD pointers.
+        let next = if index + 1 < ifd_count {
+            buf.len() as u64 + 8
+        } else {
+            0
+        };
+        buf.extend_from_slice(&next.to_le_bytes());
     }
 
     let mut file = NamedTempFile::new().unwrap();
     file.write_all(&buf).unwrap();
     file.flush().unwrap();
     file
+}
+
+/// [`build_tiff_tree`] without SubIFDs.
+pub(crate) fn build_tiff(ifds: &[Vec<SyntheticTag>]) -> NamedTempFile {
+    let ifds: Vec<_> = ifds
+        .iter()
+        .map(|tags| SyntheticIfd {
+            tags: tags.clone(),
+            sub_ifds: Vec::new(),
+        })
+        .collect();
+    build_tiff_tree(&ifds)
 }

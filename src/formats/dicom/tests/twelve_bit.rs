@@ -229,8 +229,7 @@ fn rejects_pyramids_that_mix_8bit_and_12bit_levels() {
         },
     );
 
-    // Parse the directory with the DICOM reader itself: on Windows, other
-    // format probes fail to open a directory first and mask its error.
+    // On Windows, other probes fail to open a directory first and mask this error.
     let error = match DicomSlide::parse(dir.path()) {
         Ok(_) => panic!("a mixed-depth pyramid must be rejected"),
         Err(err) => err.to_string(),
@@ -251,7 +250,6 @@ fn an_associated_image_in_an_unsupported_pixel_format_does_not_block_the_pyramid
         &dir.path().join("a-level.dcm"),
         TestDicomOptions::native(vec![10; 2 * 2 * 3]),
     );
-    // 32-bit samples are outside the reader's supported precisions.
     write_test_dicom(
         &dir.path().join("b-overview.dcm"),
         TestDicomOptions {

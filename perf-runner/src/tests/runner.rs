@@ -2,7 +2,7 @@ use super::*;
 use crate::Engine;
 
 #[test]
-fn reader_active_diagnostics_exclude_verification_and_keep_routes() {
+fn reader_timing_excludes_verification_from_active_time() {
     let workers = vec![
         WorkerReads {
             samples: vec![],
@@ -17,23 +17,15 @@ fn reader_active_diagnostics_exclude_verification_and_keep_routes() {
             verification_us: 90,
         },
     ];
-    let mut diagnostics = Some(json!({"device_decode": {"metal_batch_submissions": 0}}));
-    append_reader_timing(&mut diagnostics, &workers, 3000);
-    let diagnostics = diagnostics.unwrap();
-    assert_eq!(diagnostics["device_decode"]["metal_batch_submissions"], 0);
-    assert_eq!(diagnostics["reader_timing"]["active_elapsed_us"], 150);
-    assert_eq!(
-        diagnostics["reader_timing"]["active_bytes_per_second"],
-        20_000_000
-    );
-    assert_eq!(diagnostics["reader_timing"]["summed_verification_us"], 150);
-    assert_eq!(diagnostics["reader_timing"]["summed_other_us"], 100);
+    let timing = reader_timing(&workers, 3000);
+    assert_eq!(timing["active_elapsed_us"], 150);
+    assert_eq!(timing["active_bytes_per_second"], 20_000_000);
+    assert_eq!(timing["summed_verification_us"], 150);
+    assert_eq!(timing["summed_other_us"], 100);
 
-    let mut empty = None;
-    append_reader_timing(&mut empty, &[], 0);
-    let empty = empty.unwrap();
-    assert_eq!(empty["reader_timing"]["active_elapsed_us"], 0);
-    assert_eq!(empty["reader_timing"]["active_bytes_per_second"], 0);
+    let empty = reader_timing(&[], 0);
+    assert_eq!(empty["active_elapsed_us"], 0);
+    assert_eq!(empty["active_bytes_per_second"], 0);
 }
 
 #[test]
@@ -66,14 +58,6 @@ fn capture_bounds_checksum_preserves_signed_coordinates_and_dimensions() {
 
 fn manifest_path() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
-}
-
-#[test]
-fn pinned_version_check_fails_closed() {
-    assert!(validate_version("4.0.1", Some("4.0.1")).is_ok());
-    assert!(validate_version("4.0.1-custom", Some("4.0.1")).is_ok());
-    assert!(validate_version("4.0.0", Some("4.0.1")).is_err());
-    assert!(validate_version("anything", None).is_ok());
 }
 
 #[test]

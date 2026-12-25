@@ -151,7 +151,6 @@ impl IntRect {
         i64::from(self.y) + i64::from(self.h)
     }
 
-    /// The rectangle between these edges, when its origin and size fit `i32`.
     fn from_edges(left: i64, top: i64, right: i64, bottom: i64) -> Option<Self> {
         Some(Self::new(
             i32::try_from(left).ok()?,
@@ -194,35 +193,14 @@ pub(in crate::formats::zeiss) struct IntSize {
     pub(in crate::formats::zeiss) h: u32,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(in crate::formats::zeiss) enum SubBlockPyramidType {
-    None,
-    SingleSubBlock,
-    MultiSubBlock,
-}
-
-impl SubBlockPyramidType {
-    pub(in crate::formats::zeiss) fn from_raw(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::None),
-            1 => Some(Self::SingleSubBlock),
-            2 => Some(Self::MultiSubBlock),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::formats::zeiss) struct FileHeaderInfo {
-    pub(in crate::formats::zeiss) major: i32,
-    pub(in crate::formats::zeiss) minor: i32,
-    pub(in crate::formats::zeiss) primary_file_guid: String,
-    pub(in crate::formats::zeiss) file_guid: String,
-    pub(in crate::formats::zeiss) file_part: i32,
+    /// GUIDs keep their on-disk byte order, which compatibility hashing uses.
+    pub(in crate::formats::zeiss) primary_file_guid: [u8; 16],
+    pub(in crate::formats::zeiss) file_guid: [u8; 16],
     pub(in crate::formats::zeiss) subblock_directory_position: u64,
     pub(in crate::formats::zeiss) metadata_position: u64,
     pub(in crate::formats::zeiss) attachment_directory_position: u64,
-    pub(in crate::formats::zeiss) update_pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,7 +214,6 @@ pub(in crate::formats::zeiss) struct DirectorySubBlockInfo {
     pub(in crate::formats::zeiss) rect: IntRect,
     pub(in crate::formats::zeiss) stored_size: IntSize,
     pub(in crate::formats::zeiss) m_index: Option<i32>,
-    pub(in crate::formats::zeiss) pyramid_type: Option<SubBlockPyramidType>,
 }
 
 impl DirectorySubBlockInfo {
@@ -247,8 +224,8 @@ impl DirectorySubBlockInfo {
             && self.stored_size.h == self.rect.h as u32
     }
 
-    /// Top-left corner in the pixels of a level `ratio` times smaller than
-    /// the scene, measured from the scene's subblock `origin`.
+    /// Top-left corner in pixels of the level downsampled by `ratio`, relative to
+    /// the canvas-wide subblock `origin`.
     pub(in crate::formats::zeiss) fn level_origin(
         &self,
         origin: (i32, i32),
@@ -271,23 +248,14 @@ impl DirectorySubBlockInfo {
 pub(in crate::formats::zeiss) struct AttachmentInfo {
     pub(in crate::formats::zeiss) index: usize,
     pub(in crate::formats::zeiss) file_position: u64,
-    pub(in crate::formats::zeiss) file_part: i32,
-    pub(in crate::formats::zeiss) content_guid: String,
     pub(in crate::formats::zeiss) content_file_type: String,
     pub(in crate::formats::zeiss) name: String,
     pub(in crate::formats::zeiss) data_size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::formats::zeiss) struct AttachmentBlob {
-    pub(in crate::formats::zeiss) info: AttachmentInfo,
-    pub(in crate::formats::zeiss) data: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::formats::zeiss) struct RawSubBlock {
     pub(in crate::formats::zeiss) info: DirectorySubBlockInfo,
-    /// The stored image stream.
     pub(in crate::formats::zeiss) data: Vec<u8>,
 }
 
@@ -297,43 +265,41 @@ pub(in crate::formats::zeiss) struct BoundingBoxes {
     pub(in crate::formats::zeiss) layer0: IntRect,
 }
 
+impl BoundingBoxes {
+    /// The full-resolution box, or the box of all subblocks when there is none.
+    pub(in crate::formats::zeiss) fn preferred(self) -> IntRect {
+        if self.layer0.is_valid() {
+            self.layer0
+        } else {
+            self.all
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::formats::zeiss) struct SubBlockStatistics {
-    pub(in crate::formats::zeiss) subblock_count: usize,
     pub(in crate::formats::zeiss) dim_bounds: DimBounds,
     pub(in crate::formats::zeiss) bounding_box: Option<IntRect>,
     pub(in crate::formats::zeiss) bounding_box_layer0: Option<IntRect>,
     pub(in crate::formats::zeiss) scene_bounding_boxes: BTreeMap<i32, BoundingBoxes>,
-    pub(in crate::formats::zeiss) min_m_index: Option<i32>,
-    pub(in crate::formats::zeiss) max_m_index: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::formats::zeiss) struct ScalingInfo {
     pub(in crate::formats::zeiss) x: Option<f64>,
     pub(in crate::formats::zeiss) y: Option<f64>,
-    pub(in crate::formats::zeiss) z: Option<f64>,
-    pub(in crate::formats::zeiss) unit: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::formats::zeiss) struct MetadataChannelInfo {
-    pub(in crate::formats::zeiss) index: usize,
-    pub(in crate::formats::zeiss) id: Option<String>,
     pub(in crate::formats::zeiss) name: Option<String>,
-    pub(in crate::formats::zeiss) pixel_type: Option<PixelType>,
     pub(in crate::formats::zeiss) color: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::formats::zeiss) struct DocumentInfo {
-    pub(in crate::formats::zeiss) name: Option<String>,
-    pub(in crate::formats::zeiss) title: Option<String>,
-    pub(in crate::formats::zeiss) comment: Option<String>,
-    pub(in crate::formats::zeiss) author: Option<String>,
     pub(in crate::formats::zeiss) user_name: Option<String>,
     pub(in crate::formats::zeiss) creation_date: Option<String>,
-    pub(in crate::formats::zeiss) description: Option<String>,
     pub(in crate::formats::zeiss) application_name: Option<String>,
     pub(in crate::formats::zeiss) application_version: Option<String>,
 }

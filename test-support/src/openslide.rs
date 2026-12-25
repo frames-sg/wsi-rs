@@ -207,20 +207,6 @@ impl OpenSlideApi {
     }
 }
 
-/// The OpenSlide oracle when one is available. `Ok(None)` means no library is
-/// configured and none of the default locations loads; a configured library
-/// that fails to load is an error.
-pub fn try_load() -> Result<Option<OpenSlideApi>, String> {
-    try_load_with(configured_library())
-}
-
-fn try_load_with(configured: Option<PathBuf>) -> Result<Option<OpenSlideApi>, String> {
-    match configured {
-        Some(path) => OpenSlideApi::discover_with(Some(path)).map(Some),
-        None => Ok(OpenSlideApi::discover_with(None).ok()),
-    }
-}
-
 #[derive(Clone)]
 pub struct OpenSlideCache(Arc<CacheInner>);
 
@@ -343,28 +329,15 @@ impl OpenSlide {
         let y = self.property_value(c"openslide.bounds-y")?;
         let width = self.property_value(c"openslide.bounds-width")?;
         let height = self.property_value(c"openslide.bounds-height")?;
-        let present = [x.is_some(), y.is_some(), width.is_some(), height.is_some()];
-        if present.iter().all(|value| !value) {
-            return Ok(None);
+        match (x, y, width, height) {
+            (None, None, None, None) => Ok(None),
+            (Some(x), Some(y), Some(width), Some(height)) => parse_bounds(&x, &y, &width, &height)
+                .map(Some)
+                .ok_or_else(|| "OpenSlide tissue bounds are invalid or empty".into()),
+            _ => {
+                Err("OpenSlide tissue bounds are partial; expected x, y, width, and height".into())
+            }
         }
-        if present.iter().any(|value| !value) {
-            return Err(
-                "OpenSlide tissue bounds are partial; expected x, y, width, and height".into(),
-            );
-        }
-        let bounds = parse_bounds_from_properties(|name| match name {
-            "openslide.bounds-x" => x.clone(),
-            "openslide.bounds-y" => y.clone(),
-            "openslide.bounds-width" => width.clone(),
-            "openslide.bounds-height" => height.clone(),
-            _ => None,
-        })
-        .ok_or_else(|| "OpenSlide tissue bounds are invalid or empty".to_string())?;
-        Ok(Some(bounds))
-    }
-
-    pub fn bounds(&self) -> Option<OpenSlideBounds> {
-        self.level0_bounds().ok().flatten()
     }
 
     pub fn read_region_argb_into(
@@ -404,18 +377,6 @@ impl OpenSlide {
         let mut argb = Vec::new();
         self.read_region_argb_into(x, y, level, width, height, &mut argb)?;
         Ok(argb_to_rgba(argb))
-    }
-
-    pub fn read_region_rgba(
-        &self,
-        x: i64,
-        y: i64,
-        level: i32,
-        width: u32,
-        height: u32,
-    ) -> Result<Vec<u8>, String> {
-        let level = u32::try_from(level).map_err(|_| format!("level {level} is negative"))?;
-        self.read_region(x, y, level, width, height)
     }
 
     pub fn associated_names(&self) -> Vec<String> {
@@ -507,14 +468,11 @@ pub fn region_pixel_count(width: u32, height: u32) -> Result<usize, String> {
         .ok_or_else(|| format!("region dimensions overflow: {width}x{height}"))
 }
 
-pub fn parse_bounds_from_properties<F>(mut property: F) -> Option<OpenSlideBounds>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let x = property("openslide.bounds-x")?.parse::<i64>().ok()?;
-    let y = property("openslide.bounds-y")?.parse::<i64>().ok()?;
-    let width = property("openslide.bounds-width")?.parse::<u64>().ok()?;
-    let height = property("openslide.bounds-height")?.parse::<u64>().ok()?;
+fn parse_bounds(x: &str, y: &str, width: &str, height: &str) -> Option<OpenSlideBounds> {
+    let x = x.parse::<i64>().ok()?;
+    let y = y.parse::<i64>().ok()?;
+    let width = width.parse::<u64>().ok()?;
+    let height = height.parse::<u64>().ok()?;
     (width > 0 && height > 0).then_some(OpenSlideBounds {
         x,
         y,
@@ -904,24 +862,10 @@ mod tests {
         result.err().expect("operation should fail")
     }
 
-    fn bounds(values: &[(&str, &str)]) -> Option<OpenSlideBounds> {
-        parse_bounds_from_properties(|name| {
-            values
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_string())
-        })
-    }
-
     #[test]
     fn bounds_parser_reads_canvas_origin() {
         assert_eq!(
-            bounds(&[
-                ("openslide.bounds-x", "10778"),
-                ("openslide.bounds-y", "35096"),
-                ("openslide.bounds-width", "36832"),
-                ("openslide.bounds-height", "38432"),
-            ]),
+            parse_bounds("10778", "35096", "36832", "38432"),
             Some(OpenSlideBounds {
                 x: 10778,
                 y: 35096,
@@ -932,16 +876,8 @@ mod tests {
     }
 
     #[test]
-    fn bounds_parser_rejects_partial_and_empty_bounds() {
-        assert!(parse_bounds_from_properties(|_| None).is_none());
-        assert!(bounds(&[("openslide.bounds-x", "1"), ("openslide.bounds-y", "2")]).is_none());
-        assert!(bounds(&[
-            ("openslide.bounds-x", "0"),
-            ("openslide.bounds-y", "0"),
-            ("openslide.bounds-width", "0"),
-            ("openslide.bounds-height", "100"),
-        ])
-        .is_none());
+    fn bounds_parser_rejects_empty_bounds() {
+        assert!(parse_bounds("0", "0", "0", "100").is_none());
     }
 
     #[test]
@@ -1014,18 +950,7 @@ mod tests {
                 .map(|(name, value)| (name.to_string(), value.to_string()))
             )
         );
-        assert_eq!(
-            plain.bounds(),
-            Some(OpenSlideBounds {
-                x: 100,
-                y: 200,
-                width: 3_000,
-                height: 2_000,
-            })
-        );
         assert_eq!(plain.read_region(0, 0, 0, 1, 1).unwrap().len(), 4);
-        assert_eq!(plain.read_region_rgba(0, 0, 0, 1, 1).unwrap().len(), 4);
-        assert!(plain.read_region_rgba(0, 0, -1, 1, 1).is_err());
         assert!(plain.associated_names().is_empty());
         assert!(plain.associated_dimensions("label").is_err());
         assert!(plain.associated_dimensions("bad\0name").is_err());
@@ -1110,7 +1035,7 @@ mod tests {
     #[test]
     fn a_configured_library_that_fails_to_load_is_an_error_not_a_fallback() {
         let missing = PathBuf::from("/definitely/missing/libopenslide.so");
-        let error = error(try_load_with(Some(missing.clone())));
+        let error = error(OpenSlideApi::discover_with(Some(missing.clone())));
         assert!(error.contains("configured OpenSlide library"), "{error}");
         assert!(error.contains(&missing.display().to_string()), "{error}");
         assert!(

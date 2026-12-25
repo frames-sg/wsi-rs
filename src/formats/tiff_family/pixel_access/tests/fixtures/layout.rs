@@ -119,3 +119,21 @@ pub(in super::super) fn stripped_associated_source(
         strip_byte_counts: vec![container.get_u64(ifd_id, tags::STRIP_BYTE_COUNTS).unwrap()],
     }
 }
+
+pub(in super::super) fn stripped_level_source(
+    container: &TiffContainer,
+    ifd_id: IfdId,
+    compression: Compression,
+    jpeg_tables: Option<Vec<u8>>,
+    rows_per_strip: u32,
+) -> TileSource {
+    let strip_tag = |tag| container.get_u64_array(ifd_id, tag).unwrap().to_vec();
+    TileSource::StrippedLevel {
+        ifd_id,
+        compression,
+        jpeg_tables,
+        rows_per_strip,
+        strip_offsets: strip_tag(tags::STRIP_OFFSETS),
+        strip_byte_counts: strip_tag(tags::STRIP_BYTE_COUNTS),
+    }
+}

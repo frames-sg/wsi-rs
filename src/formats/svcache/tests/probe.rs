@@ -56,19 +56,7 @@ fn svcache_probe_distinguishes_truncated_foreign_and_valid_files() {
     let valid = dir.path().join("valid.svcache");
     write_svcache_file(
         &valid,
-        &SvcacheMetadata {
-            metadata_sha256: None,
-            schema_version: SCHEMA_VERSION,
-            complete: true,
-            source: fingerprint_source(source.path()).unwrap(),
-            source_dependencies: Vec::new(),
-            properties: Vec::new(),
-            scenes: Vec::new(),
-            associated: Vec::new(),
-            icc_profile_blobs: Vec::new(),
-            icc_profiles: Vec::new(),
-            source_icc_profiles: Vec::new(),
-        },
+        &empty_svcache_metadata(source.path(), true),
         tempfile::tempfile().unwrap(),
     )
     .unwrap();
@@ -83,19 +71,7 @@ fn require_fresh_reports_the_stale_candidate() {
     let cache = default_svcache_path(source.path());
     write_svcache_file(
         &cache,
-        &SvcacheMetadata {
-            metadata_sha256: None,
-            schema_version: SCHEMA_VERSION,
-            complete: true,
-            source: fingerprint_source(source.path()).unwrap(),
-            source_dependencies: Vec::new(),
-            properties: Vec::new(),
-            scenes: Vec::new(),
-            associated: Vec::new(),
-            icc_profile_blobs: Vec::new(),
-            icc_profiles: Vec::new(),
-            source_icc_profiles: Vec::new(),
-        },
+        &empty_svcache_metadata(source.path(), true),
         tempfile::tempfile().unwrap(),
     )
     .unwrap();

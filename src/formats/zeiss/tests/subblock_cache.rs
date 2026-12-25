@@ -135,6 +135,83 @@ fn czi_batch_decodes_each_source_once_without_persistent_cache() {
     }
 }
 
+#[test]
+fn czi_batch_dispatches_only_for_several_sources_left_to_read() {
+    let mut jpeg = SubblockSpec::bgr24(0, 0, 512, 8, jpeg_rgb(512, 8, &vec![100; 512 * 8 * 3]));
+    jpeg.compression = 1;
+    let raw = |x, value| SubblockSpec::bgr24(x, 0, 256, 8, vec![value; 256 * 8 * 3]);
+    let fixture = write_fixture(
+        &[jpeg, raw(512, 20), raw(768, 30), raw(1024, 40)],
+        &[],
+        &metadata_xml(1280, 8),
+    );
+    let open = || ZeissReader {
+        slide: Arc::new(ZeissSlide::parse(fixture.path()).unwrap()),
+    };
+    let (reader, reference) = (open(), open());
+    // Tiles 0 and 1 share the JPEG subblock.
+    reader
+        .read_tile_cpu(&TileRequest::new(0, 0, 0, 0, 0))
+        .unwrap();
+
+    let parallel = u64::from(crate::core::batch::cpu_worker_count() > 1);
+    for (case, cols, dispatches) in [
+        ("one raw read and a hit", vec![1, 1, 2], 0),
+        ("two raw reads", vec![4, 3], parallel),
+    ] {
+        let reqs: Vec<_> = cols
+            .into_iter()
+            .map(|col| TileRequest::new(0, 0, 0, col, 0))
+            .collect();
+        let before = test_count(Event::CpuPoolDispatches);
+        let tiles = reader.read_tiles_cpu(&reqs).unwrap();
+        assert_eq!(
+            test_count(Event::CpuPoolDispatches) - before,
+            dispatches,
+            "{case}"
+        );
+        assert_eq!(tiles.len(), reqs.len(), "{case}");
+        for (req, tile) in reqs.iter().zip(&tiles) {
+            let expected = reference.read_tile_cpu(req).unwrap();
+            assert_eq!(tile.as_u8(), expected.as_u8(), "{case}");
+        }
+    }
+    assert_eq!(reader.slide.probe.decodes(), 1);
+}
+
+#[test]
+fn czi_batches_reject_planes_outside_the_dataset_axes() {
+    let fixture = jpeg_fixture();
+    let reqs = [
+        TileRequest::new(0, 0, 0, 0, 0),
+        TileRequest::new(0, 0, 0, 1, 0),
+    ];
+    for warmed in [false, true] {
+        for (axis, plane) in [
+            ("z", PlaneSelection::new(1, 0, 0)),
+            ("c", PlaneSelection::new(0, 1, 0)),
+            ("t", PlaneSelection::new(0, 0, 1)),
+        ] {
+            let reader = ZeissReader {
+                slide: Arc::new(ZeissSlide::parse(fixture.path()).unwrap()),
+            };
+            if warmed {
+                reader.read_tiles_cpu(&reqs).unwrap();
+            }
+            let batch = [reqs[0].clone(), reqs[1].clone().with_plane(plane)];
+            let error = reader.read_tiles_cpu(&batch).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    WsiError::PlaneOutOfRange { axis: actual, value: 1, max: 0 }
+                        if actual == axis
+                ),
+                "warmed={warmed}: {error:?}"
+            );
+        }
+    }
+}
+
 fn jpeg_fixture() -> tempfile::NamedTempFile {
     let rgb: Vec<_> = (0..512 * 8)
         .flat_map(|i| [(i % 251) as u8, 70, 150])
@@ -203,9 +280,10 @@ fn subblock_eviction_respects_the_aggregate_private_budget() {
         assert!(cache.current_bytes() <= cache.capacity_bytes());
     }
     assert_eq!(slide.probe.decodes(), 3);
+    let tile_capacity = slide.tile_cache.lock().unwrap().capacity_bytes();
+    assert_eq!(tile_capacity, config.private_cache_budget_bytes() / 3);
     let capacity = slide.subblock_cache.lock().unwrap().capacity_bytes()
-        + slide.tile_cache.lock().unwrap().capacity_bytes()
-        + slide.level_cache.lock().unwrap().capacity_bytes()
+        + tile_capacity
         + slide.associated_cache.lock().unwrap().capacity_bytes();
     assert_eq!(capacity, config.private_cache_budget_bytes());
 }

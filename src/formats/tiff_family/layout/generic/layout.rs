@@ -8,12 +8,10 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
     }
 
     fn detect(&self, container: &TiffContainer) -> bool {
-        // Reject NDPI; NdpiInterpreter handles it.
         if container.is_ndpi() {
             return false;
         }
 
-        // Reject OME-TIFF; OmeTiffInterpreter handles it.
         if let Some(&first_id) = container.top_ifds().first() {
             if let Ok(desc) = container.get_string(first_id, tags::IMAGE_DESCRIPTION) {
                 if super::super::ome::is_ome_xml_description(desc) {
@@ -22,36 +20,30 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
             }
         }
 
-        // Accept any tiled TIFF, or a strip-only TIFF whose largest image the
-        // stripped level reader decodes. An Olympus VSI file that reached
-        // here lacks its companion pixel folder; opening its strip-based
-        // overview would pass a thumbnail off as the slide.
+        // An Olympus VSI file that reaches this point lacks its companion pixel folder,
+        // so its stripped overview must not be opened as the slide.
         let has_tiled_ifd = container
             .top_ifds()
             .iter()
             .any(|&ifd_id| is_tiled(container, ifd_id));
         has_tiled_ifd
             || (!crate::formats::olympus_vsi::is_vsi_path(container.path())
-                && primary_stripped_ifd(container)
-                    .is_some_and(|ifd_id| is_supported_stripped_ifd(container, ifd_id)))
+                && supported_stripped_level(container).is_some())
     }
 
     fn interpret(&self, container: &TiffContainer) -> Result<DatasetLayout, TiffParseError> {
         let mut tiled_ifds: Vec<TiledIfdDescriptor> = Vec::new();
         let mut stripped_ifds: Vec<StrippedIfd> = Vec::new();
 
-        // Phase 1: Walk all top-level IFDs and classify.
         for &ifd_id in container.top_ifds() {
             let Some((width, height)) = nonzero_dimensions(container, ifd_id) else {
                 continue;
             };
 
             if is_tiled(container, ifd_id) {
-                // Tiled IFD: pyramid level.
                 let compression = compression_or_none(container, ifd_id);
                 tiled_ifds.push(tiled_ifd_descriptor(container, ifd_id, compression)?);
             } else {
-                // Stripped IFD: associated image.
                 stripped_ifds.push(StrippedIfd {
                     ifd_id,
                     width,
@@ -60,47 +52,41 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
             }
         }
 
-        // Without tiled levels the largest image is the level; the other
-        // stripped images stay associated images.
-        let stripped_level_index = tiled_ifds
+        // Without tiled levels, the largest stripped image becomes the only level.
+        let stripped_level = tiled_ifds
             .is_empty()
-            .then(|| primary_stripped_ifd(container))
+            .then(|| supported_stripped_level(container))
             .flatten()
-            .filter(|&ifd_id| is_supported_stripped_ifd(container, ifd_id))
-            .and_then(|ifd_id| stripped_ifds.iter().position(|ifd| ifd.ifd_id == ifd_id));
-        if tiled_ifds.is_empty() && stripped_level_index.is_none() {
+            .and_then(|(ifd_id, rows_per_strip)| {
+                let index = stripped_ifds.iter().position(|ifd| ifd.ifd_id == ifd_id)?;
+                Some((index, rows_per_strip))
+            });
+        if tiled_ifds.is_empty() && stripped_level.is_none() {
             return Err(TiffParseError::Structure(
                 "No tiled IFDs or supported stripped image found in generic TIFF: strip-only \
                  TIFFs need an 8-bit grayscale or RGB largest image stored uncompressed or \
-                 with LZW, Deflate, Zstd or JPEG"
+                 with LZW, Deflate, Zstd, PackBits or JPEG"
                     .into(),
             ));
         }
 
-        // Phase 2: Sort tiled IFDs by area descending (largest = level 0).
         tiled_ifds.sort_by_key(|ifd| Reverse(level_area(ifd.width, ifd.height)));
+        // supported_stripped_level admits only 8-bit strips.
+        let sample_type = tiled_ifds
+            .first()
+            .map(|ifd| tiled_sample_type(container, ifd))
+            .transpose()?
+            .unwrap_or(SampleType::Uint8);
 
-        // Phase 3: Build levels and tile sources. JPEG tables (tag 347) are
-        // read per level; a level without its own tables falls back to level
-        // 0's.
+        // A level without JPEGTables (tag 347) falls back to level 0's tables.
         let (mut levels, mut tile_sources) = regular_pyramid("Generic TIFF", &tiled_ifds, |ifd| {
             ifd.jpeg_tables
                 .clone()
                 .or_else(|| tiled_ifds[0].jpeg_tables.clone())
         })?;
 
-        if let Some(index) = stripped_level_index {
+        if let Some((index, rows_per_strip)) = stripped_level {
             let stripped = &stripped_ifds[index];
-            // The support check accepted these rows, so they are non-zero and
-            // no taller than the u32-bounded image.
-            let rows_per_strip = rows_per_strip(container, stripped.ifd_id, stripped.height)
-                .and_then(|rows| u32::try_from(rows).ok())
-                .ok_or_else(|| {
-                    TiffParseError::Structure(format!(
-                        "generic stripped TIFF IFD {} has an invalid RowsPerStrip",
-                        stripped.ifd_id
-                    ))
-                })?;
             levels.push(regular_tiff_level(
                 "Generic stripped TIFF",
                 stripped.width,
@@ -123,19 +109,15 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
             );
         }
 
-        // Phase 4: Build associated images from stripped IFDs.
         let mut associated_images: HashMap<String, AssociatedImage> = HashMap::new();
         let mut associated_sources: HashMap<String, TileSource> = HashMap::new();
 
         for (i, sifd) in stripped_ifds.iter().enumerate() {
-            if stripped_level_index == Some(i) {
+            if stripped_level.is_some_and(|(index, _)| index == i) {
                 continue;
             }
             let name = format!("image_{}", i);
             let compression = compression_or_none(container, sifd.ifd_id);
-            let tables = (compression == Compression::Jpeg)
-                .then(|| jpeg_tables(container, sifd.ifd_id))
-                .flatten();
             associated_images.insert(
                 name.clone(),
                 AssociatedImage::new(
@@ -146,11 +128,10 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
             );
             associated_sources.insert(
                 name,
-                lenient_stripped_source(container, sifd.ifd_id, compression, tables),
+                lenient_stripped_source(container, sifd.ifd_id, compression, None),
             );
         }
 
-        // Phase 5: Properties.
         let mut properties = Properties::new();
         properties.insert("openslide.vendor", "generic-tiff");
 
@@ -159,7 +140,6 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
                 properties.insert("openslide.comment", desc.to_string());
             }
 
-            // Generic TIFF reports MPP to six decimals, inches by default.
             add_tiff_resolution_properties(
                 container,
                 first_id,
@@ -171,13 +151,11 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
             );
         }
 
-        // Phase 6: Dataset identity from TIFF quickhash-compatible content hashing.
         let property_ifd = *container
             .top_ifds()
             .first()
             .ok_or_else(|| TiffParseError::Structure("No IFDs in generic TIFF container".into()))?;
-        // Phase 7: Assemble Dataset with single Scene, single Series.
-        let (lowest_resolution_ifd, source_icc_ifds) = if let Some(index) = stripped_level_index {
+        let (lowest_resolution_ifd, source_icc_ifds) = if let Some((index, _)) = stripped_level {
             let ifd_id = stripped_ifds[index].ifd_id;
             (ifd_id, vec![ifd_id])
         } else {
@@ -198,8 +176,41 @@ impl TiffLayoutInterpreter for GenericTiffInterpreter {
             associated_sources,
             source_icc_ifds,
         }
-        .finish(container)
+        .finish_with_sample_type(container, sample_type)
     }
+}
+
+/// The sample type `TiffPixelReader` decodes `ifd` to. JPEG, JPEG 2000 and JPEG XR
+/// tiles decode to 8 bits whatever their sample tags say. Combinations the
+/// raw-sample decoder rejects keep the 8-bit default.
+fn tiled_sample_type(
+    container: &TiffContainer,
+    ifd: &TiledIfdDescriptor,
+) -> Result<SampleType, TiffParseError> {
+    let tag = |tag, default| container.get_u32(ifd.ifd_id, tag).unwrap_or(default);
+    let predictor = match ifd.compression {
+        // The reader applies predictors only to compressed tiles.
+        Compression::None => 1,
+        Compression::Lzw | Compression::Deflate | Compression::Zstd | Compression::PackBits => {
+            tag(tags::PREDICTOR, 1)
+        }
+        _ => return Ok(SampleType::Uint8),
+    };
+    if tag(tags::PLANAR_CONFIGURATION, 1) == 2 {
+        return Ok(SampleType::Uint8);
+    }
+    let samples = tag(tags::SAMPLES_PER_PIXEL, 1);
+    let photometric = tag(tags::PHOTOMETRIC, if samples == 1 { 1 } else { 2 });
+    let bits = container.bits_per_sample(ifd.ifd_id)?;
+    let format = container.sample_format(ifd.ifd_id)?;
+    // The reader undoes only Predictor 2, and only on 8- and 16-bit samples.
+    let predictor_supported = predictor == 1 || (predictor == 2 && bits <= 16);
+    Ok(
+        match raw_sample_layout(bits, format, samples, photometric) {
+            Some((sample_type, _)) if predictor_supported => sample_type,
+            _ => SampleType::Uint8,
+        },
+    )
 }
 
 struct StrippedIfd {

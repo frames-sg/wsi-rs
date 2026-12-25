@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::lcov::FileCoverage;
@@ -6,6 +7,7 @@ use super::paths::{git_repo_root, is_production_coverage_path};
 use crate::commands::process::git_in;
 
 pub(super) const DEFAULT_CHANGED_PATH_COVERAGE_THRESHOLD: f64 = 80.0;
+pub(super) const COVERAGE_THRESHOLD_ENV: &str = "WSI_RS_COVERAGE_THRESHOLD";
 
 #[derive(Debug, PartialEq)]
 pub(super) struct ChangedCoverageOptions {
@@ -15,7 +17,12 @@ pub(super) struct ChangedCoverageOptions {
 }
 
 impl ChangedCoverageOptions {
-    pub(super) fn parse(args: Vec<String>) -> Result<Self, String> {
+    /// `--threshold` takes precedence over `threshold_override`, the value of
+    /// [`COVERAGE_THRESHOLD_ENV`].
+    pub(super) fn parse(
+        args: Vec<String>,
+        threshold_override: Option<OsString>,
+    ) -> Result<Self, String> {
         let mut base = std::env::var("WSI_RS_COVERAGE_BASE")
             .ok()
             .or_else(|| {
@@ -28,10 +35,7 @@ impl ChangedCoverageOptions {
         let mut lcov_path = PathBuf::from(
             std::env::var_os("WSI_RS_COVERAGE_LCOV").unwrap_or_else(|| "lcov.info".into()),
         );
-        let mut threshold = std::env::var("WSI_RS_COVERAGE_THRESHOLD")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(DEFAULT_CHANGED_PATH_COVERAGE_THRESHOLD);
+        let mut threshold = None;
 
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
@@ -51,9 +55,7 @@ impl ChangedCoverageOptions {
                     let value = iter
                         .next()
                         .ok_or_else(|| "--threshold requires a percent".to_string())?;
-                    threshold = value
-                        .parse::<f64>()
-                        .map_err(|err| format!("invalid --threshold value {value}: {err}"))?;
+                    threshold = Some(parse_threshold("--threshold", &value)?);
                 }
                 "-h" | "--help" => {
                     return Err(
@@ -63,6 +65,13 @@ impl ChangedCoverageOptions {
                 other => return Err(format!("unknown coverage-changed argument `{other}`")),
             }
         }
+        let threshold = match (threshold, threshold_override) {
+            (Some(threshold), _) => threshold,
+            (None, Some(value)) => {
+                parse_threshold(COVERAGE_THRESHOLD_ENV, &value.to_string_lossy())?
+            }
+            (None, None) => DEFAULT_CHANGED_PATH_COVERAGE_THRESHOLD,
+        };
         if !(0.0..=100.0).contains(&threshold) {
             return Err(format!(
                 "coverage threshold must be between 0 and 100, got {threshold}"
@@ -74,6 +83,12 @@ impl ChangedCoverageOptions {
             threshold,
         })
     }
+}
+
+fn parse_threshold(source: &str, value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .map_err(|err| format!("invalid {source} value {value}: {err}"))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -148,28 +163,15 @@ pub(super) fn changed_rust_lines(base: &str) -> Result<HashMap<PathBuf, BTreeSet
     let repo_root = git_repo_root()?;
     let range = format!("{base}...HEAD");
     let mut lines = HashMap::new();
-    collect_git_diff_lines(
-        &mut lines,
-        &repo_root,
-        &["diff", "--name-only", "--diff-filter=ACMR", &range],
-    )?;
-    collect_git_diff_lines(
-        &mut lines,
-        &repo_root,
-        &["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-    )?;
-    collect_git_diff_lines(
-        &mut lines,
-        &repo_root,
-        &["diff", "--name-only", "--diff-filter=ACMR"],
-    )?;
+    collect_git_diff_lines(&mut lines, &repo_root, &[&range])?;
+    collect_git_diff_lines(&mut lines, &repo_root, &["--cached"])?;
+    collect_git_diff_lines(&mut lines, &repo_root, &[])?;
     for path in untracked_rust_paths(&repo_root)? {
         add_repo_file_lines(&mut lines, &repo_root, &path)?;
     }
     let declaration_only = lines
         .iter()
         .map(|(path, changed_lines)| {
-            // Joining an absolute path yields that path unchanged.
             read_changed_file(&repo_root.join(path)).map(|source| {
                 (!source_has_function_definition(&source)
                     || changed_lines_are_declaration_only(&source, changed_lines))
@@ -242,12 +244,19 @@ fn starts_non_executable_declaration(line: &str) -> bool {
 pub(super) fn collect_git_diff_lines(
     lines: &mut HashMap<PathBuf, BTreeSet<u32>>,
     repo_root: &Path,
-    name_args: &[&str],
+    selection: &[&str],
 ) -> Result<(), String> {
-    let mut args = name_args.to_vec();
-    if let Some(position) = args.iter().position(|arg| *arg == "--name-only") {
-        args[position] = "--unified=0";
-    }
+    // User diff settings could otherwise hide files from `parse_diff_added_lines`.
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--unified=0",
+        "--diff-filter=ACMR",
+    ];
+    args.extend_from_slice(selection);
     parse_diff_added_lines(lines, &git_in(repo_root, &args)?);
     Ok(())
 }
@@ -305,32 +314,15 @@ pub(super) fn untracked_rust_paths(repo_root: &Path) -> Result<Vec<PathBuf>, Str
     )
 }
 
-#[cfg(test)]
-pub(super) fn add_file_lines(
-    lines: &mut HashMap<PathBuf, BTreeSet<u32>>,
-    path: &Path,
-) -> Result<(), String> {
-    add_file_lines_from(lines, path, path)
-}
-
 pub(super) fn add_repo_file_lines(
     lines: &mut HashMap<PathBuf, BTreeSet<u32>>,
     repo_root: &Path,
     path: &Path,
 ) -> Result<(), String> {
-    // Joining an absolute path yields that path unchanged.
-    add_file_lines_from(lines, path, &repo_root.join(path))
-}
-
-fn add_file_lines_from(
-    lines: &mut HashMap<PathBuf, BTreeSet<u32>>,
-    key: &Path,
-    source_path: &Path,
-) -> Result<(), String> {
-    let contents = read_changed_file(source_path)?;
+    let contents = read_changed_file(&repo_root.join(path))?;
     for (index, _) in contents.lines().enumerate() {
         lines
-            .entry(key.to_path_buf())
+            .entry(path.to_path_buf())
             .or_default()
             .insert(index as u32 + 1);
     }

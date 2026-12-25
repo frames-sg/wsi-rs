@@ -83,7 +83,7 @@ impl MetalBackendSessions {
     /// thread at startup. Sessions on the same device share the kernels while
     /// this session lives.
     pub fn prewarm(&self) -> Result<(), WsiError> {
-        // A 16x12 RGB codestream: the smallest decode that builds every kernel.
+        // The smallest codestream whose decode builds every J2K kernel.
         const CODESTREAM: &[u8] = include_bytes!("prewarm.j2k");
         let job = crate::decode::jp2k::Jp2kDecodeJob {
             data: std::borrow::Cow::Borrowed(CODESTREAM),
@@ -135,8 +135,6 @@ impl MetalBackendSessions {
         Ok(tile)
     }
 
-    /// Reads several resident tiles back in one submission, for tests and
-    /// benchmarks that compare batched readback.
     #[cfg(test)]
     pub(crate) fn download_cpu_batch(
         &self,

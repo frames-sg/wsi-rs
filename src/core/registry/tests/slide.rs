@@ -107,7 +107,6 @@ impl SlideReader for IrregularCountingSource {
     }
 }
 
-/// Records whether its region fast path ran on a decode-pool worker.
 struct FastpathThreadProbe {
     inner: MockSource,
     on_pool_worker: Arc<std::sync::Mutex<Option<bool>>>,
@@ -159,8 +158,6 @@ fn fastpath_ran_on_pool_worker(
 
 #[test]
 fn builtin_region_fastpath_stays_on_caller_while_custom_readers_keep_pool_context() {
-    // A pool round trip for a declined or cached fast path cost MIRAX and VMS
-    // cached single-tile reads 3-4x p50 latency at 12 concurrent handles.
     assert!(!fastpath_ran_on_pool_worker(
         ConservativeManagedReader::builtin
     ));
@@ -371,12 +368,8 @@ fn raw_compressed_admission_reserves_before_backend_invocation() {
         ),
         reads: Arc::clone(&reads),
     };
-    let slide = Slide::from_source_with_config_and_runtime(
-        Box::new(source),
-        CacheConfig::deterministic(),
-        limits,
-        DecodeRuntime::default_arc(),
-    );
+    let slide =
+        Slide::from_source_with_config(Box::new(source), CacheConfig::deterministic(), limits);
 
     assert!(matches!(
         slide.read_raw_compressed_tile(&TileRequest::new(0usize, 0usize, 0, 0, 0)),

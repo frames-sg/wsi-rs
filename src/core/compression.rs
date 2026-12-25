@@ -1,24 +1,19 @@
-//! Whole-buffer zlib and Zstandard helpers built on the J2K tile codecs.
-//!
-//! Callers pass a decoded-size limit that they have already checked against
-//! the decode limits, so the output buffer is allocated once at that size.
+//! Decoders allocate `max_len` bytes up front, so callers must check it against the decode limits
+//! first.
 
 use j2k_tilecodec::{
     DeflateCodec, DeflatePool, TileCodecError, TileDecompress, ZstdCodec, ZstdPool,
 };
 
-/// Inflates a zlib-wrapped (or raw DEFLATE) stream of at most `max_len` decoded bytes.
+/// Accepts zlib-wrapped or raw DEFLATE input.
 pub(crate) fn decode_zlib_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>, TileCodecError> {
     decode_bounded::<DeflateCodec>(DeflatePool::new(), input, max_len)
 }
 
-/// Decodes a Zstandard frame of at most `max_len` decoded bytes.
 pub(crate) fn decode_zstd_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>, TileCodecError> {
     decode_bounded::<ZstdCodec>(ZstdPool::new(), input, max_len)
 }
 
-/// Decodes `input` with codec `C` into one buffer of `max_len` bytes, cut to
-/// the decoded length.
 fn decode_bounded<C: TileDecompress>(
     mut pool: C::Pool,
     input: &[u8],
@@ -30,7 +25,7 @@ fn decode_bounded<C: TileDecompress>(
     Ok(out)
 }
 
-/// Compresses with Zstandard level 1, the level svcache files have always used.
+/// Level 1 matches existing svcache files.
 pub(crate) fn encode_zstd(input: &[u8]) -> std::io::Result<Vec<u8>> {
     zstd::bulk::compress(input, 1)
 }

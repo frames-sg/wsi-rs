@@ -19,7 +19,6 @@ pub(crate) struct Jp2kDecodeJob<'a> {
 }
 
 impl Jp2kDecodeJob<'_> {
-    /// The color space the container declares for the decoded components.
     fn color_space(&self) -> Jp2kColorSpace {
         if self.rgb_color_space {
             Jp2kColorSpace::Rgb
@@ -29,7 +28,6 @@ impl Jp2kDecodeJob<'_> {
     }
 }
 
-/// A codec failure as [`WsiError::Jp2k`], carrying the codec's message.
 pub(crate) fn codec_error(error: impl std::fmt::Display) -> WsiError {
     WsiError::Jp2k(error.to_string())
 }

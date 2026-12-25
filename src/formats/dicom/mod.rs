@@ -9,14 +9,14 @@ use dicom_object::{DefaultDicomObject, OpenFileOptions};
 use dicom_parser::dataset::{lazy_read::LazyDataSetReader, LazyDataToken};
 use dicom_parser::stateful::decode::StatefulDecode;
 use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
-use j2k_core::BackendRequest;
 
 use crate::core::file_identity::FileIdentity;
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
+#[cfg(test)]
+use crate::core::registry::SlideReader;
 use crate::core::registry::{
     crop_rgb_interleaved_buffer, BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe,
-    ConfiguredProbeCache, DatasetReader, FormatProbe, ManagedSlideReader, ProbeConfidence,
-    ProbeResult, SlideReader,
+    ConfiguredProbeCache, FormatProbe, ManagedSlideReader, ProbeConfidence, ProbeResult,
 };
 use crate::core::types::*;
 use crate::error::WsiError;

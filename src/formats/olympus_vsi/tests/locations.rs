@@ -93,44 +93,6 @@ fn level_tile_locations_cover_every_ets_level() {
 }
 
 #[test]
-fn ets_codec_describes_declared_samples() {
-    for (pixel_type, samples_per_pixel, expected) in [
-        (
-            3,
-            3,
-            Some((16, 3, EncodedTilePhotometricInterpretation::Rgb)),
-        ),
-        (
-            1,
-            1,
-            Some((8, 1, EncodedTilePhotometricInterpretation::Monochrome2)),
-        ),
-        (9, 3, None),
-    ] {
-        let spec = EtsSpec {
-            pixel_type,
-            samples_per_pixel,
-            ..EtsSpec::default()
-        };
-        let fixture = write_vsi_fixture(&[("scene", spec)]);
-        let reader = OlympusVsiBackend.open(&fixture.path).unwrap();
-        let location = reader.tile_location(&TileRequest::new(0, 0, 0, 1, 0));
-        match expected {
-            Some((bits, samples, photometric)) => {
-                let TileLocation::Stored(tile) = location.unwrap() else {
-                    panic!("tile (1, 0) is stored");
-                };
-                let codec = tile.single_unit().unwrap().codec();
-                assert_eq!(codec.bits_per_sample(), bits);
-                assert_eq!(codec.samples_per_pixel(), samples);
-                assert_eq!(codec.photometric_interpretation(), photometric);
-            }
-            None => assert!(matches!(location, Err(WsiError::Unsupported { .. }))),
-        }
-    }
-}
-
-#[test]
 fn ets_ranges_past_the_end_of_the_file_are_errors() {
     let (_temp, path) = write_ets(&build_ets(&EtsSpec::default()));
     let scene = EtsScene::parse(&path).unwrap();

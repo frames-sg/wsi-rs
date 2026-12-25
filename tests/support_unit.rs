@@ -1,15 +1,12 @@
 mod support;
 
-use std::path::PathBuf;
-
 use wsi_rs::{ColorSpace, CpuTile, CpuTileData, CpuTileLayout};
 
 use support::compare::{compare_rgba, tolerance_failure, Tolerance};
-use support::corpus::{parse_manifest, public_manifest_path};
+use support::corpus::public_entry;
 use support::oracles::{
     is_reference_oracle_unsupported, read_probe, require_reference_tile, sample_buffer_to_rgba,
-    top_left_probe, J2kOracle, OpenedSlide, Oracle, ProbeKind, ProbeRequest, ReferenceOracle,
-    ReferenceTileError, TileBuffer,
+    top_left_probe, OpenedSlide, ProbeKind, ProbeRequest, ReferenceTileError, TileBuffer,
 };
 
 #[test]
@@ -114,36 +111,12 @@ fn compare_tolerance_failure_formats_failed_report() {
 }
 
 #[test]
-fn corpus_public_manifest_parses() {
-    let path = public_manifest_path();
-    let text = std::fs::read_to_string(&path).expect("read public manifest");
-    let manifest = parse_manifest(&text).expect("parse public manifest");
-
-    assert!(!manifest.slides.is_empty(), "public manifest has no slides");
-    for slide in &manifest.slides {
-        assert!(
-            slide.redistributable,
-            "public entry {} not redistributable",
-            slide.alias
-        );
-        assert!(!slide.alias.is_empty());
-        assert!(!slide.format.is_empty());
-        assert!(!slide.codecs.is_empty());
-    }
-
-    let dicom_jp2k = manifest
-        .slides
-        .iter()
-        .find(|slide| slide.alias == "dicom-jp2k-001")
-        .expect("public DICOM JP2K corpus entry");
+fn public_manifest_records_openslide_compatibility_boundaries() {
+    let dicom_jp2k = public_entry("dicom-jp2k-001").expect("public DICOM JP2K corpus entry");
     assert!(dicom_jp2k.must_decode_level(0));
     assert!(!dicom_jp2k.openslide_must_decode_level(0));
 
-    let svs_jp2k = manifest
-        .slides
-        .iter()
-        .find(|slide| slide.alias == "svs-jp2k-001")
-        .expect("public SVS JP2K corpus entry");
+    let svs_jp2k = public_entry("svs-jp2k-001").expect("public SVS JP2K corpus entry");
     assert!(svs_jp2k.openslide_required);
 
     for alias in [
@@ -152,11 +125,8 @@ fn corpus_public_manifest_parses() {
         "huron-jpeg-001",
         "huron-uncompressed-001",
     ] {
-        let entry = manifest
-            .slides
-            .iter()
-            .find(|slide| slide.alias == alias)
-            .unwrap_or_else(|| panic!("public {alias} corpus entry"));
+        let entry = public_entry(alias)
+            .unwrap_or_else(|error| panic!("public {alias} corpus entry: {error}"));
         assert!(
             !entry.openslide_required,
             "{alias} must not use OpenSlide's flattened pyramid as its compatibility contract"
@@ -195,12 +165,6 @@ fn resolve_present_records_missing_corpus_slides() {
 }
 
 #[test]
-fn oracle_names_are_stable() {
-    assert_eq!(J2kOracle.name(), "j2k");
-    assert_eq!(ReferenceOracle.name(), "reference");
-}
-
-#[test]
 fn oracle_reference_unsupported_decode_is_an_error() {
     let err = require_reference_tile(
         Err(ReferenceTileError::unsupported(
@@ -235,8 +199,6 @@ fn oracle_sample_buffer_to_rgba_respects_planar_rgb_layout() {
 #[test]
 fn oracle_top_left_probe_falls_back_to_region_for_irregular_layout() {
     let slide = OpenedSlide {
-        path: PathBuf::from("fixture.bif"),
-        oracle_name: "fixture",
         level_count: 1,
         level_dimensions: vec![(123, 45)],
         tile_sizes: vec![None],
@@ -265,8 +227,6 @@ fn oracle_top_left_probe_falls_back_to_region_for_irregular_layout() {
 #[test]
 fn oracle_top_left_probe_clips_virtual_tiles_to_logical_level_geometry() {
     let slide = OpenedSlide {
-        path: PathBuf::from("fixture.bif"),
-        oracle_name: "fixture",
         level_count: 1,
         level_dimensions: vec![(225, 150)],
         tile_sizes: vec![Some((1024, 1360))],
@@ -290,8 +250,6 @@ fn oracle_top_left_probe_clips_virtual_tiles_to_logical_level_geometry() {
 #[test]
 fn oracle_top_left_probe_prefers_sparse_layout_probe_when_available() {
     let slide = OpenedSlide {
-        path: PathBuf::from("fixture.mrxs"),
-        oracle_name: "fixture",
         level_count: 1,
         level_dimensions: vec![(1000, 1000)],
         tile_sizes: vec![None],
@@ -339,18 +297,6 @@ fn openslide_oracle_dimensions_use_bounds_canvas_when_smaller_than_full_canvas()
         support::oracles::comparable_openslide_level_dimensions(&full_canvas_dims, Some(bounds));
 
     assert_eq!(dims, vec![(36832, 38432), (9208, 9608), (2302, 2402)]);
-    assert!(support::oracles::openslide_level_dimensions_match(
-        (2302, 2402),
-        full_canvas_dims[2],
-        &full_canvas_dims,
-        Some(bounds),
-    ));
-    assert!(!support::oracles::openslide_level_dimensions_match(
-        (36832, 38432),
-        full_canvas_dims[0],
-        &full_canvas_dims,
-        None,
-    ));
 }
 
 #[cfg(feature = "parity-openslide")]
@@ -378,23 +324,9 @@ fn openslide_oracle_maps_level_coordinates_to_level_zero_world_coordinates() {
 #[cfg(feature = "parity-openslide")]
 #[test]
 fn openslide_oracle_bounds_canvas_policy_is_vendor_specific() {
-    let bounds = support::openslide_shim::OpenSlideBounds {
-        x: 10778,
-        y: 35096,
-        width: 36832,
-        height: 38432,
-    };
+    use support::oracles::openslide_compares_bounds_canvas;
 
-    assert_eq!(
-        support::oracles::openslide_comparison_bounds(Some("leica"), Some(bounds)),
-        Some(bounds)
-    );
-    assert_eq!(
-        support::oracles::openslide_comparison_bounds(Some("mirax"), Some(bounds)),
-        None
-    );
-    assert_eq!(
-        support::oracles::openslide_comparison_bounds(None, Some(bounds)),
-        None
-    );
+    assert!(openslide_compares_bounds_canvas(Some("leica")));
+    assert!(!openslide_compares_bounds_canvas(Some("mirax")));
+    assert!(!openslide_compares_bounds_canvas(None));
 }

@@ -11,13 +11,7 @@ pub(super) fn blit_fractional_saturating_u8(
     hit: &TileHit,
     shape: CompositionShape,
 ) {
-    // Select the sampling arithmetic once; the per-pixel loop then has no
-    // mode branches for LLVM to keep live across channels.
-    if hit.cairo_fixed_dest.is_some() {
-        blit_fractional::<true, false>(out, alpha, tile_data, &[], tile, hit, shape);
-    } else {
-        blit_fractional::<false, false>(out, alpha, tile_data, &[], tile, hit, shape);
-    }
+    blit_fractional::<false>(out, alpha, tile_data, &[], tile, hit, shape);
 }
 
 /// Whether a tile carries straight alpha that Pixman-compatible composition
@@ -29,27 +23,25 @@ pub(super) fn is_alpha_source(tile: &CpuTile) -> bool {
         && matches!(tile.data, CpuTileData::U8(_))
 }
 
-/// Color and coverage scratch for [`blit_premultiplied_rgba`], reused across
-/// the tiles of one region.
+/// Scratch reused across the tiles of one region.
 #[derive(Default)]
 pub(super) struct RgbaBandScratch {
     color: Vec<u8>,
     coverage: Vec<f32>,
-    /// Premultiplied color and coverage of an alpha source tile.
     source_color: Vec<u8>,
     source_coverage: Vec<u8>,
 }
 
-/// Unpacked pixels per band of [`blit_premultiplied_rgba`] (112 KiB scratch).
+/// Target pixels per band (112 KiB of band scratch). Clips wider than 1024
+/// pixels can exceed it.
 const RGBA_BAND_PIXELS: usize = 16 * 1024;
 /// Bands of at least this many rows leave `blit_fractional` room for its
 /// horizontal sampling table, which keeps interior runs vectorized.
 const RGBA_MIN_BAND_ROWS: usize = 16;
 
-/// Paint a Pixman-compatible canvas directly into premultiplied RGBA. Pixman
-/// contracts coverage to unorm8 after every source, so a byte retains the exact
-/// state. Bounded bands of the tile's clip reuse the existing float arithmetic
-/// without a full coverage image or another full-size image at completion.
+/// Paints a tile into premultiplied RGBA. Pixman contracts coverage to unorm8
+/// after every source, so an alpha byte retains the exact state. Bands avoid a
+/// full coverage image and a second full-size image at completion.
 pub(super) fn blit_premultiplied_rgba(
     out: &mut [u8],
     tile: &CpuTile,
@@ -67,10 +59,9 @@ pub(super) fn blit_premultiplied_rgba(
     )
 }
 
-/// [`blit_premultiplied_rgba`] with bands of about `band_pixels` clipped
-/// pixels and at least `min_rows` rows. Band placement shifts by whole pixels,
-/// so every output pixel keeps its source taps, weights and the complete
-/// clip's filter selection.
+/// `min_rows` applies before band heights are rebalanced, so bands can be
+/// shorter. Bands shift placement by whole pixels, so every output pixel
+/// keeps its source taps and weights.
 pub(super) fn blit_premultiplied_rgba_in_bands(
     out: &mut [u8],
     tile: &CpuTile,
@@ -120,7 +111,7 @@ pub(super) fn blit_premultiplied_rgba_in_bands(
     );
     let band_width = end_x - start_x;
     let band_rows = (band_pixels / band_width).max(min_rows).max(1);
-    // Even bands keep the last one as tall as the others.
+    // Rebalance heights to limit a thin final band.
     let bands = (end_y - start_y).div_ceil(band_rows);
     let band_rows = (end_y - start_y).div_ceil(bands);
     for band_start in (start_y..end_y).step_by(band_rows) {
@@ -154,7 +145,7 @@ pub(super) fn blit_premultiplied_rgba_in_bands(
                 .zip(alpha)
             {
                 rgb.copy_from_slice(&pixel[..3]);
-                *alpha = unorm8_to_float(pixel[3], true);
+                *alpha = unorm8_to_float(pixel[3]);
             }
         }
         let (band_color, band_alpha) = (&mut band_color[..pixels * 3], &mut band_alpha[..pixels]);
@@ -165,7 +156,7 @@ pub(super) fn blit_premultiplied_rgba_in_bands(
         };
         band_hit.cairo_fixed_dest = Some((x - start_x as f64, y - band_start as f64));
         if alpha_source {
-            blit_fractional::<true, true>(
+            blit_fractional::<true>(
                 band_color,
                 band_alpha,
                 color,
@@ -175,7 +166,7 @@ pub(super) fn blit_premultiplied_rgba_in_bands(
                 band_shape,
             );
         } else {
-            blit_fractional::<true, false>(
+            blit_fractional::<false>(
                 band_color,
                 band_alpha,
                 color,
@@ -249,7 +240,8 @@ fn fractional_clip(
 
 /// Whether a source placed at `dest` keeps every bilinear tap of the clipped
 /// paint area `[start, end)` inside the tile. Pixman then reduces SATURATE to
-/// OVER_REVERSE for an opaque source and selects its narrow 7-bit filter.
+/// OVER_REVERSE for an opaque source and selects its narrow 7-bit filter,
+/// whose integer truncation differs from float contraction.
 fn opaque_clip_covers_taps(
     dest: (f64, f64),
     start: (usize, usize),
@@ -269,8 +261,7 @@ pub(super) fn unpremultiply_rgba(pixels: &mut [u8]) {
     }
 }
 
-/// Converts one pixel's premultiplied `channels` to straight alpha, rounding
-/// to nearest. Zero `alpha` clears them; 255 and above leaves them unchanged.
+/// Converts premultiplied `channels` to straight alpha, rounding to nearest.
 #[inline]
 fn unpremultiply_pixel(channels: &mut [u8], alpha: u16) {
     if alpha == 0 {
@@ -283,8 +274,7 @@ fn unpremultiply_pixel(channels: &mut [u8], alpha: u16) {
 }
 
 /// SATURATE-composites a straight-alpha RGBA tile into RGB output with the
-/// source alpha as coverage. Cairo samples the premultiplied surface, so the
-/// color is premultiplied once here with exact unorm8 rounding.
+/// source alpha as coverage.
 pub(super) fn blit_alpha_source_saturating_u8(
     out: &mut [u8],
     alpha: &mut [f32],
@@ -305,11 +295,12 @@ pub(super) fn blit_alpha_source_saturating_u8(
     let mut color = Vec::new();
     let mut coverage = Vec::new();
     premultiply_rgba_source(rgba, &mut color, &mut coverage);
-    blit_fractional::<true, true>(out, alpha, &color, &coverage, tile, hit, shape);
+    blit_fractional::<true>(out, alpha, &color, &coverage, tile, hit, shape);
     Ok(())
 }
 
-fn blit_fractional<const PIXMAN: bool, const ALPHA: bool>(
+/// `ALPHA` is const to keep sampling branches out of the per-pixel loop.
+fn blit_fractional<const ALPHA: bool>(
     out: &mut [u8],
     alpha: &mut [f32],
     tile_data: &[u8],
@@ -325,7 +316,7 @@ fn blit_fractional<const PIXMAN: bool, const ALPHA: bool>(
         .unwrap_or((hit.dest_x_f64, hit.dest_y_f64));
     // The integral shortcut assumes an opaque source; alpha sources take the
     // general path, whose integral-position weights are exactly (1, 0).
-    if PIXMAN && !ALPHA && raster_dest.0.fract() == 0.0 && raster_dest.1.fract() == 0.0 {
+    if !ALPHA && raster_dest.0.fract() == 0.0 && raster_dest.1.fract() == 0.0 {
         let dest = (raster_dest.0 as i64, raster_dest.1 as i64);
         blit_integral_saturating(out, alpha, tile_data, tile, dest, shape);
         return;
@@ -338,13 +329,9 @@ fn blit_fractional<const PIXMAN: bool, const ALPHA: bool>(
     let out_row_stride = shape.width * channels;
     let tile_row_stride = tile_width as usize * channels;
 
-    // Pixman reduces SATURATE to OVER_REVERSE when an opaque source covers
-    // every bilinear tap in the clipped paint area. That selects its narrow
-    // 7-bit filter, whose integer truncation differs from float contraction.
     let source_x = start_x as f64 - raster_dest.0;
     let source_y = start_y as f64 - raster_dest.1;
-    if PIXMAN
-        && !ALPHA
+    if !ALPHA
         && hit.cairo_rgb24
         && opaque_clip_covers_taps(
             raster_dest,
@@ -400,14 +387,14 @@ fn blit_fractional<const PIXMAN: bool, const ALPHA: bool>(
         .saturating_mul(4_usize.saturating_sub(channels));
     let horizontal = (table_bytes <= spare_output).then(|| {
         (start_x..end_x)
-            .map(|x| sampling_axis(x, raster_dest.0, PIXMAN))
+            .map(|x| sampling_axis(x, raster_dest.0))
             .collect::<Vec<_>>()
     });
     for out_y in start_y..end_y {
-        let (y0, wy0, wy1) = sampling_axis(out_y, raster_dest.1, PIXMAN);
+        let (y0, wy0, wy1) = sampling_axis(out_y, raster_dest.1);
         let row0 = TileTap::axis(y0, tile_height, tile_row_stride, tile.width as usize);
         let row1 = TileTap::axis(y0 + 1, tile_height, tile_row_stride, tile.width as usize);
-        let interior_row = PIXMAN && !ALPHA && y0 >= 0 && y0 + 1 < tile_height;
+        let interior_row = !ALPHA && y0 >= 0 && y0 + 1 < tile_height;
         let mut resume_x = start_x;
         for out_x in start_x..end_x {
             if out_x < resume_x {
@@ -442,13 +429,12 @@ fn blit_fractional<const PIXMAN: bool, const ALPHA: bool>(
                 }
             }
             let (x0, wx0, wx1) = horizontal.as_ref().map_or_else(
-                || sampling_axis(out_x, raster_dest.0, PIXMAN),
+                || sampling_axis(out_x, raster_dest.0),
                 |horizontal| horizontal[out_x - start_x],
             );
             let dest_offset = out_y * out_row_stride + out_x * channels;
             let alpha_offset = out_y * shape.width + out_x;
             let dest_alpha = alpha[alpha_offset];
-            // A saturated destination takes nothing further from any source.
             if dest_alpha >= 1.0 {
                 continue;
             }
@@ -468,36 +454,26 @@ fn blit_fractional<const PIXMAN: bool, const ALPHA: bool>(
                 taps[2].weight(wx0 * wy1),
                 taps[3].weight(wx1 * wy1),
             ];
-            let source_alpha = if PIXMAN {
-                pixman_bilinear_interpolate(
-                    [
-                        taps[0].coverage::<ALPHA>(tile_alpha),
-                        taps[1].coverage::<ALPHA>(tile_alpha),
-                        taps[2].coverage::<ALPHA>(tile_alpha),
-                        taps[3].coverage::<ALPHA>(tile_alpha),
-                    ],
-                    weights,
-                )
-            } else {
-                weights[0] + weights[1] + weights[2] + weights[3]
-            };
+            let source_alpha = pixman_bilinear_interpolate(
+                [
+                    taps[0].coverage::<ALPHA>(tile_alpha),
+                    taps[1].coverage::<ALPHA>(tile_alpha),
+                    taps[2].coverage::<ALPHA>(tile_alpha),
+                    taps[3].coverage::<ALPHA>(tile_alpha),
+                ],
+                weights,
+            );
             if source_alpha <= 0.0 {
                 continue;
             }
-            // OpenSlide paints irregular tilemaps with Cairo's SATURATE
-            // operator: source coverage may fill only the destination's
-            // remaining alpha instead of replacing pixels already painted by
-            // an earlier tile. Regular/integral blits never enter this path.
+            // OpenSlide paints irregular tilemaps with Cairo's SATURATE operator, which
+            // fills only the destination's remaining alpha and never replaces pixels an
+            // earlier tile painted.
             let source_factor = ((1.0 - dest_alpha) / source_alpha).min(1.0);
-            let out_alpha = if PIXMAN {
-                source_alpha.mul_add(source_factor, dest_alpha)
-            } else {
-                source_alpha * source_factor + dest_alpha
-            }
-            .min(1.0);
+            let out_alpha = source_alpha.mul_add(source_factor, dest_alpha).min(1.0);
 
             for channel in 0..channels {
-                let sample = |tap: TileTap| unorm8_to_float(tap.sample(tile_data, channel), PIXMAN);
+                let sample = |tap: TileTap| unorm8_to_float(tap.sample(tile_data, channel));
                 let samples = [
                     sample(taps[0]),
                     sample(taps[1]),
@@ -505,37 +481,18 @@ fn blit_fractional<const PIXMAN: bool, const ALPHA: bool>(
                     sample(taps[3]),
                 ];
                 let destination = out[dest_offset + channel];
-                let value = if PIXMAN {
-                    let source_premult = pixman_bilinear_interpolate(samples, weights);
-                    source_premult.mul_add(source_factor, unorm8_to_float(destination, true))
-                } else {
-                    let source_premult = samples[0] * weights[0]
-                        + samples[1] * weights[1]
-                        + samples[2] * weights[2]
-                        + samples[3] * weights[3];
-                    let dest_premult = (destination as f32 / 255.0) * dest_alpha;
-                    let out_premult = source_premult * source_factor + dest_premult;
-                    if out_alpha > 0.0 {
-                        out_premult / out_alpha
-                    } else {
-                        0.0
-                    }
-                };
+                let source_premult = pixman_bilinear_interpolate(samples, weights);
+                let value = source_premult.mul_add(source_factor, unorm8_to_float(destination));
                 out[dest_offset + channel] = contract_pixman_unorm8(value);
             }
-            alpha[alpha_offset] = if PIXMAN {
-                unorm8_to_float(contract_pixman_unorm8(out_alpha), true)
-            } else {
-                out_alpha
-            };
+            alpha[alpha_offset] = unorm8_to_float(contract_pixman_unorm8(out_alpha));
         }
     }
 }
 
-/// Finds the run starting at `index` of the blit's horizontal sampling table
-/// whose pixels sample consecutive in-bounds source columns with the first
-/// pixel's weights and still have zero coverage. `alpha_row` is aligned with
-/// the table. Returns the first source column, the weights and the length.
+/// Finds the run from `index` with consecutive in-bounds source columns, equal
+/// weights and zero coverage. `alpha_row` aligns with `horizontal`. Returns
+/// the first source column, its weights and the run length.
 #[inline(always)]
 fn find_interior_run(
     horizontal: &[(i64, f32, f32)],
@@ -580,20 +537,18 @@ fn blit_opaque_interior_run(
             rows[1][index],
             rows[1][index + channels],
         ]
-        .map(|sample| unorm8_to_float(sample, true));
+        .map(unorm8_to_float);
         let source_premult = pixman_bilinear_interpolate(samples, weights);
         *destination = contract_pixman_unorm8(
-            source_premult.mul_add(source_factor, unorm8_to_float(*destination, true)),
+            source_premult.mul_add(source_factor, unorm8_to_float(*destination)),
         );
     }
-    alpha.fill(unorm8_to_float(contract_pixman_unorm8(out_alpha), true));
+    alpha.fill(unorm8_to_float(contract_pixman_unorm8(out_alpha)));
 }
 
-/// Pixman-exact SATURATE for an integral placement. Every output pixel samples
-/// one source pixel with unit weight, so the bilinear arithmetic reduces to
-/// this per-pixel form: covered pixels keep their value, uncovered pixels copy
-/// the source exactly (`contract(s / 255) == s`), and partially covered pixels
-/// blend with the remaining coverage.
+/// Pixman-exact SATURATE for an integral placement. Each output pixel samples
+/// one source pixel with unit weight, and `contract(s / 255) == s` lets
+/// uncovered pixels copy the source exactly.
 fn blit_integral_saturating(
     out: &mut [u8],
     alpha: &mut [f32],
@@ -609,7 +564,7 @@ fn blit_integral_saturating(
         return;
     };
     let tile_row_stride = tile.width as usize * channels;
-    let opaque = unorm8_to_float(u8::MAX, true);
+    let opaque = unorm8_to_float(u8::MAX);
     for row in 0..clip.height() {
         let source_row = (clip.source_y + row) * tile_row_stride;
         let alpha_row = (clip.y0 + row) * shape.width;
@@ -640,11 +595,11 @@ fn blit_integral_saturating(
             let factor = (1.0 - dest_alpha).min(1.0);
             let out_alpha = 1.0_f32.mul_add(factor, dest_alpha).min(1.0);
             for channel in 0..channels {
-                let value = unorm8_to_float(tile_data[source + channel], true)
-                    .mul_add(factor, unorm8_to_float(out[target + channel], true));
+                let value = unorm8_to_float(tile_data[source + channel])
+                    .mul_add(factor, unorm8_to_float(out[target + channel]));
                 out[target + channel] = contract_pixman_unorm8(value);
             }
-            alpha[pixel] = unorm8_to_float(contract_pixman_unorm8(out_alpha), true);
+            alpha[pixel] = unorm8_to_float(contract_pixman_unorm8(out_alpha));
         }
     }
 }
@@ -708,7 +663,7 @@ impl TileTap {
             if self.mask == 0 {
                 0.0
             } else {
-                unorm8_to_float(tile_alpha[self.pixel], true)
+                unorm8_to_float(tile_alpha[self.pixel])
             }
         } else {
             f32::from(self.mask & 1)
@@ -721,17 +676,11 @@ impl TileTap {
     }
 }
 
-fn sampling_axis(out: usize, dest: f64, pixman: bool) -> (i64, f32, f32) {
+fn sampling_axis(out: usize, dest: f64) -> (i64, f32, f32) {
     let source = out as f64 - dest;
     let low = source.floor() as i64;
-    let fraction = source - low as f64;
-    let high_weight = fraction as f32;
-    let low_weight = if pixman {
-        1.0_f32 - high_weight
-    } else {
-        (1.0 - fraction) as f32
-    };
-    (low, low_weight, high_weight)
+    let high_weight = (source - low as f64) as f32;
+    (low, 1.0_f32 - high_weight, high_weight)
 }
 
 #[cfg(test)]
@@ -755,42 +704,10 @@ pub(super) fn unpremultiply_u8(pixels: &mut [u8], alpha: &[f32], channels: usize
     }
 }
 
-/// Straight RGBA from premultiplied RGB and its composed coverage, with the
-/// same per-pixel arithmetic as [`unpremultiply_u8`] and a Pixman alpha byte.
-pub(super) fn unpremultiplied_rgba_u8(premultiplied: &[u8], alpha: &[f32]) -> Vec<u8> {
-    let mut rgba = vec![0u8; alpha.len() * 4];
-    if alpha.iter().all(|&coverage| coverage == 1.0) {
-        for (target, source) in rgba
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(premultiplied.as_chunks::<3>().0)
-        {
-            target.copy_from_slice(&[source[0], source[1], source[2], u8::MAX]);
-        }
-        return rgba;
-    }
-    for ((target, source), &coverage) in rgba
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(premultiplied.as_chunks::<3>().0)
-        .zip(alpha)
-    {
-        target[3] = contract_pixman_unorm8(coverage);
-        target[..3].copy_from_slice(source);
-        unpremultiply_pixel(&mut target[..3], (coverage * 255.0).round() as u16);
-    }
-    rgba
-}
-
+/// Pixman multiplies by the rounded reciprocal, which can differ from dividing.
 #[inline]
-pub(super) fn unorm8_to_float(value: u8, pixman_float_sampling: bool) -> f32 {
-    if pixman_float_sampling {
-        value as f32 * (1.0_f32 / 255.0_f32)
-    } else {
-        value as f32 / 255.0_f32
-    }
+pub(super) fn unorm8_to_float(value: u8) -> f32 {
+    value as f32 * (1.0_f32 / 255.0_f32)
 }
 
 pub(super) fn contract_pixman_unorm8(value: f32) -> u8 {

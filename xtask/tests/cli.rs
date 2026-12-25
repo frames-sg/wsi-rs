@@ -34,6 +34,29 @@ mod unix {
 
     use super::*;
 
+    /// Makes the fake cargo list the ignored tests that the corpus runs select. Handwritten, so a
+    /// run that selects a renamed or unlisted test fails.
+    const CORPUS_LISTING: &str = r#"
+case "$*" in
+    *"--list"*) printf '%s: test\n' \
+        public_brightfield_color_sanity_svs_ndpi_dicom \
+        svs_and_ndpi_overview_color_matches_openslide \
+        public_argos_slides_expose_sparse_pyramids_z_planes_and_associated_images \
+        public_huron_jpeg_and_uncompressed_slides_decode_with_associated_images \
+        local_huron_uncompressed_tiles_pass_through_at_their_locations \
+        preflight \
+        j2k_cpu_vs_reference_within_tolerance \
+        dicom_public_corpus_decodes_with_wsi_rs \
+        dicom_public_corpus_matches_openslide_within_tolerance \
+        aperio_jpeg_probe \
+        aperio_jpeg_other_probe \
+        aperio_jp2k_probe \
+        fixture::opens_public_dicom_folder_and_member_with_matching_levels_when_available \
+        fixture::opens_olympus_vsi_when_corpus_is_available \
+        vendor_native_pixels_match_independent_reference;;
+esac
+"#;
+
     struct FakeRepository {
         _directory: tempfile::TempDir,
         _tools: tempfile::TempDir,
@@ -331,7 +354,6 @@ EOF
 
     #[test]
     fn conformance_suites_select_exact_tests_and_required_features() {
-        // How each run selects among a target's ignored tests.
         enum Pick {
             Prefix(&'static str),
             Exact(&'static str),
@@ -403,6 +425,7 @@ EOF
                 ]
                 .into_iter()
                 .map(|name| ("--lib", Pick::Exact(name)))
+                .chain([("--test real_wsi_behavior", Pick::Prefix("hamamatsu1_"))])
                 .collect(),
                 None,
             ),
@@ -417,7 +440,6 @@ EOF
         ];
         for (suite, selections, features) in suites {
             let fixture = FakeRepository::new();
-            // Every listing offers each selection a match plus near misses.
             let mut listed = vec!["unrelated::test".to_string()];
             for (_, pick) in &selections {
                 match pick {
@@ -462,8 +484,7 @@ EOF
                 "{suite}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            // The VMU lane first builds the release shim, then names it to
-            // both of its test invocations.
+            // One build line, then the shim path on both the list and run invocations.
             let shim_lines = if suite == "vmu" {
                 let library = if cfg!(target_os = "macos") {
                     "libwsi_rs_openslide_shim.dylib"
@@ -674,16 +695,7 @@ EOF
     fn engineering_commands_execute_their_complete_orchestration_contracts() {
         let fixture = FakeRepository::new();
         let script = fs::read_to_string(&fixture.cargo).unwrap();
-        let script = format!(
-            "{script}{}",
-            r#"
-case "$*" in
-    *"--test real_wsi_behavior"*"--list"*) printf '%s\n' 'real_slide_probe: test' 'other_real_slide_probe: test';;
-    *"--list"*) printf '%s\n' 'public_brightfield_color_sanity_svs_ndpi_dicom: test' 'svs_and_ndpi_overview_color_matches_openslide: test' 'public_argos_slides_expose_sparse_pyramids_z_planes_and_associated_images: test' 'public_huron_jpeg_and_uncompressed_slides_decode_with_associated_images: test' 'preflight: test' 'j2k_cpu_vs_reference_within_tolerance: test' 'dicom_public_corpus_decodes_with_wsi_rs: test' 'dicom_public_corpus_matches_openslide_within_tolerance: test' 'fixture::opens_public_dicom_folder_and_member_with_matching_levels_when_available: test' 'fixture::opens_olympus_vsi_when_corpus_is_available: test' 'vendor_native_pixels_match_independent_reference: test';;
-esac
-"#
-        );
-        write_executable(&fixture.cargo, &script);
+        write_executable(&fixture.cargo, &format!("{script}{CORPUS_LISTING}"));
         for (task, arguments) in [
             ("ci", vec![]),
             ("test", vec![]),
@@ -805,19 +817,11 @@ esac
     #[test]
     fn corpus_coverage_instruments_every_parity_corpus_run() {
         let fixture = FakeRepository::new();
-        let script = format!(
-            "{}{}",
-            fs::read_to_string(&fixture.cargo).unwrap(),
-            r#"
-case "$*" in
-    *"--test real_wsi_behavior"*"--list"*) printf '%s\n' 'real_slide_probe: test' 'other_real_slide_probe: test';;
-    *"--list"*) printf '%s\n' 'public_brightfield_color_sanity_svs_ndpi_dicom: test' 'svs_and_ndpi_overview_color_matches_openslide: test' 'public_argos_slides_expose_sparse_pyramids_z_planes_and_associated_images: test' 'public_huron_jpeg_and_uncompressed_slides_decode_with_associated_images: test' 'preflight: test' 'j2k_cpu_vs_reference_within_tolerance: test' 'dicom_public_corpus_decodes_with_wsi_rs: test' 'dicom_public_corpus_matches_openslide_within_tolerance: test' 'fixture::opens_public_dicom_folder_and_member_with_matching_levels_when_available: test' 'fixture::opens_olympus_vsi_when_corpus_is_available: test' 'vendor_native_pixels_match_independent_reference: test';;
-esac
-"#
-        );
-        write_executable(&fixture.cargo, &script);
-        let aliases = "argos-001,huron-jpeg-001,dicom-jp2k-001,olympus-vsi-001";
-        let runs = |task: &str, runner: &str| {
+        let script = fs::read_to_string(&fixture.cargo).unwrap();
+        write_executable(&fixture.cargo, &format!("{script}{CORPUS_LISTING}"));
+        let aliases =
+            "argos-001,huron-uncompressed-001,svs-001,svs-jp2k-001,dicom-jp2k-001,olympus-vsi-001";
+        let runs = |task: &str, runner: &str, aliases: &str| {
             fs::write(&fixture.log_path, "").unwrap();
             let output = fixture
                 .command()
@@ -837,20 +841,25 @@ esac
                 .collect::<Vec<_>>()
         };
 
-        let parity = runs("parity-corpus-test", " test --locked ");
+        let parity = runs("parity-corpus-test", " test --locked ", aliases);
         let coverage = runs(
             "coverage",
             " llvm-cov --no-clean --lcov --output-path target/coverage-corpus-step.lcov --locked ",
+            aliases,
         );
 
         assert_eq!(parity, coverage);
         for expected in [
             "--test argos_huron -- public_argos_",
             "--test argos_huron -- public_huron_",
+            "--test argos_huron -- local_huron_",
             "--test openslide_parity --features parity-openslide -- preflight --exact --ignored",
+            "--test dicom_parity -- dicom_public_corpus_decodes_with_wsi_rs --exact --ignored",
+            "--test dicom_parity --features parity-openslide -- dicom_public_corpus_matches_",
             "--test real_wsi_behavior -- --ignored --list",
-            "--test real_wsi_behavior -- real_slide_probe --exact --ignored --test-threads=1",
-            "--test real_wsi_behavior -- other_real_slide_probe --exact --ignored --test-threads=1",
+            "--test real_wsi_behavior -- aperio_jpeg_probe --exact --ignored --test-threads=1",
+            "--test real_wsi_behavior -- aperio_jpeg_other_probe --exact --ignored --test-threads=1",
+            "--test real_wsi_behavior -- aperio_jp2k_probe --exact --ignored --test-threads=1",
             "--lib -- fixture::opens_public_dicom_folder_and_member_with_matching_levels_when_available --exact --ignored --test-threads=1",
             "--lib -- fixture::opens_olympus_vsi_when_corpus_is_available --exact",
             "--test vendor_reference -- vendor_native_pixels_match_independent_reference --exact",
@@ -860,6 +869,21 @@ esac
                 "missing `{expected}` in {coverage:#?}"
             );
         }
+
+        let raw_codestream = runs(
+            "parity-corpus-test",
+            " test --locked ",
+            "raw-jp2k-rgb-nomct",
+        );
+        assert_eq!(
+            raw_codestream,
+            [
+                "--test openslide_parity --features parity-openslide -- --ignored --list",
+                "--test openslide_parity --features parity-openslide -- preflight --exact --ignored --test-threads=1",
+                "--test j2k_parity -- --ignored --list",
+                "--test j2k_parity -- j2k_cpu_vs_reference_within_tolerance --exact --ignored --test-threads=1",
+            ]
+        );
     }
 
     fn write_executable(path: &Path, contents: &str) {

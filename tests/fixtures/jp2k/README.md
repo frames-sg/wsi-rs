@@ -51,6 +51,5 @@ Python tests use its five logical tiles to check shared compressed bytes and edg
 
 ## Corrupt Codestreams
 
-`truncated_tall_tag_tree.j2k` is a 166-byte codestream whose packet data ends early. It is not
-generated. `open_rejects_truncated_packet_data_during_reduction_probing` checks that opening it
-fails instead of probing past the end.
+`truncated_tall_tag_tree.j2k` is a non-generated 166-byte codestream whose packet data ends early.
+It is used by `open_rejects_truncated_packet_data_during_reduction_probing`.

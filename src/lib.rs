@@ -111,7 +111,6 @@
 //! Reads that return tiles in CPU memory decode on the CPU in every build.
 #![deny(unsafe_code)]
 
-/// Compiles the README's Rust examples as doc tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
@@ -150,7 +149,6 @@ pub fn fuzz_parse_xml(input: &str) -> Result<(), WsiError> {
     decode::xml::parse_xml(input).map(drop)
 }
 
-// Multi-dimensional API
 pub use core::registry::{
     DatasetReader, FormatProbe, FormatRegistry, ProbeConfidence, ProbeResult, Slide,
     SlideLimitError, SlideLimits, SlideOpenOptions, SlideReadContext, SlideReader,

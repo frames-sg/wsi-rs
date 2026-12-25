@@ -1,6 +1,7 @@
 use super::super::*;
-use super::fixtures::MiraxFixture;
+use super::fixtures::{encode_jpeg, error, position_buffer, with_comment_segments, MiraxFixture};
 use crate::core::cache::CacheConfig;
+use crate::core::execution_telemetry::{test_count, Event};
 use crate::core::registry::Slide;
 
 #[test]
@@ -59,6 +60,76 @@ fn concurrent_mirax_batches_share_one_source_miss() {
         }
     });
     assert_eq!(reader.slide.probe.decodes(), 1);
+}
+
+#[test]
+fn mirax_batch_dispatches_only_for_several_sources_left_to_decode() {
+    let fixture = MiraxFixture::complete();
+    let open = || MiraxReader {
+        slide: Arc::new(MiraxSlide::parse(&fixture.path).unwrap()),
+    };
+    let (reader, reference) = (open(), open());
+    let [cached, first, second, third] =
+        [(0, 0), (1, 0), (2, 0), (0, 1)].map(|(col, row)| TileRequest::new(0, 0, 0, col, row));
+    reader.read_tile_cpu(&cached).unwrap();
+
+    let parallel = u64::from(crate::core::batch::cpu_worker_count() > 1);
+    for (case, reqs, dispatches) in [
+        ("one miss", vec![cached.clone(), first.clone()], 0),
+        ("no misses", vec![first, cached.clone()], 0),
+        ("two misses", vec![second, third, cached], parallel),
+    ] {
+        let before = test_count(Event::CpuPoolDispatches);
+        let tiles = reader.read_tiles_cpu(&reqs).unwrap();
+        assert_eq!(
+            test_count(Event::CpuPoolDispatches) - before,
+            dispatches,
+            "{case}"
+        );
+        assert_eq!(tiles.len(), reqs.len(), "{case}");
+        for (req, tile) in reqs.iter().zip(&tiles) {
+            let expected = reference.read_tile_cpu(req).unwrap();
+            assert_eq!(tile.as_u8(), expected.as_u8(), "{case}");
+        }
+    }
+    assert_eq!(reader.slide.probe.decodes(), 4);
+}
+
+#[test]
+fn reversed_mirax_batches_decode_their_own_source_before_waiting() {
+    let fixture = MiraxFixture::complete();
+    let mut slide = MiraxSlide::parse(&fixture.path).unwrap();
+    // Each batch claims its first source before either claims its second.
+    if crate::core::batch::cpu_worker_count() > 1 {
+        slide
+            .probe
+            .set_miss_barrier(Arc::new(std::sync::Barrier::new(2)));
+    }
+    let reader = MiraxReader {
+        slide: Arc::new(slide),
+    };
+    let reqs = [
+        TileRequest::new(0, 0, 0, 0, 0),
+        TileRequest::new(0, 0, 0, 1, 0),
+    ];
+    let reversed = [reqs[1].clone(), reqs[0].clone()];
+    let read = |reqs: &[TileRequest]| {
+        let before = test_count(Event::CpuPoolDispatches);
+        let tiles = reader.read_tiles_cpu(reqs).unwrap();
+        (tiles, test_count(Event::CpuPoolDispatches) - before)
+    };
+    std::thread::scope(|scope| {
+        let forward = scope.spawn(|| read(&reqs));
+        let backward = scope.spawn(|| read(&reversed));
+        let (forward, forward_dispatches) = forward.join().unwrap();
+        let (backward, backward_dispatches) = backward.join().unwrap();
+        assert_eq!((forward_dispatches, backward_dispatches), (0, 0));
+        assert_eq!((forward.len(), backward.len()), (2, 2));
+        for (forward, backward) in forward.iter().zip(backward.iter().rev()) {
+            assert_eq!(forward.as_u8(), backward.as_u8());
+        }
+    });
+    assert_eq!(reader.slide.probe.decodes(), 2);
 }
 
 #[test]
@@ -379,10 +450,7 @@ fn associated_images_decode_cache_and_report_missing_names() {
     assert_eq!(encoding.compression, crate::core::types::Compression::Jpeg);
     assert_eq!(
         (encoding.decoded_bytes, encoding.encoded_bytes),
-        (
-            Some(12 * 8 * 3),
-            Some(super::fixtures::encode_jpeg(12, 8, 200).len() as u64)
-        )
+        (Some(12 * 8 * 3), Some(encode_jpeg(12, 8, 200).len() as u64))
     );
     assert_eq!(reader.associated_encoding("overview").unwrap(), None);
 }
@@ -401,6 +469,35 @@ fn public_slide_composes_region_across_sparse_nonhierarchical_positions() {
     assert_eq!(&pixels[2 * 3..3 * 3], &[0, 0, 0]);
     assert_eq!(&pixels[3 * 3..4 * 3], &[0, 0, 0]);
     assert_ne!(&pixels[4 * 3..5 * 3], &[0, 0, 0]);
+}
+
+#[test]
+fn compressed_stitching_positions_compose_like_the_raw_position_buffer() {
+    use std::io::Write;
+
+    let across_gap = RegionRequest::new(0, 0, 0, (14, 0), (8, 8));
+    let raw = MiraxFixture::complete();
+    let expected = Slide::open(&raw.path)
+        .unwrap()
+        .read_region(&across_gap)
+        .unwrap();
+
+    let fixture = MiraxFixture::complete();
+    let source = fixture.complete_slidedat();
+    fixture.write_slidedat(&source.replacen(
+        VALUE_VIMSLIDE_POSITION_BUFFER,
+        VALUE_STITCHING_INTENSITY_LAYER,
+        1,
+    ));
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&position_buffer()).unwrap();
+    fixture.replace_nonhier_record(0, &encoder.finish().unwrap());
+    let actual = Slide::open(&fixture.path)
+        .unwrap()
+        .read_region(&across_gap)
+        .unwrap();
+
+    assert_eq!(actual.as_u8(), expected.as_u8());
 }
 
 fn open_public_slide() -> (MiraxFixture, Slide) {
@@ -504,7 +601,6 @@ fn poisoned_private_caches_recover_without_changing_output() {
 fn associated_record_open_errors_retain_the_missing_path() {
     let fixture = MiraxFixture::complete();
     let _parsed = MiraxSlide::parse(&fixture.path).expect("parse synthetic MIRAX");
-    // A handle reusing the parsed index opens data files on first read.
     let reused = MiraxSlide::parse(&fixture.path).expect("reuse synthetic MIRAX index");
     let missing = std::fs::canonicalize(&fixture.data_path).expect("resolve MIRAX data file");
     std::fs::remove_file(&missing).expect("remove MIRAX data file");
@@ -520,7 +616,6 @@ fn associated_record_open_errors_retain_the_missing_path() {
 fn replaced_data_file_is_refused_instead_of_read() {
     let fixture = MiraxFixture::complete();
     let parsed = MiraxSlide::parse(&fixture.path).expect("parse synthetic MIRAX");
-    // A handle reusing the parsed index opens data files on first read.
     let reused = MiraxSlide::parse(&fixture.path).expect("reuse synthetic MIRAX index");
     assert!(Arc::ptr_eq(&parsed.shared, &reused.shared));
     let data_path = std::fs::canonicalize(&fixture.data_path).expect("resolve MIRAX data file");
@@ -548,7 +643,6 @@ fn replaced_data_file_is_refused_instead_of_read() {
             "unexpected error: {error:?}"
         );
     }
-    // The handle that parsed the index keeps reading the file it opened.
     parsed
         .read_associated("macro")
         .expect("read the originally opened data file");
@@ -610,7 +704,6 @@ fn mirax_opens_under_different_limits_parse_separately() {
     .unwrap();
     assert!(!Arc::ptr_eq(&default.shared, &smaller_regions.shared));
 
-    // An index parsed under looser limits must not admit a stricter open.
     let strict = crate::SlideLimits::default()
         .with_tile_index_bytes(1)
         .unwrap();
@@ -621,6 +714,35 @@ fn mirax_opens_under_different_limits_parse_separately() {
             ..
         })
     ));
+}
+
+#[test]
+fn associated_records_read_at_open_respect_the_encoded_unit_limit() {
+    let fixture = MiraxFixture::complete();
+    // The dimension probe ends before the frame header, so opening reads the
+    // whole record.
+    let jpeg = with_comment_segments(&encode_jpeg(12, 8, 200), 1);
+    fixture.replace_nonhier_record(1, &jpeg);
+    let open = |encoded_unit_bytes| {
+        let limits = crate::SlideLimits::default()
+            .with_encoded_unit_bytes(encoded_unit_bytes)
+            .unwrap();
+        parse_with_limits(&fixture.path, limits)
+    };
+
+    let slide = open(jpeg.len() as u64).unwrap();
+    assert_eq!(
+        slide.shared.dataset.associated_images["macro"].dimensions,
+        (12, 8)
+    );
+    let error = error(open(jpeg.len() as u64 - 1));
+    assert!(
+        matches!(
+            &error,
+            WsiError::InvalidSlide { message, .. } if message.contains("byte safety limit")
+        ),
+        "unexpected error: {error:?}"
+    );
 }
 
 #[test]

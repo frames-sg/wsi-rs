@@ -18,7 +18,6 @@ pub(super) fn assemble_unit(reader: &TiffPixelReader, unit: &EncodedUnit) -> Vec
     })
 }
 
-/// Asserts that `req`'s single unit assembles to the raw compressed tile.
 pub(super) fn assert_location_round_trip(
     reader: &TiffPixelReader,
     req: &TileRequest,
@@ -33,7 +32,6 @@ pub(super) fn assert_location_round_trip(
         raw.data(),
         "assembled location of {req:?} differs from the raw tile"
     );
-    // Same bytes, so the raw tile must describe the same image and region.
     assert_eq!(
         (raw.width(), raw.height()),
         unit.stored_size(),
@@ -72,6 +70,22 @@ fn gray_ramp(width: u32, height: u32, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// Applies TIFF Predictor 2 to rows of `width` 8-bit samples.
+fn horizontal_difference(pixels: &[u8], width: usize) -> Vec<u8> {
+    pixels
+        .chunks(width)
+        .flat_map(|row| {
+            (0..width).map(move |x| {
+                if x == 0 {
+                    row[0]
+                } else {
+                    row[x].wrapping_sub(row[x - 1])
+                }
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn tiled_jpeg_locations_assemble_to_the_raw_tiles() {
     let tiles = [
@@ -94,8 +108,6 @@ fn tiled_jpeg_locations_assemble_to_the_raw_tiles() {
 
 #[test]
 fn edge_tiles_report_the_size_their_stream_is_encoded_at() {
-    // Some writers encode a right or bottom edge tile at its clipped size
-    // instead of the full tile size; the stream's own header says which.
     let clipped_jpeg = encode_solid_rgb_jpeg(12, 10, [200, 10, 30]);
     let reader =
         build_tiled_encoded_reader(12, 10, 16, 16, &[clipped_jpeg], Compression::Jpeg, 7, 3, 6);
@@ -117,7 +129,6 @@ fn edge_tiles_report_the_size_their_stream_is_encoded_at() {
     let (unit, _) = assert_location_round_trip(&reader, &request(0, 0));
     assert_eq!(unit.stored_size(), (16, 12));
 
-    // A full-size edge stream keeps the tile size, padding included.
     let padded_jpeg = encode_solid_rgb_jpeg(16, 16, [10, 200, 30]);
     let reader =
         build_tiled_encoded_reader(12, 10, 16, 16, &[padded_jpeg], Compression::Jpeg, 7, 3, 6);
@@ -125,7 +136,6 @@ fn edge_tiles_report_the_size_their_stream_is_encoded_at() {
     assert_eq!(unit.stored_size(), (16, 16));
     assert_eq!(raw.tile_region(), PixelRect::new(0, 0, 12, 10));
 
-    // Raw reads also accept an edge stream larger than the tile tags.
     let oversized_jpeg = encode_solid_rgb_jpeg(20, 18, [30, 30, 200]);
     let reader = build_tiled_encoded_reader(
         12,
@@ -158,7 +168,6 @@ fn edge_tiles_report_the_size_their_stream_is_encoded_at() {
     let (unit, _) = assert_location_round_trip(&reader, &request(0, 0));
     assert_eq!(unit.stored_size(), (12, 10));
 
-    // A J2K tile wrapped in a JP2 file, which raw reads inspect through.
     let codestream = include_bytes!("../../../../../tests/fixtures/jp2k/rgb_nomct.j2k");
     let reader = build_tiled_encoded_reader(
         16,
@@ -204,8 +213,7 @@ fn edge_tiles_report_the_size_their_stream_is_encoded_at() {
     let (unit, _) = assert_location_round_trip(&reader, &request(0, 0));
     assert_eq!(unit.stored_size(), (12, 10));
 
-    // A JP2 file longer than the bounded reads, here through a trailing
-    // free box, is inspected through its codestream box.
+    // A trailing free box makes the JP2 file longer than both bounded reads.
     let mut long_jp2 = jp2_wrapped(codestream, (16, 12), 3);
     long_jp2.extend_from_slice(&(8u32 + 70_000).to_be_bytes());
     long_jp2.extend_from_slice(b"free");
@@ -224,15 +232,12 @@ fn edge_tiles_report_the_size_their_stream_is_encoded_at() {
     let (unit, _) = assert_location_round_trip(&reader, &request(0, 0));
     assert_eq!(unit.stored_size(), (16, 12));
 
-    // A stream whose size cannot be read keeps the tile tag size.
     let reader =
         build_tiled_encoded_reader(12, 10, 16, 16, &[vec![7; 64]], Compression::Jpeg, 7, 3, 6);
     let location = tile_location(&reader, &request(0, 0));
     assert_eq!(single_unit(&location).stored_size(), (16, 16));
 }
 
-/// `codestream` inside a minimal JP2 file: signature, file type, a header
-/// with the image size and sRGB color, then the codestream box.
 fn jp2_wrapped(codestream: &[u8], (width, height): (u32, u32), components: u16) -> Vec<u8> {
     let boxed = |kind: &[u8; 4], payload: &[u8]| {
         let mut out = (8 + payload.len() as u32).to_be_bytes().to_vec();
@@ -341,18 +346,7 @@ fn uncompressed_rgb_tiles_pass_through_as_the_decoded_samples() {
 #[test]
 fn predictor_tiles_report_the_predictor_and_pass_through_decoded() {
     let pixels = gray_ramp(8, 8, 11);
-    let differenced: Vec<u8> = pixels
-        .chunks(8)
-        .flat_map(|row| {
-            (0..8).map(move |x| {
-                if x == 0 {
-                    row[0]
-                } else {
-                    row[x].wrapping_sub(row[x - 1])
-                }
-            })
-        })
-        .collect();
+    let differenced = horizontal_difference(&pixels, 8);
     let spec = TiledTiffSpec::new(8, 8, (8, 8), 8).tag(317, 2);
     let file = spec.write(&[deflate(&differenced)]);
     let reader = spec.reader(&file, Compression::Deflate);
@@ -408,7 +402,6 @@ fn planar_tiles_list_one_unit_per_sample_plane_and_interleave_raw_samples() {
         assert_eq!(&assemble_unit(&reader, unit), plane);
     }
 
-    // Raw reads interleave the planes into the tile's exact samples.
     let raw = reader.read_raw_compressed_tile(&req).unwrap();
     assert_eq!(raw.compression(), Compression::None);
     assert_eq!((raw.width(), raw.height()), (8, 8));
@@ -425,18 +418,7 @@ fn planar_predictor_tiles_undo_the_predictor_per_plane() {
     let planes: Vec<Vec<u8>> = (0..3u8).map(|plane| gray_ramp(8, 8, plane * 50)).collect();
     let differenced: Vec<Vec<u8>> = planes
         .iter()
-        .map(|plane| {
-            let rows = plane.chunks(8).flat_map(|row| {
-                (0..8).map(move |x| {
-                    if x == 0 {
-                        row[0]
-                    } else {
-                        row[x].wrapping_sub(row[x - 1])
-                    }
-                })
-            });
-            deflate(&rows.collect::<Vec<u8>>())
-        })
+        .map(|plane| deflate(&horizontal_difference(plane, 8)))
         .collect();
     let spec = TiledTiffSpec::new(8, 8, (8, 8), 8)
         .rgb()
@@ -496,29 +478,34 @@ fn jpegxr_tiles_locate_complete_streams() {
 
 #[test]
 fn jp2k_tiles_locate_their_codestream() {
-    let codestream = include_bytes!("../../../../../tests/fixtures/jp2k/rgb_nomct.j2k").to_vec();
-    let expected = load_fixture_rgb(include_bytes!(
-        "../../../../../tests/fixtures/jp2k/rgb_nomct.ppm"
-    ));
-    let reader = build_tiled_encoded_reader(
-        expected.width(),
-        expected.height(),
-        expected.width(),
-        expected.height(),
-        std::slice::from_ref(&codestream),
-        Compression::Jp2kRgb,
-        33004,
-        3,
-        2,
-    );
+    use EncodedTilePhotometricInterpretation::{Rgb, YbrFull422};
+    let rgb = include_bytes!("../../../../../tests/fixtures/jp2k/rgb_nomct.j2k").to_vec();
+    let ycbcr = include_bytes!("../../../../../tests/fixtures/jp2k/ycbcr_420.j2k").to_vec();
 
-    let (unit, raw) = assert_location_round_trip(&reader, &request(0, 0));
-    assert_eq!(unit.framing(), StoredFraming::Standalone);
-    assert_eq!(
-        unit.codec().photometric_interpretation(),
-        EncodedTilePhotometricInterpretation::Rgb
-    );
-    assert_eq!(raw.data(), codestream.as_slice());
+    // The compression code decides the color, whatever the RGB Photometric tag says.
+    for (codestream, compression, compression_tag, expected) in [
+        (rgb, Compression::Jp2kRgb, 33004, Rgb),
+        (ycbcr, Compression::Jp2kYcbcr, 33003, YbrFull422),
+    ] {
+        let (width, height) = j2k::J2kDecoder::inspect(&codestream).unwrap().dimensions;
+        let reader = build_tiled_encoded_reader(
+            width,
+            height,
+            width,
+            height,
+            std::slice::from_ref(&codestream),
+            compression,
+            compression_tag,
+            3,
+            2,
+        );
+
+        let (unit, raw) = assert_location_round_trip(&reader, &request(0, 0));
+        assert_eq!(unit.framing(), StoredFraming::Standalone);
+        assert_eq!(unit.codec().photometric_interpretation(), expected);
+        assert_eq!(raw.photometric_interpretation(), expected);
+        assert_eq!(raw.data(), codestream.as_slice());
+    }
 }
 
 #[test]
@@ -722,9 +709,51 @@ fn stripped_level_locations_list_each_strip_a_tile_covers() {
 }
 
 #[test]
+fn stripped_level_tiles_outside_the_level_fail_instead_of_wrapping() {
+    let (file, _) = stripped_level_fixture();
+    let container = Arc::new(TiffContainer::open(file.path()).unwrap());
+    let ifd_id = container.top_ifds()[0];
+    let source = stripped_level_source(&container, ifd_id, Compression::Deflate, None, 2);
+    let layout = single_series_layout(
+        DatasetId::new(53),
+        vec![regular_level(300, 4, 256, 256)],
+        HashMap::from([(tile_source_key(0), source)]),
+    );
+    let mut reader = TiffPixelReader::new(container, layout);
+    let assert_rejected = |reader: &TiffPixelReader, (col, row): (i64, i64), expected: &str| {
+        let req = request(col, row);
+        for err in [
+            reader.read_tile_cpu(&req).unwrap_err(),
+            reader.tile_location(&req).unwrap_err(),
+            reader.read_raw_compressed_tile(&req).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, WsiError::TileRead { col: c, row: r, .. } if (c, r) == (col, row)),
+                "unexpected error: {err}"
+            );
+            assert!(
+                err.to_string().contains(expected),
+                "unexpected error: {err}"
+            );
+        }
+    };
+
+    for coordinates in [(1 << 32, 0), (0, 1 << 32), (2, 0), (-1, 0)] {
+        assert_rejected(&reader, coordinates, "out of range (2x1)");
+    }
+
+    // A declared grid can be larger than the level it tiles.
+    reader.layout.dataset.scenes[0].series[0].levels[0].tile_layout = TileLayout::Regular {
+        tile_width: 256,
+        tile_height: 256,
+        tiles_across: 3,
+        tiles_down: 1,
+    };
+    assert_rejected(&reader, (2, 0), "outside the 300x4 level");
+}
+
+#[test]
 fn rgb_tagged_subsampled_jpeg_locations_follow_the_tile_color_markers() {
-    // Photometric says RGB, but the tile's chroma subsampling marks YCbCr,
-    // which raw reads and decoding follow.
     let image = image::RgbImage::from_fn(16, 16, |x, y| image::Rgb([x as u8 * 9, y as u8 * 9, 90]));
     let mut jpeg = Vec::new();
     let mut encoder = JpegEncoder::new(&mut jpeg, 90);
@@ -755,7 +784,6 @@ fn rgb_tagged_subsampled_jpeg_locations_follow_the_tile_color_markers() {
     );
 }
 
-/// A 16 x 16 RGB-encoded JPEG tile with `sampling`.
 fn jpeg_tile(seed: u8, sampling: JpegSamplingFactor) -> Vec<u8> {
     let image = image::RgbImage::from_fn(16, 16, |x, y| {
         image::Rgb([x as u8 * 9, y as u8 * 9, seed.wrapping_add((x + y) as u8)])
@@ -769,15 +797,18 @@ fn jpeg_tile(seed: u8, sampling: JpegSamplingFactor) -> Vec<u8> {
     jpeg
 }
 
-/// `jpeg` with `segment` inserted right after SOI.
-fn with_leading_segment(jpeg: &[u8], segment: &[u8]) -> Vec<u8> {
+/// Adobe APP14 with transform 0, which marks untransformed samples.
+pub(super) const ADOBE_RGB: [u8; 16] = [
+    0xFF, 0xEE, 0, 14, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 0,
+];
+
+pub(super) fn with_leading_segment(jpeg: &[u8], segment: &[u8]) -> Vec<u8> {
     let mut out = jpeg[..2].to_vec();
     out.extend_from_slice(segment);
     out.extend_from_slice(&jpeg[2..]);
     out
 }
 
-/// An APPn segment of the largest length a marker segment can state.
 fn max_length_app_segment(marker: u8) -> Vec<u8> {
     let mut segment = vec![0xFF, marker, 0xFF, 0xFF];
     segment.resize(2 + 0xFFFF, 0);
@@ -791,11 +822,8 @@ fn rgb_tagged_jpeg_tiles_each_follow_their_own_color_markers() {
         0xFF, 0xEE, 0, 14, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 1,
     ];
     let tiles = [
-        // Subsampled chroma marks YCbCr.
         (jpeg_tile(10, JpegSamplingFactor::R_4_2_0), YbrFull422),
-        // Unsubsampled, unmarked components follow the RGB tag.
         (jpeg_tile(20, JpegSamplingFactor::R_4_4_4), Rgb),
-        // An Adobe marker states YCbCr for unsubsampled components.
         (
             with_leading_segment(&jpeg_tile(30, JpegSamplingFactor::R_4_4_4), &adobe_ycbcr),
             YbrFull422,
@@ -819,6 +847,39 @@ fn rgb_tagged_jpeg_tiles_each_follow_their_own_color_markers() {
             "tile {col} raw"
         );
     }
+}
+
+#[test]
+fn raw_jpeg_tiles_follow_an_adobe_marker_only_in_the_shared_tables() {
+    let (tile, tables) = split_test_jpeg_tables(&jpeg_tile(80, JpegSamplingFactor::R_4_4_4));
+    let tables = with_leading_segment(&tables, &ADOBE_RGB);
+    let reader = build_tiled_jpeg_reader_with_tables(16, 16, 16, 16, &[tile], tables);
+
+    let (unit, raw) = assert_location_round_trip(&reader, &request(0, 0));
+    let expected = EncodedTilePhotometricInterpretation::Rgb;
+    assert_eq!(unit.codec().photometric_interpretation(), expected);
+    assert_eq!(raw.photometric_interpretation(), expected, "raw tile");
+}
+
+#[test]
+fn raw_philips_grayscale_jpeg_tiles_ignore_an_adobe_marker() {
+    let mut jpeg = Vec::new();
+    JpegEncoder::new(&mut jpeg, 90)
+        .encode(&gray_ramp(8, 8, 5), 8, 8, JpegColorType::Luma)
+        .unwrap();
+    let tile = with_leading_segment(&jpeg, &ADOBE_RGB);
+    let mut reader = build_tiled_encoded_reader(8, 8, 8, 8, &[tile], Compression::Jpeg, 7, 1, 1);
+    reader
+        .layout
+        .dataset
+        .properties
+        .insert("openslide.vendor", "philips");
+
+    let (unit, raw) = assert_location_round_trip(&reader, &request(0, 0));
+    let expected = EncodedTilePhotometricInterpretation::Monochrome2;
+    assert_eq!(raw.samples_per_pixel(), 1);
+    assert_eq!(unit.codec().photometric_interpretation(), expected);
+    assert_eq!(raw.photometric_interpretation(), expected, "raw tile");
 }
 
 #[test]
@@ -937,25 +998,11 @@ fn whole_bare_strips_pass_through_as_stored() {
         vec![regular_level(200, 32, 200, 16)],
         HashMap::from([(
             tile_source_key(0),
-            TileSource::StrippedLevel {
-                ifd_id,
-                compression: Compression::Deflate,
-                jpeg_tables: None,
-                rows_per_strip: 16,
-                strip_offsets: container
-                    .get_u64_array(ifd_id, tags::STRIP_OFFSETS)
-                    .unwrap()
-                    .to_vec(),
-                strip_byte_counts: container
-                    .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)
-                    .unwrap()
-                    .to_vec(),
-            },
+            stripped_level_source(&container, ifd_id, Compression::Deflate, None, 16),
         )]),
     );
     let reader = TiffPixelReader::new(container, layout);
 
-    // Each 200 x 16 tile is exactly one strip.
     let (_, raw) = assert_location_round_trip(&reader, &request(0, 1));
     assert_eq!(raw.compression(), Compression::Deflate);
     assert_eq!((raw.width(), raw.height()), (200, 16));
@@ -965,21 +1012,8 @@ fn whole_bare_strips_pass_through_as_stored() {
 
 #[test]
 fn decoded_raw_fallback_admission_covers_the_physical_stored_tile() {
-    // A 1 x 1 image in one 64 x 64 stored tile: decoding inflates the whole
-    // stored tile although the raw tile is a single sample.
     let stored = gray_ramp(64, 64, 9);
-    let differenced: Vec<u8> = stored
-        .chunks(64)
-        .flat_map(|row| {
-            (0..64).map(move |x| {
-                if x == 0 {
-                    row[0]
-                } else {
-                    row[x].wrapping_sub(row[x - 1])
-                }
-            })
-        })
-        .collect();
+    let differenced = horizontal_difference(&stored, 64);
     let spec = TiledTiffSpec::new(1, 1, (64, 64), 8).tag(317, 2);
     let file = spec.write(&[deflate(&differenced)]);
     let reader = spec.reader(&file, Compression::Deflate);

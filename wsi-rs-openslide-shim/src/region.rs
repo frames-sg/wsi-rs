@@ -1,15 +1,14 @@
 use std::collections::HashMap;
-use wsi_rs::{ColorSpace, Level, RegionRequest, Slide, TileEntry, TileHit, TileLayout, WsiError};
+use wsi_rs::{Level, RegionRequest, Slide, TileEntry, TileHit, TileLayout, WsiError};
 
-/// Irregular reads up to one 256x256 viewer tile are composed in one pass.
+/// One 256x256 viewer tile.
 const SINGLE_PASS_IRREGULAR_PIXELS: u64 = 256 * 256;
-/// Larger irregular reads use 32,768-pixel (128 KiB ARGB) bands.
+/// 128 KiB of ARGB.
 const IRREGULAR_BAND_PIXELS: u64 = 32 * 1024;
-/// Other reads use 262,144-pixel (1 MiB ARGB) bands.
+/// 1 MiB of ARGB.
 const BAND_PIXELS: u64 = 256 * 1024;
 
-/// Bound intermediate color and coverage images while writing the caller's
-/// complete destination. Small viewer reads retain a single composition.
+/// Composes in row bands to bound intermediate color and coverage images.
 pub(crate) fn read_region_into(
     slide: &Slide,
     level: &Level,
@@ -45,6 +44,7 @@ pub(crate) fn read_region_into(
     };
     let mut bandable = irregular_tiles.is_none();
     if let Some(tiles) = irregular_tiles.filter(|_| within_limits) {
+        // The fractional origin can reach one pixel past the whole-pixel region.
         let hits = level.tile_layout.tiles_for_region(
             request.origin_px.0,
             request.origin_px.1,
@@ -55,9 +55,7 @@ pub(crate) fn read_region_into(
             destination.fill(0);
             return Ok(());
         }
-        // Resident opaque tiles compose straight into the caller's pixels,
-        // without banded intermediate images or a conversion pass. Only
-        // whole-pixel hits whose area can cover the region qualify.
+        // Resident opaque tiles can compose directly into the caller's pixels.
         if may_cover_at_whole_pixels(tiles, &hits, offset, (width, height))
             && slide.read_cached_region_argb32_into(request, offset, destination)?
         {
@@ -76,17 +74,14 @@ pub(crate) fn read_region_into(
             })
         });
     }
-    // Small viewer reads need one composition. Splitting them into short
-    // bands repeats tile planning and can probe source metadata for empty
-    // bands in sparse levels. The complete clip is retained when it affects
-    // Pixman's sampling.
+    // Small reads stay in one band. Short bands repeat tile planning and can probe
+    // source metadata for empty bands in sparse levels.
     let band_pixels = if irregular_tiles.is_some() && pixels > SINGLE_PASS_IRREGULAR_PIXELS {
         IRREGULAR_BAND_PIXELS
     } else {
         BAND_PIXELS
     };
-    // Let Slide report its ordinary validation error for an oversized request;
-    // splitting must not bypass the limit on the complete output.
+    // Splitting must not bypass Slide's limit on the complete output.
     let band_height = if !within_limits || !bandable {
         height
     } else {
@@ -106,15 +101,16 @@ pub(crate) fn read_region_into(
             .ok_or_else(|| WsiError::DisplayConversion("region band origin overflows".into()))?;
         band.size_px.1 = (rows.len() / width as usize) as u32;
         let tile = slide.read_region_subpixel(&band, offset)?;
-        let opaque = !matches!(tile.color_space(), ColorSpace::Rgba);
         crate::pixels::tile_to_premultiplied_argb_into(tile, rows)?;
-        clear_uncovered_pixels(level, band.origin_px, offset, band.size_px, rows, opaque)?;
+        // Irregular reads already carry OpenSlide's coverage in their alpha.
+        if irregular_tiles.is_none() {
+            clear_outside_level(level.dimensions, band.origin_px, band.size_px, rows);
+        }
     }
     Ok(())
 }
 
-/// A necessary condition for a dense whole-pixel composition, checked from
-/// tile-map geometry before the slide plans the region and probes its cache.
+/// A necessary condition for a dense whole-pixel composition, checked before cache probing.
 fn may_cover_at_whole_pixels(
     tiles: &HashMap<(i64, i64), TileEntry>,
     hits: &[TileHit],
@@ -162,96 +158,6 @@ fn banding_preserves_filter(
     !covered(x, source.0, output.0) || covered(y, source.1, output.1)
 }
 
-pub(crate) fn clear_uncovered_pixels(
-    level: &Level,
-    origin: (i64, i64),
-    subpixel_offset: (f64, f64),
-    size: (u32, u32),
-    pixels: &mut [u32],
-    opaque_output: bool,
-) -> Result<(), WsiError> {
-    let expected = (size.0 as usize)
-        .checked_mul(size.1 as usize)
-        .ok_or_else(|| WsiError::DisplayConversion("region coverage size overflow".into()))?;
-    if pixels.len() != expected {
-        return Err(WsiError::DisplayConversion(format!(
-            "region coverage has {} pixels, expected {expected}",
-            pixels.len()
-        )));
-    }
-
-    match &level.tile_layout {
-        TileLayout::Regular { .. } | TileLayout::WholeLevel { .. } => {
-            clear_outside_level(level.dimensions, origin, size, pixels);
-            Ok(())
-        }
-        TileLayout::Irregular { tiles, .. } => {
-            // Tilemap composition keeps OpenSlide's coverage in its alpha, so
-            // only an opaque single-tile copy needs its footprint marked.
-            if !opaque_output {
-                return Ok(());
-            }
-            // Hits are placed from the whole-pixel origin; shift them onto the
-            // fractional origin, whose region can reach one pixel further.
-            let mut hits = level.tile_layout.tiles_for_region(
-                origin.0,
-                origin.1,
-                size.0.saturating_add(1),
-                size.1.saturating_add(1),
-            );
-            // Dense bands often span adjacent tiles. Prove their coverage
-            // from rectangles instead of clearing and restoring every alpha.
-            hits.sort_unstable_by(|a, b| a.dest_x_f64.total_cmp(&b.dest_x_f64));
-            let mut covered = 0;
-            for hit in &hits {
-                let Some(entry) = tiles.get(&(hit.col, hit.row)) else {
-                    continue;
-                };
-                let (x0, y0, x1, y1) = rectangle_bounds(
-                    size,
-                    hit.dest_x_f64 - subpixel_offset.0,
-                    hit.dest_y_f64 - subpixel_offset.1,
-                    entry.dimensions,
-                );
-                if y0 == 0 && y1 == size.1 as usize {
-                    if x0 > covered {
-                        break;
-                    }
-                    covered = covered.max(x1);
-                }
-            }
-            if covered == size.0 as usize {
-                return Ok(());
-            }
-            for pixel in pixels.iter_mut() {
-                *pixel &= 0x00ff_ffff;
-            }
-            for hit in hits {
-                let Some(entry) = tiles.get(&(hit.col, hit.row)) else {
-                    continue;
-                };
-                mark_opaque_rectangle(
-                    pixels,
-                    size,
-                    hit.dest_x_f64 - subpixel_offset.0,
-                    hit.dest_y_f64 - subpixel_offset.1,
-                    entry.dimensions,
-                );
-            }
-            for pixel in pixels.iter_mut() {
-                if *pixel & 0xff00_0000 == 0 {
-                    *pixel = 0;
-                }
-            }
-            Ok(())
-        }
-        _ => {
-            clear_outside_level(level.dimensions, origin, size, pixels);
-            Ok(())
-        }
-    }
-}
-
 fn clear_outside_level(
     level_size: (u64, u64),
     origin: (i64, i64),
@@ -296,22 +202,6 @@ fn rectangle_bounds(
         .max(0.0)
         .min(f64::from(size.1)) as usize;
     (x0, y0, x1, y1)
-}
-
-fn mark_opaque_rectangle(
-    pixels: &mut [u32],
-    size: (u32, u32),
-    dest_x: f64,
-    dest_y: f64,
-    tile_size: (u32, u32),
-) {
-    let (x0, y0, x1, y1) = rectangle_bounds(size, dest_x, dest_y, tile_size);
-    let width = size.0 as usize;
-    for row in pixels.chunks_exact_mut(width).take(y1).skip(y0) {
-        for pixel in &mut row[x0..x1] {
-            *pixel |= 0xff00_0000;
-        }
-    }
 }
 
 #[cfg(test)]

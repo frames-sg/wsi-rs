@@ -3,27 +3,14 @@ use crate::core::registry::ConservativeManagedReader;
 use crate::core::types::*;
 use crate::test_support::{regular_rgb_dataset_for_test, RegularLevelForTest};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
-
-impl DecodeRuntime {
-    pub(crate) fn new(options: DecodeExecutionOptions) -> Result<Self, WsiError> {
-        Ok(Self::build(options))
-    }
-
-    pub(crate) fn inline(options: DecodeExecutionOptions) -> Self {
-        Self::build(options)
-    }
-}
+use std::sync::Arc;
 
 impl DecodeRuntimeReader {
-    pub(crate) fn new(inner: Box<dyn SlideReader>, runtime: Arc<DecodeRuntime>) -> Self {
-        Self::new_managed(
-            Box::new(ConservativeManagedReader::new(
-                inner,
-                crate::SlideLimits::default().encoded_unit_bytes(),
-            )),
-            runtime,
-        )
+    pub(crate) fn new(inner: Box<dyn SlideReader>) -> Self {
+        Self::new_managed(Box::new(ConservativeManagedReader::new(
+            inner,
+            crate::SlideLimits::default().encoded_unit_bytes(),
+        )))
     }
 }
 
@@ -51,7 +38,6 @@ struct CountingSource {
     dataset: Dataset,
     batch_reads: Arc<AtomicUsize>,
     requested_tiles: Arc<AtomicUsize>,
-    batch_sizes: Arc<Mutex<Vec<usize>>>,
     codec: TileCodecKind,
 }
 
@@ -64,7 +50,6 @@ impl CountingSource {
                 dataset: dataset(id),
                 batch_reads: Arc::clone(&batch_reads),
                 requested_tiles: Arc::clone(&requested_tiles),
-                batch_sizes: Arc::new(Mutex::new(Vec::new())),
                 codec,
             },
             batch_reads,
@@ -88,7 +73,6 @@ impl SlideReader for CountingSource {
 
     fn read_tiles_cpu(&self, reqs: &[TileRequest]) -> Result<Vec<CpuTile>, WsiError> {
         self.batch_reads.fetch_add(1, Ordering::SeqCst);
-        self.batch_sizes.lock().unwrap().push(reqs.len());
         self.requested_tiles.fetch_add(reqs.len(), Ordering::SeqCst);
         reqs.iter()
             .map(|request| Ok(marker_tile(request)))
@@ -110,24 +94,38 @@ fn decode_options_default_to_automatic_acceleration_and_hide_sampling_policy() {
 }
 
 #[test]
-fn default_decode_options_reuse_the_process_runtime() {
-    let first = DecodeRuntime::arc_for_options(DecodeExecutionOptions::default());
-    let second = DecodeRuntime::arc_for_options(DecodeExecutionOptions::default());
-
-    assert!(Arc::ptr_eq(&first, &second));
+fn codec_work_from_an_ordinary_thread_runs_on_the_wsi_pool() {
+    assert!(crate::core::batch::install_codec_cpu(|| {
+        crate::core::batch::process_codec_cpu_pool()
+            .is_some_and(|pool| pool.current_thread_index().is_some())
+    }));
 }
 
 #[test]
-fn cpu_only_options_reuse_one_runtime_and_process_pool() {
-    let options = DecodeExecutionOptions::default().with_acceleration(DecodeAcceleration::CpuOnly);
-    let first = DecodeRuntime::arc_for_options(options);
-    let second = DecodeRuntime::arc_for_options(options);
+fn only_jpeg_2000_batches_leave_an_ordinary_caller_for_the_codec_pool() {
+    use crate::core::execution_telemetry::{test_count, Event};
+    let request = TileRequest::new(0usize, 0usize, 0u32, 1, 0);
+    for (codec, dispatches) in [
+        (TileCodecKind::Jp2k, 1),
+        (TileCodecKind::Htj2k, 1),
+        (TileCodecKind::Jpeg, 0),
+        (TileCodecKind::Other, 0),
+    ] {
+        let (source, batch_reads, _) = CountingSource::new(43, codec);
+        let reader = DecodeRuntimeReader::new(Box::new(source));
 
-    assert!(Arc::ptr_eq(&first, &second));
-    assert_eq!(first.options().acceleration(), DecodeAcceleration::CpuOnly);
-    assert!(first
-        .install_codec_cpu(rayon::current_thread_index)
-        .is_some());
+        let before = test_count(Event::CpuPoolDispatches);
+        reader
+            .read_tiles_cpu(std::slice::from_ref(&request))
+            .unwrap();
+
+        assert_eq!(
+            test_count(Event::CpuPoolDispatches) - before,
+            dispatches,
+            "{codec:?}"
+        );
+        assert_eq!(batch_reads.load(Ordering::SeqCst), 1, "{codec:?}");
+    }
 }
 
 #[test]
@@ -183,15 +181,20 @@ fn codec_work_on_a_worker_without_admission_stays_on_that_worker() {
 }
 
 #[test]
+fn admitted_codec_work_on_an_ordinary_thread_stays_on_that_thread() {
+    use crate::core::batch::run_codec_work_on_caller;
+
+    let admission = crate::core::limits::SlideAdmission::new(1024);
+    let _reservation = admission.reserve(512, None).unwrap();
+    let caller = std::thread::current().id();
+    let stayed = run_codec_work_on_caller(|| std::thread::current().id() == caller);
+    assert!(stayed);
+}
+
+#[test]
 fn cpu_only_batches_preserve_order_and_cardinality() {
     let (source, batch_reads, requested_tiles) = CountingSource::new(42, TileCodecKind::Jp2k);
-    let runtime = Arc::new(
-        DecodeRuntime::new(
-            DecodeExecutionOptions::default().with_acceleration(DecodeAcceleration::CpuOnly),
-        )
-        .unwrap(),
-    );
-    let reader = DecodeRuntimeReader::new(Box::new(source), runtime);
+    let reader = DecodeRuntimeReader::new(Box::new(source));
     let requests = [7, 2, 9]
         .into_iter()
         .map(|col| TileRequest::new(0usize, 0usize, 0u32, col, 0))
@@ -256,13 +259,7 @@ fn terminal_cancellation_wins_over_a_simultaneous_source_error() {
         token: token.clone(),
         calls: Arc::clone(&calls),
     };
-    let runtime = Arc::new(
-        DecodeRuntime::new(
-            DecodeExecutionOptions::default().with_acceleration(DecodeAcceleration::CpuOnly),
-        )
-        .unwrap(),
-    );
-    let reader = DecodeRuntimeReader::new(Box::new(source), runtime);
+    let reader = DecodeRuntimeReader::new(Box::new(source));
     let request = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
 
     let error = reader
@@ -300,12 +297,9 @@ impl SlideReader for DelegatingSource {
 
 #[test]
 fn runtime_reader_preserves_non_tile_boundaries() {
-    let reader = DecodeRuntimeReader::new(
-        Box::new(DelegatingSource {
-            dataset: dataset(77),
-        }),
-        Arc::new(DecodeRuntime::inline(DecodeExecutionOptions::default())),
-    );
+    let reader = DecodeRuntimeReader::new(Box::new(DelegatingSource {
+        dataset: dataset(77),
+    }));
     let region = RegionRequest::new(0usize, 0usize, 0u32, (0, 0), (1, 1));
     let view = TileViewRequest::new(0usize, 0usize, 0u32, 0, 0, 1, 1);
 
@@ -316,8 +310,6 @@ fn runtime_reader_preserves_non_tile_boundaries() {
     );
 }
 
-/// GPU decodes made on this thread: Metal batch submissions, Metal single
-/// decodes and CUDA jobs, for the features compiled in.
 fn device_decodes() -> u64 {
     #[allow(unused_mut)]
     let mut total = 0;
@@ -344,15 +336,16 @@ fn ordinary_jpeg_2000_reads_decode_on_the_cpu_under_every_policy() {
     )
     .unwrap();
     let open = |acceleration| {
-        crate::Slide::open_with_options_and_runtime(
+        let decode = DecodeExecutionOptions::default().with_acceleration(acceleration);
+        let slide = crate::Slide::open_with_options(
             &path,
             crate::SlideOpenOptions::default()
-                .with_cache_config(crate::CacheConfig::default().with_shared_tile_bytes(0)),
-            Arc::new(DecodeRuntime::inline(
-                DecodeExecutionOptions::default().with_acceleration(acceleration),
-            )),
+                .with_cache_config(crate::CacheConfig::default().with_shared_tile_bytes(0))
+                .with_decode_execution_options(decode),
         )
-        .unwrap()
+        .unwrap();
+        assert_eq!(slide.decode_execution_options(), decode);
+        slide
     };
     let tile = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
     let region = RegionRequest::new(0usize, 0usize, 0u32, (1, 1), (8, 6));

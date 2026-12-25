@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
 use crate::core::registry::{
     cairo_subtile_surface_u8, crop_rgb_interleaved_u8_buffer, BackendOpenConfig,
-    ConfiguredDatasetReader, ConfiguredFormatProbe, DatasetReader, FormatProbe, ManagedSlideReader,
-    OpenBudget, ProbeConfidence, ProbeResult, SlideReader,
+    ConfiguredDatasetReader, ConfiguredFormatProbe, FormatProbe, ManagedSlideReader, OpenBudget,
+    ProbeConfidence, ProbeResult, SlideReader,
 };
 use crate::core::types::*;
 use crate::decode::jpeg::jpeg_dimensions;
@@ -32,7 +32,6 @@ const MRXS_EXT: &str = "mrxs";
 const SLIDEDAT_INI: &str = "Slidedat.ini";
 const INDEX_VERSION: &str = "01.02";
 const SLIDEDAT_MAX_SIZE: u64 = 1 << 20;
-const KEY_FILE_MAX_SIZE: u64 = 1 << 20;
 const SLIDE_POSITION_RECORD_SIZE: usize = 9;
 const MIRAX_ASSOCIATED_DIMENSION_PROBE_BYTES: u64 = 64 << 10;
 const MIRAX_QUICKHASH_READ_BUFFER_BYTES: usize = 64 << 10;
@@ -98,13 +97,6 @@ impl FormatProbe for MiraxBackend {
 
 impl ConfiguredFormatProbe for MiraxBackend {}
 
-impl DatasetReader for MiraxBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
-        Ok(reader)
-    }
-}
-
 impl ConfiguredDatasetReader for MiraxBackend {
     fn open_with_config(
         &self,
@@ -126,11 +118,9 @@ impl ManagedSlideReader for MiraxReader {
         Ok(self.decode_upper_bound(entry, tile))
     }
 
-    /// Raw JPEG reads never decode pixels: they hold the record and a
-    /// possible EOI-repaired copy, or for crop tiles a lossless crop's
-    /// working set (see [`MiraxReader::jpeg_crop_budget`]), which returns the
-    /// record when it does not fit. PNG/BMP crops decode, so they reserve the
-    /// decode bound.
+    /// Raw JPEG reads hold the record and a possible EOI-repaired copy, or a
+    /// lossless crop's working set with the whole record as fallback. PNG/BMP
+    /// crops decode, so they reserve the decode bound.
     fn raw_tile_encoded_upper_bound(&self, req: &TileRequest) -> Result<u64, WsiError> {
         let (entry, tile) = self.tile_for_request(req)?;
         if tile.image.format != MiraxImageFormat::Jpeg {
@@ -193,16 +183,12 @@ impl SlideReader for MiraxReader {
         self.decode_tile(req)
     }
 
-    /// The stored record for whole-image tiles: the JPEG as stored, or a
-    /// PNG/BMP record unchanged as `Compression::Png` or `Compression::Bmp`.
-    /// A tile cropped from a JPEG is cut losslessly in the coefficient
-    /// domain, starting at the MCU corner at or before the tile, with
-    /// `tile_region` locating the tile when that corner is not the tile
-    /// origin; a crop that does not fit the lossless-crop limit returns the
-    /// whole record, with `tile_region` set. A tile cropped from a PNG or BMP image
-    /// is returned as exact uncompressed RGB samples, lossless because both
-    /// codecs are lossless. Resampled fractional subtiles have no stored
-    /// bytes and are refused.
+    /// Whole-image tiles return their stored record. JPEG crops are cut
+    /// losslessly from the MCU corner at or before the tile, or return the whole
+    /// record when over the lossless-crop limit, with `tile_region` locating the
+    /// tile. PNG and BMP crops return exact RGB samples, since both codecs are
+    /// lossless. Resampled fractional subtiles have no stored bytes and are
+    /// refused.
     fn read_raw_compressed_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
         self.raw_tile(req)
     }
@@ -216,7 +202,7 @@ impl SlideReader for MiraxReader {
     }
 
     fn associated_encoding(&self, name: &str) -> Result<Option<SourceEncoding>, WsiError> {
-        // Associated MIRAX images are JPEG records; see `read_associated`.
+        // Opening rejects associated images that are not JPEG.
         let shared = &self.slide.shared;
         let decoded = shared
             .dataset
@@ -233,15 +219,11 @@ impl SlideReader for MiraxReader {
 }
 
 impl MiraxReader {
-    /// Bytes a raw lossless crop of a JPEG crop tile may hold, or `None` for
-    /// other tiles: [`locations::jpeg_crop_reservation`], capped at the
-    /// lossless-crop limit.
     fn jpeg_crop_budget(&self, entry: &TileEntry, tile: &MiraxTile) -> Option<u64> {
         locations::jpeg_crop_reservation(entry, tile)
             .map(|bytes| bytes.min(self.slide.limits.lossless_crop_bytes()))
     }
 
-    /// Bytes one decode of `tile`'s source image holds, beyond its output.
     fn decode_upper_bound(&self, entry: &TileEntry, tile: &MiraxTile) -> u64 {
         let image = &tile.image;
         if image.format != MiraxImageFormat::Jpeg {
@@ -251,19 +233,14 @@ impl MiraxReader {
                 .saturating_mul(3);
             return self.slide.encoded_unit_bytes.max(crop_rgb);
         }
-        // A logical subtile may decode a larger JPEG. Reserve its full RGB
-        // source and codec staging as well as input and possible EOI repair;
-        // ordinary admission separately accounts for the logical output.
+        // The input and a possible EOI repair, then the full RGB source and codec
+        // staging. Admission accounts for the logical output separately.
         image
             .record
             .len
             .saturating_mul(2)
             .saturating_add(2)
-            .saturating_add(
-                u64::from(image.expected_width)
-                    .saturating_mul(u64::from(image.expected_height))
-                    .saturating_mul(6),
-            )
+            .saturating_add(image.rgb_bytes().saturating_mul(2))
     }
 
     fn tile_for_request<'a>(
@@ -275,15 +252,15 @@ impl MiraxReader {
         })
     }
 
-    /// The tile and its backing image, or `None` when the index stores no
-    /// image for this grid entry.
+    /// `None` when the index stores no image for this grid entry.
     fn stored_tile_for_request<'a>(
         &'a self,
         req: &TileRequest,
     ) -> Result<Option<(&'a TileEntry, &'a MiraxTile)>, WsiError> {
         let shared = &self.slide.shared;
-        let (_, series, level) = shared.dataset.level(req.scene, req.series, req.level)?;
-        series.axes.validate_plane(req.plane.get())?;
+        let (_, level) = shared
+            .dataset
+            .level_at_plane(req.scene, req.series, req.level, req.plane)?;
         let TileLayout::Irregular { tiles, .. } = &level.tile_layout else {
             return Err(WsiError::UnsupportedFormat(
                 "MIRAX levels must use irregular tiles".into(),
@@ -338,9 +315,8 @@ struct MiraxSlide {
     encoded_unit_bytes: u64,
 }
 
-/// Metadata parsed from Slidedat.ini, the index and the data files. Handles
-/// opened on the same unchanged files under the same limits share one copy;
-/// caches and open files stay per handle.
+/// Parsed metadata shared by handles opened on the same unchanged files under
+/// the same limits. Caches and open files stay per handle.
 struct MiraxShared {
     dataset: Dataset,
     source_dependencies: Vec<PathBuf>,
@@ -378,15 +354,12 @@ struct MiraxTile {
 }
 
 impl MiraxTile {
-    /// Whether a tile of `dimensions` is all of its stored image at the
-    /// image's declared size, not a part of it.
     fn is_whole_image(&self, dimensions: (u32, u32)) -> bool {
         self.src_x == 0.0
             && self.src_y == 0.0
             && dimensions == (self.image.expected_width, self.image.expected_height)
     }
 
-    /// The logical tile of `dimensions` cut from its decoded source image.
     fn extract(&self, decoded: &CpuTile, dimensions: (u32, u32)) -> Result<CpuTile, WsiError> {
         if self.image.resample {
             return cairo_subtile_surface_u8(decoded, (self.src_x, self.src_y), dimensions);
@@ -415,9 +388,17 @@ struct MiraxImage {
     resample: bool,
 }
 
+impl MiraxImage {
+    /// Decoded RGB8 size at the declared dimensions.
+    fn rgb_bytes(&self) -> u64 {
+        u64::from(self.expected_width)
+            .saturating_mul(u64::from(self.expected_height))
+            .saturating_mul(3)
+    }
+}
+
 #[derive(Clone)]
 struct MiraxRecord {
-    /// One shared path per data file, as Slidedat.ini resolved it.
     path: Arc<Path>,
     offset: u64,
     len: u64,
@@ -442,8 +423,6 @@ struct SlideZoomLevelParams {
     tile_count_divisor: u32,
     tiles_per_image: u32,
     positions_per_tile: u32,
-    tile_advance_x: f64,
-    tile_advance_y: f64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

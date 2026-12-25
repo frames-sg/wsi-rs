@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::ops::Range;
 use std::sync::{Arc, MutexGuard};
 
@@ -75,8 +74,10 @@ impl DicomImage {
             col,
             row,
         )?;
-        let bytes = Arc::new(frame_index::read_encapsulated_fragments(
+        let mut file = self.frame_store.open_source()?;
+        let bytes = Arc::new(frame_index::read_encapsulated_frame(
             &self.frame_store.path,
+            &mut file,
             &encapsulated_frames.fragments[frame_range],
         )?);
         if cache_result {
@@ -167,8 +168,7 @@ impl DicomImage {
             )?);
         }
 
-        let mut file = File::open(&self.frame_store.path)
-            .map_err(|source| WsiError::io_with_path(&self.frame_store.path, source))?;
+        let mut file = self.frame_store.open_source()?;
         for group in group_frame_read_spans(spans) {
             check_cancelled_opt(control)?;
             for (frame_index, bytes) in frame_index::read_encapsulated_frame_group(
@@ -189,9 +189,8 @@ impl DicomImage {
         Ok(results)
     }
 
-    /// Encoded bytes a single-frame read of `frame_index` holds, when known
-    /// without I/O: the native frame size, or the indexed fragment lengths once
-    /// the lazy frame index exists.
+    /// Encoded bytes a single-frame read holds, when known without I/O.
+    /// Encapsulated frames need the lazy frame index.
     pub(in super::super) fn known_encoded_frame_bytes(&self, frame_index: u32) -> Option<u64> {
         if !self.transfer_syntax.is_encapsulated() {
             return Some(self.native_frame_bytes());
@@ -201,16 +200,13 @@ impl DicomImage {
         Some(fragment_payload_bytes(frames.fragments.get(range.clone())?))
     }
 
-    /// Whether frame lengths are still unknown: an encapsulated image whose
-    /// lazy frame index has not been built.
     pub(in super::super) fn frame_index_pending(&self) -> bool {
         self.transfer_syntax.is_encapsulated() && self.indexed_encapsulated_frames().is_none()
     }
 
-    /// Encoded bytes a batch read of `frame_indices` holds, when known without
-    /// I/O. Each frame, capped at `frame_cap`, stays alive until decode, and
-    /// coalesced reads also hold the largest read window, Item headers and gaps
-    /// between frames included, while frames are copied out of it.
+    /// Encoded bytes a batch read holds, when known without I/O. Frames, each
+    /// capped at `frame_cap`, stay alive until decode alongside the largest
+    /// coalesced read window, including its Item headers and gaps.
     pub(in super::super) fn known_batch_read_bytes(
         &self,
         frame_indices: &[u32],
@@ -232,19 +228,8 @@ impl DicomImage {
             let frame_range = frames.frame_ranges.get(frame_index as usize)?.clone();
             let fragments = frames.fragments.get(frame_range.clone())?;
             retained = retained.saturating_add(fragment_payload_bytes(fragments).min(frame_cap));
-            let start = fragments.iter().map(|fragment| fragment.item_offset).min();
-            let end = fragments
-                .iter()
-                .map(|fragment| fragment.payload_end().unwrap_or(u64::MAX))
-                .max();
-            if let (Some(start), Some(end)) = (start, end) {
-                spans.push(DicomFrameReadSpan {
-                    frame_index,
-                    frame_range,
-                    start,
-                    end,
-                });
-            }
+            let span = DicomFrameReadSpan::covering(frame_index, frame_range, fragments)?;
+            spans.push(span);
         }
         let window = group_frame_read_spans(spans)
             .iter()
@@ -291,6 +276,7 @@ impl DicomImage {
     ) -> Result<Arc<DicomEncapsulatedFrames>, WsiError> {
         let scan = |control: Option<&crate::ReadControl>| {
             scan_encapsulated_frames_controlled(
+                &mut self.frame_store.open_source()?,
                 &self.frame_store.path,
                 &self.transfer_syntax_uid,
                 self.number_of_frames,
@@ -362,7 +348,6 @@ impl DicomImage {
     }
 }
 
-/// Native Pixel Data has no encapsulated frames to extract.
 fn not_encapsulated_error(level: u32, col: i64, row: i64) -> WsiError {
     WsiError::TileRead {
         col,

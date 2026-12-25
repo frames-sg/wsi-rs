@@ -11,11 +11,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::core::file_identity::FileIdentity;
+#[cfg(test)]
+use crate::core::registry::SlideReader;
 use crate::core::registry::{
     BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, ConfiguredProbeCache,
-    DatasetReader, FormatProbe, ManagedSlideReader, OpenBudget, ProbeConfidence, ProbeResult,
-    SlideReader,
+    FormatProbe, ManagedSlideReader, OpenBudget, ProbeConfidence, ProbeResult,
 };
+use crate::core::types::{ColorSpace, SampleType};
 use crate::error::WsiError;
 use tracing::debug;
 
@@ -33,14 +35,7 @@ use self::layout::ventana::VentanaInterpreter;
 use self::layout::TiffLayoutInterpreter;
 use self::pixel_access::TiffPixelReader;
 
-// ── TiffFamilyBackend ────────────────────────────────────────────────
-
-/// Backend that handles all TIFF-based WSI formats. Implements both
-/// `FormatProbe` (detection) and `DatasetReader` (opening) traits.
-///
-/// Probing does a full `TiffContainer::open()` which parses the entire
-/// IFD chain. The parsed container is cached so `open()` doesn't
-/// redundantly re-parse; the amortized cost of probe+open is a single parse.
+/// Probing parses the entire IFD chain, so the container is cached for the open that follows.
 pub(crate) struct TiffFamilyBackend {
     probe_cache: ConfiguredProbeCache<TiffContainer>,
     interpreters: Vec<Box<dyn TiffLayoutInterpreter>>,
@@ -49,9 +44,8 @@ pub(crate) struct TiffFamilyBackend {
 impl TiffFamilyBackend {
     pub(crate) fn new() -> Self {
         Self {
-            // A successful registry open consumes this entry immediately.
-            // Retain only the most recent detect-only parse so repeated vendor
-            // probes cannot pin many hostile 128 MiB metadata/index budgets.
+            // Retain only the most recent detect-only parse so repeated vendor probes cannot pin
+            // many hostile 128 MiB metadata/index budgets.
             probe_cache: ConfiguredProbeCache::new(),
             interpreters: vec![
                 Box::new(NdpiInterpreter),
@@ -63,12 +57,11 @@ impl TiffFamilyBackend {
                 Box::new(TrestleInterpreter),
                 Box::new(VentanaInterpreter),
                 Box::new(OmeTiffInterpreter),
-                Box::new(GenericTiffInterpreter), // must be last: catches any tiled TIFF
+                Box::new(GenericTiffInterpreter), // must be last because it matches without vendor markers
             ],
         }
     }
 
-    /// Find the first interpreter that detects the given container.
     fn find_interpreter(&self, container: &TiffContainer) -> Option<&dyn TiffLayoutInterpreter> {
         self.interpreters
             .iter()
@@ -89,42 +82,29 @@ impl ConfiguredFormatProbe for TiffFamilyBackend {
         path: &Path,
         config: BackendOpenConfig,
     ) -> Result<ProbeResult, WsiError> {
-        // Parse the full container (IFD chain).
-        // A file that isn't a valid TIFF returns detected=false, not an error.
-        // This lets other backends in the registry try their probes.
+        // Files that are not valid TIFF report no detection so other backends can probe them.
         let budget = OpenBudget::new(config.limits);
         let container = match TiffContainer::open_with_budget(path, budget) {
             Ok(c) => c,
             Err(err) => {
-                if matches!(err, error::TiffParseError::ResourceLimit { .. }) {
-                    return Err(err.into_wsi_error(path));
-                }
-                if container::is_ndpi_extension(path) {
+                if matches!(err, error::TiffParseError::ResourceLimit { .. })
+                    || container::is_ndpi_extension(path)
+                {
                     return Err(err.into_wsi_error(path));
                 }
                 return Ok(ProbeResult::not_detected(""));
             }
         };
 
-        // Try each interpreter's detect() against the parsed container
         if let Some(interp) = self.find_interpreter(&container) {
             let vendor = interp.vendor_name().to_string();
-            // Cache the container for open() to consume
             let key = FileIdentity::from_path(path)?;
             self.probe_cache.insert(key, config, Arc::new(container));
 
             Ok(ProbeResult::detected(vendor, ProbeConfidence::Definite))
         } else {
-            // No interpreter matched: the container is dropped, not cached
             Ok(ProbeResult::not_detected(""))
         }
-    }
-}
-
-impl DatasetReader for TiffFamilyBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
-        Ok(reader)
     }
 }
 
@@ -135,24 +115,13 @@ impl ConfiguredDatasetReader for TiffFamilyBackend {
         config: BackendOpenConfig,
     ) -> Result<Box<dyn ManagedSlideReader>, WsiError> {
         let started = Instant::now();
-        let key = FileIdentity::from_path(path)?;
+        let mut cache_hit = true;
+        let container = self.probe_cache.take_or_parse(path, config, || {
+            cache_hit = false;
+            let budget = OpenBudget::new(config.limits);
+            TiffContainer::open_with_budget(path, budget).map_err(|e| e.into_wsi_error(path))
+        })?;
 
-        // Try to consume the cached container from probe()
-        let cached_container = { self.probe_cache.take(&key, config) };
-        let cache_hit = cached_container.is_some();
-
-        // If cache miss (e.g., open() called without prior probe()), re-parse
-        let container = match cached_container {
-            Some(c) => c,
-            None => {
-                let budget = OpenBudget::new(config.limits);
-                let c = TiffContainer::open_with_budget(path, budget)
-                    .map_err(|e| e.into_wsi_error(path))?;
-                Arc::new(c)
-            }
-        };
-
-        // Find matching interpreter
         let interpreter = self.find_interpreter(&container).ok_or_else(|| {
             WsiError::UnsupportedFormat(format!(
                 "no TIFF layout interpreter detected for: {}",
@@ -160,7 +129,6 @@ impl ConfiguredDatasetReader for TiffFamilyBackend {
             ))
         })?;
 
-        // Interpret the container → DatasetLayout
         let interpret_started = Instant::now();
         let layout = interpreter
             .interpret(&container)
@@ -175,13 +143,31 @@ impl ConfiguredDatasetReader for TiffFamilyBackend {
             "interpreted TIFF dataset layout"
         );
 
-        // Build pixel reader
         let reader = TiffPixelReader::new_with_cache_config(container, layout, config.cache_config);
         Ok(Box::new(reader))
     }
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────
+/// What a chunky tile of raw samples decodes to, or `None` if the reader does not
+/// support the combination of tags. The reader inverts MinIsWhite (photometric 0)
+/// integers, so they count as grayscale.
+fn raw_sample_layout(
+    bits: u64,
+    format: u64,
+    samples: u32,
+    photometric: u32,
+) -> Option<(SampleType, ColorSpace)> {
+    match (bits, format, samples, photometric) {
+        // Some NDPI associated images tag one-channel samples as RGB (photometric 2).
+        (8, 1, 1, 0..=2) => Some((SampleType::Uint8, ColorSpace::Grayscale)),
+        (8, 1, 3, 2) => Some((SampleType::Uint8, ColorSpace::Rgb)),
+        (8, 1, 3, 6) => Some((SampleType::Uint8, ColorSpace::YCbCr)),
+        (16, 1, 1, 0..=2) => Some((SampleType::Uint16, ColorSpace::Grayscale)),
+        (16, 1, 3, 2) => Some((SampleType::Uint16, ColorSpace::Rgb)),
+        (32, 3, 1, _) => Some((SampleType::Float32, ColorSpace::Grayscale)),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests;

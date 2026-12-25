@@ -126,7 +126,7 @@ fn metal_cooperative_performance() {
                         assert_eq!(actual.as_u8(), expected.as_u8());
                     }
                 };
-                // Warm both paths before measuring planning, decoding and readback.
+                // Warm both paths before timing.
                 verify(&run(&gpu));
                 verify(&run(&cooperative));
                 for pair in 0..5 {

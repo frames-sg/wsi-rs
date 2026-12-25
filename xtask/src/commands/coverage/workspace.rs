@@ -175,7 +175,6 @@ pub(super) fn component_coverage(
     production_coverage(coverage, |path| path_matches_root(path, component.root))
 }
 
-/// Totals over the production files that `include` selects.
 fn production_coverage(
     coverage: &HashMap<PathBuf, FileCoverage>,
     include: impl Fn(&Path) -> bool,

@@ -107,18 +107,6 @@ fn codec_display_includes_codec_and_source() {
 }
 
 #[test]
-fn codec_pattern_match_round_trips() {
-    let err = WsiError::Codec {
-        codec: "j2k",
-        source: "decode failed".into(),
-    };
-    match err {
-        WsiError::Codec { codec, source: _ } => assert_eq!(codec, "j2k"),
-        other => panic!("expected Codec, got {other:?}"),
-    }
-}
-
-#[test]
 fn unsupported_display() {
     let err = WsiError::Unsupported {
         reason: "device backend unavailable".into(),

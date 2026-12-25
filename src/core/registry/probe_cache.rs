@@ -5,10 +5,8 @@ use crate::core::file_identity::FileIdentity;
 use crate::core::registry::BackendOpenConfig;
 use crate::error::WsiError;
 
-/// Single-use bridge from a cache-configured probe to the following open.
-///
-/// A single slot avoids eager LRU allocation and prevents multiple parsed
-/// slides, each with their own private caches, from accumulating in a backend.
+/// Single-use bridge from a probe to the following open. One slot keeps parsed
+/// slides and their private caches from accumulating in a backend.
 pub(crate) struct ConfiguredProbeCache<T> {
     entry: Mutex<Option<ConfiguredProbeEntry<T>>>,
 }
@@ -60,8 +58,6 @@ impl<T> ConfiguredProbeCache<T> {
         }
     }
 
-    /// The value that a probe of the file at `path` cached under `config`,
-    /// consumed; without one, the value `parse` builds.
     pub(crate) fn take_or_parse(
         &self,
         path: &Path,

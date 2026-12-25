@@ -1,11 +1,13 @@
 use super::super::*;
-use super::fixtures::{build_aperio_tiff, build_ndpi_tiff};
+use super::fixtures::build_aperio_tiff;
+use crate::formats::tiff_family::container::tags;
+use crate::formats::tiff_family::test_support::{build_ndpi_with_strips, build_tiff, SyntheticTag};
 use std::io::Write;
 use tempfile::NamedTempFile;
 
 #[test]
 fn probe_detects_ndpi() {
-    let file = build_ndpi_tiff(&[(1024, 768, 40.0)]);
+    let file = build_ndpi_with_strips(&[(1024, 768, 40.0, 0, None)], None);
     let backend = TiffFamilyBackend::new();
     let result = backend.probe(file.path()).unwrap();
 
@@ -23,8 +25,6 @@ fn probe_rejects_non_tiff() {
     let backend = TiffFamilyBackend::new();
     let result = backend.probe(file.path());
 
-    // Non-TIFF files should return detected=false, not an error.
-    // This lets other backends in the registry try their probes.
     let probe_result = result.unwrap();
     assert!(!probe_result.detected);
 }
@@ -51,36 +51,10 @@ fn probe_reports_malformed_ndpi_instead_of_hiding_parse_error() {
 
 #[test]
 fn probe_rejects_plain_tiff_without_ndpi() {
-    // Build a valid TIFF but without NDPI marker tag
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-
-    let ifd_offset = 8u32;
-    buf.extend_from_slice(&ifd_offset.to_le_bytes());
-
-    // Simple IFD with just IMAGE_WIDTH and IMAGE_LENGTH
-    let entry_count = 2u16;
-    buf.extend_from_slice(&entry_count.to_le_bytes());
-
-    // Tag 256 IMAGE_WIDTH
-    buf.extend_from_slice(&256u16.to_le_bytes());
-    buf.extend_from_slice(&4u16.to_le_bytes()); // LONG
-    buf.extend_from_slice(&1u32.to_le_bytes());
-    buf.extend_from_slice(&512u32.to_le_bytes());
-
-    // Tag 257 IMAGE_LENGTH
-    buf.extend_from_slice(&257u16.to_le_bytes());
-    buf.extend_from_slice(&4u16.to_le_bytes()); // LONG
-    buf.extend_from_slice(&1u32.to_le_bytes());
-    buf.extend_from_slice(&384u32.to_le_bytes());
-
-    // Next IFD offset = 0 (end of chain)
-    buf.extend_from_slice(&0u32.to_le_bytes());
-
-    let mut file = NamedTempFile::new().unwrap();
-    file.write_all(&buf).unwrap();
-    file.flush().unwrap();
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::IMAGE_WIDTH, 512),
+        SyntheticTag::long(tags::IMAGE_LENGTH, 384),
+    ]]);
 
     let backend = TiffFamilyBackend::new();
     let result = backend.probe(file.path()).unwrap();
@@ -88,8 +62,6 @@ fn probe_rejects_plain_tiff_without_ndpi() {
     assert!(!result.detected);
     assert!(result.vendor.is_empty());
 }
-
-// ── Registration order tests ────────────────────────────────────
 
 #[test]
 fn probe_detects_aperio() {
@@ -154,24 +126,4 @@ fn configured_tile_index_limit_rejects_before_ifd_allocation() {
             ..
         }
     ));
-}
-
-#[test]
-fn specific_vendor_beats_generic() {
-    // An Aperio-like file should be detected as "aperio", not "generic-tiff"
-    let file = build_aperio_tiff(512, 384);
-    let backend = TiffFamilyBackend::new();
-    let result = backend.probe(file.path()).unwrap();
-    assert!(result.detected);
-    assert_eq!(result.vendor, "aperio");
-}
-
-#[test]
-fn ndpi_still_detected_first() {
-    // Regression test: NDPI files should still be detected, not caught by generic
-    let file = build_ndpi_tiff(&[(2048, 1536, 40.0)]);
-    let backend = TiffFamilyBackend::new();
-    let result = backend.probe(file.path()).unwrap();
-    assert!(result.detected);
-    assert_eq!(result.vendor, "hamamatsu-ndpi");
 }

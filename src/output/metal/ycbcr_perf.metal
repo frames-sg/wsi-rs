@@ -1,7 +1,5 @@
-static inline uint ycbcr_byte_index_u32_reference(uint2 gid, uint pitch) {
-    return gid.y * pitch + gid.x * 3u;
-}
-
+// Frozen full-conversion baseline. Do not call the helpers in ycbcr.metal: a
+// slowdown shared with the production kernel would cancel out of the ratio.
 kernel void wsi_rs_ycbcr8_to_rgb8_u32_perf_reference(
     device const uchar *src [[buffer(0)]],
     device uchar *dst [[buffer(1)]],
@@ -13,7 +11,15 @@ kernel void wsi_rs_ycbcr8_to_rgb8_u32_perf_reference(
         return;
     }
 
-    const uint src_idx = ycbcr_byte_index_u32_reference(gid, params.src_pitch);
-    const uint dst_idx = ycbcr_byte_index_u32_reference(gid, params.dst_pitch);
-    ycbcr_to_rgb8_pixel(src, dst, tables, src_idx, dst_idx);
+    const uint src_idx = gid.y * params.src_pitch + gid.x * 3u;
+    const uint dst_idx = gid.y * params.dst_pitch + gid.x * 3u;
+    const int luma = int(src[src_idx]);
+    const uint cb = uint(src[src_idx + 1u]);
+    const uint cr = uint(src[src_idx + 2u]);
+    const int red = luma + tables[cr];
+    const int green = luma + ((tables[256u + cb] + tables[512u + cr]) >> 16);
+    const int blue = luma + tables[768u + cb];
+    dst[dst_idx] = uchar(clamp(red, 0, 255));
+    dst[dst_idx + 1u] = uchar(clamp(green, 0, 255));
+    dst[dst_idx + 2u] = uchar(clamp(blue, 0, 255));
 }

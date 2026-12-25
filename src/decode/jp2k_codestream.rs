@@ -1,5 +1,5 @@
-//! WSI pixel-contract validation using the J2K codec's parser.
 use crate::core::limits::{ensure_within, MAX_DECODED_IMAGE_BYTES};
+use crate::decode::jp2k::Jp2kColorSpace;
 use crate::WsiError;
 
 #[derive(Debug)]
@@ -33,9 +33,18 @@ pub(crate) fn codestream_header_from_view(
     })
 }
 
-/// The WSI adapter promises unsigned RGB8 output of the whole image. Coding
-/// styles, quantization, packet organization, and tile parts are validated by
-/// j2k itself.
+pub(crate) fn effective_output_colorspace(
+    header: &Jp2kCodestreamInfo,
+    requested_colorspace: Jp2kColorSpace,
+) -> Jp2kColorSpace {
+    if header.multiple_component_transform {
+        Jp2kColorSpace::Rgb
+    } else {
+        requested_colorspace
+    }
+}
+
+/// j2k validates coding styles, quantization, packet organization and tile parts.
 pub(crate) fn validate_pixel_contract(info: &Jp2kCodestreamInfo) -> Result<(), WsiError> {
     validate_decoded_size(info.image_width, info.image_height)?;
     validate_component_contract(info)
@@ -50,7 +59,6 @@ pub(crate) fn validate_decoded_size(width: u32, height: u32) -> Result<(), WsiEr
     ensure_within("decoded JP2K image", decoded_bytes, MAX_DECODED_IMAGE_BYTES).map(drop)
 }
 
-/// Three unsigned 8-bit components, whatever extent is decoded.
 pub(crate) fn validate_component_contract(info: &Jp2kCodestreamInfo) -> Result<(), WsiError> {
     if info.components.len() != 3 || info.components.iter().any(|c| c.bit_depth != 8 || c.signed) {
         return Err(WsiError::Jp2k(

@@ -1,5 +1,3 @@
-//! Positioned reads of read-only files, and shared handles without
-//! cross-reader seek interference.
 use std::{fs::File, io};
 
 /// Fills `bytes` from `offset` in `file`. On Unix the file cursor is left

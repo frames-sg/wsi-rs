@@ -1,6 +1,33 @@
 use super::*;
 use crate::core::types::{ColorSpace, CpuTileData, CpuTileLayout};
-use crate::decode::jp2k_backend::DecodedInterleavedImage;
+use crate::decode::jp2k_codestream::{effective_output_colorspace, Jp2kCodestreamInfo};
+
+fn test_header(multiple_component_transform: bool) -> Jp2kCodestreamInfo {
+    Jp2kCodestreamInfo {
+        image_width: 2,
+        image_height: 1,
+        components: vec![],
+        multiple_component_transform,
+    }
+}
+
+#[test]
+fn multiple_component_transform_forces_rgb_output() {
+    let header = test_header(true);
+    assert_eq!(
+        effective_output_colorspace(&header, Jp2kColorSpace::YCbCr),
+        Jp2kColorSpace::Rgb
+    );
+}
+
+#[test]
+fn raw_ycbcr_without_mct_preserves_requested_colorspace() {
+    let header = test_header(false);
+    assert_eq!(
+        effective_output_colorspace(&header, Jp2kColorSpace::YCbCr),
+        Jp2kColorSpace::YCbCr
+    );
+}
 
 #[test]
 fn owned_ycbcr_conversion_reuses_its_input_allocation() {
@@ -126,8 +153,8 @@ fn interleaved_ycbcr_image_matches_openslide_4_0_1_rounding() {
 #[test]
 fn interleaved_image_rejects_dimensions_that_overflow_the_rgb_buffer_size() {
     let err = interleaved_image_to_sample_buffer(DecodedInterleavedImage {
-        width: usize::MAX,
-        height: 2,
+        width: u32::MAX,
+        height: u32::MAX,
         colorspace: Jp2kColorSpace::Rgb,
         pixels: Vec::new(),
     })
@@ -136,7 +163,7 @@ fn interleaved_image_rejects_dimensions_that_overflow_the_rgb_buffer_size() {
     assert!(err.to_string().contains("image size overflow"));
 }
 
-// Retain the original two-stage crop as an independent test oracle.
+// Independent two-stage crop used as a test oracle.
 fn crop_sample_buffer(
     buffer: CpuTile,
     expected_width: u32,

@@ -71,8 +71,7 @@ fn profile_recipes(slide: &Path, workload: Option<&str>, label: &str) -> Profile
 
     let mut xctrace_bench_invocation = bench_invocation.clone();
     if cfg!(target_os = "macos") {
-        // xctrace treats the first launch argument as a literal path rather
-        // than resolving it through PATH.
+        // xctrace does not resolve the launch command through PATH.
         xctrace_bench_invocation[0] = "/usr/bin/env".into();
     }
     let mut cpu_samply = vec![

@@ -72,7 +72,7 @@ fn default_backend_supports_unconfigured_probe_and_open_traits() {
     assert!(probe.detected);
     assert_eq!(probe.vendor, "dicom");
 
-    let reader = DatasetReader::open(&backend, &path).expect("default DICOM open");
+    let reader = backend.open(&path).expect("default DICOM open");
     assert_eq!(reader.dataset().scenes[0].series[0].levels.len(), 1);
 }
 

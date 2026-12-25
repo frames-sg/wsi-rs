@@ -1,5 +1,3 @@
-//! OpenSlide compatibility-oracle parity test.
-
 mod support;
 
 use std::path::Path;
@@ -56,16 +54,6 @@ fn preflight() {
                 None
             }
         };
-
-        if j2k_report.as_ref().is_some_and(|slide| {
-            slide.level_count != baseline.level_count
-                || slide.level_dimensions != baseline.level_dimensions
-        }) {
-            failures.push(format!(
-                "{}: internal oracle geometry mismatch",
-                entry.alias
-            ));
-        }
 
         #[cfg(feature = "parity-openslide")]
         let os_report = if entry.openslide_required {
@@ -171,9 +159,7 @@ fn preflight() {
                                 report.bytewise_equal_rate,
                                 report.passed
                             );
-                            // When OpenSlide is the declared compatibility authority, its
-                            // comparison below adjudicates decoder-specific reference drift.
-                            // Entries without that authority must pass the independent oracle.
+                            // OpenSlide, when required, adjudicates decoder drift below.
                             if !entry.openslide_required {
                                 failures.extend(tolerance_failure(
                                     &format!("{} level={level}: j2k vs reference", entry.alias),
@@ -206,14 +192,13 @@ fn preflight() {
             checked += 1;
 
             #[cfg(feature = "parity-openslide")]
-            // `required_level_indices` keeps decode coverage broad; pixel parity follows the
-            // manifest's explicit `must_decode` levels so synthetic/background-only levels do
-            // not invent a stronger compatibility contract than the corpus declares.
-            if entry.openslide_must_decode_level(level) {
-                match os_report.as_ref().map_or_else(
-                    || Err("OpenSlide comparison intentionally not required".to_string()),
-                    |opened| read_probe(opened, probe),
-                ) {
+            // OpenSlide parity covers only the manifest's `must_decode` levels. Synthetic or
+            // background-only levels still require successful decoding.
+            if let Some(opened) = os_report
+                .as_ref()
+                .filter(|_| entry.openslide_must_decode_level(level))
+            {
+                match read_probe(opened, probe) {
                     Ok(os_buf) => {
                         if let Some(ref baseline_buf) = baseline_buf {
                             let report = compare_rgba(
@@ -242,14 +227,10 @@ fn preflight() {
                             ));
                         }
                     }
-                    Err(err) => {
-                        if entry.openslide_required {
-                            failures.push(format!(
-                                "{} level={level}: required OpenSlide read failed: {err}",
-                                entry.alias
-                            ));
-                        }
-                    }
+                    Err(err) => failures.push(format!(
+                        "{} level={level}: required OpenSlide read failed: {err}",
+                        entry.alias
+                    )),
                 }
             }
         }

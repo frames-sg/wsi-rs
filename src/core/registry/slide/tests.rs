@@ -3,46 +3,37 @@ use super::*;
 use crate::test_support::{regular_rgb_dataset_for_test, RegularLevelForTest};
 
 impl Slide {
-    pub(crate) fn from_source_with_config_and_runtime(
+    pub(crate) fn from_source_with_config(
         source: Box<dyn SlideReader>,
         cache_config: CacheConfig,
         limits: SlideLimits,
-        decode_runtime: Arc<DecodeRuntime>,
     ) -> Self {
         let managed: Box<dyn ManagedSlideReader> = Box::new(ConservativeManagedReader::new(
             source,
             limits.encoded_unit_bytes(),
         ));
-        Self::from_managed_source_with_config_and_runtime(
+        Self::from_managed_source_with_config(
             managed,
             cache_config,
             limits,
-            decode_runtime,
+            DecodeExecutionOptions::default(),
         )
     }
 }
 
-/// A slide over `source` on its own CPU-only decode runtime.
 fn cpu_only_slide(
     source: Box<dyn ManagedSlideReader>,
     cache_config: CacheConfig,
     limits: SlideLimits,
 ) -> Slide {
-    Slide::from_managed_source_with_config_and_runtime(
+    Slide::from_managed_source_with_config(
         source,
         cache_config,
         limits,
-        Arc::new(
-            DecodeRuntime::new(
-                DecodeExecutionOptions::default()
-                    .with_acceleration(crate::DecodeAcceleration::CpuOnly),
-            )
-            .unwrap(),
-        ),
+        DecodeExecutionOptions::default().with_acceleration(crate::DecodeAcceleration::CpuOnly),
     )
 }
 
-/// Request count of each recorded source read, in order.
 fn batch_lengths(calls: &RecordedTileBatches) -> Vec<usize> {
     calls.lock().unwrap().iter().map(Vec::len).collect()
 }
@@ -78,6 +69,75 @@ impl SlideReader for TinySource {
     fn read_tile_cpu(&self, _req: &TileRequest) -> Result<CpuTile, WsiError> {
         CpuTile::from_u8_interleaved(1, 1, 3, ColorSpace::Rgb, vec![10, 20, 30])
     }
+}
+
+struct TinyBackend;
+
+impl FormatProbe for TinyBackend {
+    fn probe(&self, _path: &Path) -> Result<ProbeResult, WsiError> {
+        Ok(ProbeResult::detected("tiny", ProbeConfidence::Definite))
+    }
+}
+
+impl DatasetReader for TinyBackend {
+    fn open(&self, _path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
+        Ok(Box::new(TinySource::new()))
+    }
+}
+
+/// Codec pool dispatches made by re-reading an already cached pixel. Only the
+/// region fast path of a custom reader makes one.
+fn cached_region_dispatches(slide: &Slide) -> u64 {
+    use crate::core::execution_telemetry::{test_count, Event};
+    let region = RegionRequest::new(0usize, 0usize, 0u32, (0, 0), (1, 1));
+    let expected = slide.read_region(&region).unwrap();
+    let before = test_count(Event::CpuPoolDispatches);
+    let cached = slide.read_region(&region).unwrap();
+    assert_eq!(cached.as_u8(), expected.as_u8());
+    test_count(Event::CpuPoolDispatches) - before
+}
+
+#[test]
+fn explicit_cache_opens_keep_builtin_bounds_and_fast_paths() {
+    let codestream = include_bytes!("../../../../tests/fixtures/jp2k/rgb_nomct.j2k");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rgb.j2k");
+    std::fs::write(&path, codestream).unwrap();
+    let encoded = codestream.len() as u64;
+    let tile = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
+    let view = TileViewRequest::new(0usize, 0usize, 0u32, 0, 0, 16, 12);
+    let region = RegionRequest::new(0usize, 0usize, 0u32, (0, 0), (1, 1));
+
+    let ordinary = Slide::open(&path).unwrap();
+    let explicit =
+        Slide::open_with_cache_bytes(&path, &FormatRegistry::builtin(), 1024 * 1024).unwrap();
+    for (name, slide) in [("ordinary", &ordinary), ("explicit cache", &explicit)] {
+        let source = slide.source.as_ref();
+        let bounds = [
+            source.tile_encoded_upper_bound(&tile),
+            source.raw_tile_encoded_upper_bound(&tile),
+            source.tile_batch_encoded_upper_bound(std::slice::from_ref(&tile)),
+            source.display_tile_encoded_upper_bound(&view),
+            source.region_fastpath_encoded_upper_bound(&region),
+        ]
+        .map(Result::unwrap);
+        assert_eq!(bounds, [encoded; 5], "{name}");
+        assert_eq!(cached_region_dispatches(slide), 0, "{name}");
+    }
+}
+
+#[test]
+fn explicit_cache_opens_keep_custom_readers_conservative() {
+    let mut registry = FormatRegistry::new();
+    registry.register(TinyBackend, TinyBackend);
+    let slide = Slide::open_with_cache_bytes("custom.tiny", &registry, 4096).unwrap();
+    let tile = TileRequest::new(0usize, 0usize, 0u32, 0, 0);
+
+    assert_eq!(
+        slide.source.tile_encoded_upper_bound(&tile).unwrap(),
+        SlideLimits::default().encoded_unit_bytes()
+    );
+    assert_eq!(cached_region_dispatches(&slide), 1);
 }
 
 #[test]
@@ -181,6 +241,30 @@ struct RegionBatchSource {
 }
 
 impl RegionBatchSource {
+    fn new(
+        id: DatasetId,
+        tile_size: u32,
+        tiles_per_side: u64,
+        calls: &RecordedTileBatches,
+    ) -> Self {
+        let side = u64::from(tile_size) * tiles_per_side;
+        Self {
+            dataset: regular_rgb_dataset_for_test(
+                id,
+                "scene",
+                "series",
+                RegularLevelForTest {
+                    dimensions: (side, side),
+                    tile_width: tile_size,
+                    tile_height: tile_size,
+                    tiles_across: tiles_per_side,
+                    tiles_down: tiles_per_side,
+                },
+            ),
+            calls: calls.clone(),
+        }
+    }
+
     fn pixel_tile(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
         let TileLayout::Regular {
             tile_width,
@@ -227,21 +311,7 @@ fn region_batches_preserve_pixels_and_fit_staging_and_encoded_bounds() {
     for encoded_bound in [0, 1] {
         for offset in [(0.0, 0.0), (0.25, 0.5)] {
             let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let source = RegionBatchSource {
-                dataset: regular_rgb_dataset_for_test(
-                    DatasetId::new(90),
-                    "scene",
-                    "series",
-                    RegularLevelForTest {
-                        dimensions: (16, 16),
-                        tile_width: 4,
-                        tile_height: 4,
-                        tiles_across: 4,
-                        tiles_down: 4,
-                    },
-                ),
-                calls: calls.clone(),
-            };
+            let source = RegionBatchSource::new(DatasetId::new(90), 4, 4, &calls);
             let req = RegionRequest::new(0, 0, 0, (1, 1), (12, 12));
             let expected = if offset == (0.0, 0.0) {
                 composite_region_from_source(&source, None, &req, 1024)
@@ -267,7 +337,6 @@ fn region_batches_preserve_pixels_and_fit_staging_and_encoded_bounds() {
                 CacheConfig::deterministic().with_shared_tile_bytes(0),
                 SlideLimits::default(),
             );
-            // No idle cores: streamed batches keep their bounded structure.
             let actual = pool
                 .install(|| {
                     crate::core::test_hooks::with_idle_cores(0, || {
@@ -297,21 +366,7 @@ fn region_batches_preserve_pixels_and_fit_staging_and_encoded_bounds() {
 #[test]
 fn a_complete_region_fitting_admission_keeps_one_batch_with_one_worker() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let source = RegionBatchSource {
-        dataset: regular_rgb_dataset_for_test(
-            DatasetId::new(93),
-            "scene",
-            "series",
-            RegularLevelForTest {
-                dimensions: (8, 8),
-                tile_width: 4,
-                tile_height: 4,
-                tiles_across: 2,
-                tiles_down: 2,
-            },
-        ),
-        calls: calls.clone(),
-    };
+    let source = RegionBatchSource::new(DatasetId::new(93), 4, 2, &calls);
     let req = RegionRequest::new(0, 0, 0, (0, 0), (8, 8));
     let expected = composite_region_from_source(&source, None, &req, 1024).unwrap();
     calls.lock().unwrap().clear();
@@ -347,8 +402,7 @@ impl ManagedSlideReader for RegionBatchSource {
     }
 }
 
-/// A source that knows its tiles' stored sizes only once an index is loaded,
-/// as a DICOM level does. Until then every tile reserves the whole unit.
+/// Models DICOM levels, which know stored tile sizes only after loading an index.
 struct LazilyIndexedSource {
     tiles: RegionBatchSource,
     prepared: RecordedTileBatches,
@@ -360,21 +414,7 @@ impl LazilyIndexedSource {
 
     fn new(id: DatasetId, calls: &RecordedTileBatches, prepared: &RecordedTileBatches) -> Self {
         Self {
-            tiles: RegionBatchSource {
-                dataset: regular_rgb_dataset_for_test(
-                    id,
-                    "scene",
-                    "series",
-                    RegularLevelForTest {
-                        dimensions: (8, 8),
-                        tile_width: 4,
-                        tile_height: 4,
-                        tiles_across: 2,
-                        tiles_down: 2,
-                    },
-                ),
-                calls: calls.clone(),
-            },
+            tiles: RegionBatchSource::new(id, 4, 2, calls),
             prepared: prepared.clone(),
             indexed: std::sync::atomic::AtomicBool::new(false),
         }
@@ -477,8 +517,6 @@ fn a_region_already_in_the_tile_cache_loads_no_index() {
     let expected = first.read_region(&req).unwrap();
     assert_eq!(first_prepared.lock().unwrap().len(), 1);
 
-    // A second reader of the same dataset starts unindexed but shares the
-    // first one's decoded tiles.
     let second_prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
     let second = open(&second_prepared);
     second.replace_shared_tile_cache(first.shared_tile_cache());
@@ -500,21 +538,7 @@ fn a_region_already_in_the_tile_cache_loads_no_index() {
 #[test]
 fn streamed_batches_do_not_repurpose_encoded_allowance_as_decoded_staging() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let source = RegionBatchSource {
-        dataset: regular_rgb_dataset_for_test(
-            DatasetId::new(94),
-            "scene",
-            "series",
-            RegularLevelForTest {
-                dimensions: (12, 12),
-                tile_width: 4,
-                tile_height: 4,
-                tiles_across: 3,
-                tiles_down: 3,
-            },
-        ),
-        calls: calls.clone(),
-    };
+    let source = RegionBatchSource::new(DatasetId::new(94), 4, 3, &calls);
     let slide = cpu_only_slide(
         Box::new(source),
         CacheConfig::deterministic().with_shared_tile_bytes(0),
@@ -539,21 +563,7 @@ fn streamed_batches_do_not_repurpose_encoded_allowance_as_decoded_staging() {
 fn streamed_regions_bound_codec_staging_without_changing_pixels() {
     for size in [512, 1024] {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let source = RegionBatchSource {
-            dataset: regular_rgb_dataset_for_test(
-                DatasetId::new(95),
-                "scene",
-                "series",
-                RegularLevelForTest {
-                    dimensions: (1536, 1536),
-                    tile_width: 256,
-                    tile_height: 256,
-                    tiles_across: 6,
-                    tiles_down: 6,
-                },
-            ),
-            calls: calls.clone(),
-        };
+        let source = RegionBatchSource::new(DatasetId::new(95), 256, 6, &calls);
         let req = RegionRequest::new(0, 0, 0, (1, 1), (size, size));
         let expected = composite_region_from_source(&source, None, &req, 2 * 1024 * 1024).unwrap();
         calls.lock().unwrap().clear();
@@ -591,21 +601,7 @@ fn streamed_regions_bound_codec_staging_without_changing_pixels() {
 fn streamed_batches_decode_several_tiles_on_idle_cores_when_admission_allows() {
     let read = |idle, limits: SlideLimits| {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let source = RegionBatchSource {
-            dataset: regular_rgb_dataset_for_test(
-                DatasetId::new(96),
-                "scene",
-                "series",
-                RegularLevelForTest {
-                    dimensions: (12, 12),
-                    tile_width: 4,
-                    tile_height: 4,
-                    tiles_across: 3,
-                    tiles_down: 3,
-                },
-            ),
-            calls: calls.clone(),
-        };
+        let source = RegionBatchSource::new(DatasetId::new(96), 4, 3, &calls);
         let req = RegionRequest::new(0, 0, 0, (1, 1), (8, 8));
         let expected = composite_region_from_source(&source, None, &req, 1024).unwrap();
         calls.lock().unwrap().clear();
@@ -619,7 +615,6 @@ fn streamed_batches_decode_several_tiles_on_idle_cores_when_admission_allows() {
         assert_eq!(tile.as_u8(), expected.as_u8());
         batch_lengths(&calls)
     };
-    // Three idle cores let each streamed batch hold four tiles.
     assert_eq!(read(3, SlideLimits::default()), [4, 4, 1]);
     // Without optional headroom beyond the read's own work, tiles stream alone.
     let ordinary = SlideLimits::default()
@@ -630,25 +625,10 @@ fn streamed_batches_decode_several_tiles_on_idle_cores_when_admission_allows() {
 
 #[test]
 fn streamed_tiles_larger_than_the_region_share_a_batch_on_idle_cores() {
-    // 64-pixel tiles under a 32-pixel read: one decoded tile exceeds the
-    // region's own staging, as a 512-pixel tile does under a 256-pixel read.
+    // One decoded 64-pixel tile exceeds a 32-pixel region's own staging.
     let read = |idle| {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let source = RegionBatchSource {
-            dataset: regular_rgb_dataset_for_test(
-                DatasetId::new(97),
-                "scene",
-                "series",
-                RegularLevelForTest {
-                    dimensions: (128, 128),
-                    tile_width: 64,
-                    tile_height: 64,
-                    tiles_across: 2,
-                    tiles_down: 2,
-                },
-            ),
-            calls: calls.clone(),
-        };
+        let source = RegionBatchSource::new(DatasetId::new(97), 64, 2, &calls);
         let req = RegionRequest::new(0, 0, 0, (48, 48), (32, 32));
         let expected = composite_region_from_source(&source, None, &req, 1 << 20).unwrap();
         calls.lock().unwrap().clear();
@@ -724,7 +704,6 @@ fn a_region_fastpath_does_not_require_unused_generic_tile_bounds() {
     );
 }
 
-/// 4×4 grid of 32-pixel tiles at whole-pixel positions, missing tile (3, 3).
 struct IrregularGridSource {
     dataset: Dataset,
     color_space: ColorSpace,
@@ -796,13 +775,11 @@ fn cached_dense_regions_write_argb32_like_the_composed_path() {
         let dense = RegionRequest::new(0usize, 0usize, 0u32, (5, 9), (70, 50));
         let mut pixels = vec![u32::MAX; 70 * 50];
 
-        // Uncached tiles need the ordinary path, which leaves pixels untouched.
         assert!(!slide
             .read_cached_region_argb32_into(&dense, (0.0, 0.0), &mut pixels)
             .unwrap());
         assert!(pixels.iter().all(|&pixel| pixel == u32::MAX));
 
-        // Uncached composition keeps coverage as RGBA; dense coverage is opaque.
         let composed = slide.read_region_subpixel(&dense, (0.0, 0.0)).unwrap();
         let channels = usize::from(composed.channels());
         let expected: Vec<u32> = composed
@@ -827,7 +804,6 @@ fn cached_dense_regions_write_argb32_like_the_composed_path() {
             .read_cached_region_argb32_into(&dense, (0.0, 0.0), &mut short)
             .is_err());
 
-        // A gap or a fractional placement keeps the coverage-preserving path.
         let gap_origin = if irregular { (80, 80) } else { (100, 100) };
         let gap = RegionRequest::new(0usize, 0usize, 0u32, gap_origin, (40, 40));
         for (request, offset) in [(&gap, (0.0, 0.0)), (&dense, (0.25, 0.0))] {
@@ -853,8 +829,6 @@ fn cached_argb32_regions_have_nothing_to_write_for_an_empty_region() {
         let dense = RegionRequest::new(0usize, 0usize, 0u32, (5, 9), (70, 50));
         slide.read_region_subpixel(&dense, (0.0, 0.0)).unwrap();
 
-        // A region without height always succeeded; one without width
-        // divided the destination into zero-length rows and panicked.
         for size in [(0, 50), (70, 0), (0, 0)] {
             let empty = RegionRequest::new(0usize, 0usize, 0u32, (5, 9), size);
             let outcome = slide.read_cached_region_argb32_into(&empty, (0.0, 0.0), &mut []);

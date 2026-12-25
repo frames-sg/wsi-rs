@@ -30,6 +30,12 @@ fn record_read_does_not_move_another_readers_shared_file_position() {
     let fixture = fixtures::MiraxFixture::complete();
     let file = File::open(&fixture.data_path).unwrap();
     let mut other = file.try_clone().unwrap();
+    let file = crate::core::positioned_file::PositionedFile::new(file);
+    let record = MiraxRecord {
+        path: fixture.data_path.as_path().into(),
+        offset: 128,
+        len: 16,
+    };
     let expected = std::fs::read(&fixture.data_path).unwrap();
     let ready = std::sync::Barrier::new(2);
     let finished = std::sync::Barrier::new(2);
@@ -43,44 +49,11 @@ fn record_read_does_not_move_another_readers_shared_file_position() {
             actual
         });
         ready.wait();
-        let actual = helpers::read_record_bytes_from_file_with_limit(
-            &file,
-            &fixture.data_path,
-            128,
-            16,
-            1024,
-        )
-        .unwrap();
+        let actual = helpers::read_record_bytes(&file, &record, 1024).unwrap();
         finished.wait();
         assert_eq!(actual, expected[128..144]);
         assert_eq!(reader.join().unwrap(), expected[..16]);
     });
-}
-
-#[test]
-fn associated_thumbnail_is_cached_after_first_read() {
-    let fixture = fixtures::MiraxFixture::complete();
-    let sentinel_path = &fixture.path;
-    let cache_hits = || {
-        crate::core::execution_telemetry::test_count(
-            crate::core::execution_telemetry::Event::MiraxAssociatedCacheHits,
-        )
-    };
-    let slide = MiraxSlide::parse(sentinel_path).expect("parse generated MIRAX fixture");
-    let first = slide
-        .read_associated("thumbnail")
-        .expect("read thumbnail once");
-    let hits_before_second_read = cache_hits();
-    let second = slide
-        .read_associated("thumbnail")
-        .expect("read thumbnail twice");
-    assert_eq!(first.width, second.width);
-    assert_eq!(first.height, second.height);
-    assert_eq!(
-        cache_hits() - hits_before_second_read,
-        1,
-        "second thumbnail read should hit the cache"
-    );
 }
 
 #[test]

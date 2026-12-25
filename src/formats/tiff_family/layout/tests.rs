@@ -1,256 +1,62 @@
+use super::common::compression_from_tag;
 use super::*;
-use crate::core::types::{AxesShape, DatasetId, Level, SampleType, Scene, Series, TileLayout};
-
-// ── TileSourceKey ──────────────────────────────────────────────────────────
+use crate::formats::tiff_family::test_support::{build_bigtiff, SyntheticTag};
 
 #[test]
-fn tile_source_key_distinct_keys_in_hashmap() {
-    let mut map: HashMap<TileSourceKey, u32> = HashMap::new();
-    for level in 0..4u32 {
-        let key = TileSourceKey {
-            scene: 0usize,
-            series: 0usize,
-            level,
-            z: 0,
-            c: 0,
-            t: 0,
-        };
-        map.insert(key, level * 10);
-    }
-    assert_eq!(map.len(), 4);
-    let k = TileSourceKey {
-        scene: 0usize,
-        series: 0usize,
-        level: 2u32,
-        z: 0,
-        c: 0,
-        t: 0,
-    };
-    assert_eq!(map[&k], 20);
-}
-
-// ── TileSource construction ────────────────────────────────────────────────
-
-#[test]
-fn tile_source_tiled_ifd_construction() {
-    let src = TileSource::TiledIfd {
-        ifd_id: IfdId(512),
-        jpeg_tables: Some(vec![0xFF, 0xD8]),
-        compression: Compression::Jpeg,
-    };
-    match src {
-        TileSource::TiledIfd {
-            ifd_id,
-            jpeg_tables,
-            compression,
-        } => {
-            assert_eq!(ifd_id, IfdId(512));
-            assert!(jpeg_tables.is_some());
-            assert_eq!(compression, Compression::Jpeg);
-        }
-        _ => panic!("wrong variant"),
+fn compression_from_tag_maps_every_known_and_unknown_value() {
+    for (tag, expected) in [
+        (1, Compression::None),
+        (5, Compression::Lzw),
+        (6, Compression::Jpeg),
+        (7, Compression::Jpeg),
+        (8, Compression::Deflate),
+        (22610, Compression::JpegXr),
+        (32773, Compression::PackBits),
+        (32946, Compression::Deflate),
+        (33003, Compression::Jp2kYcbcr),
+        (33004, Compression::Jp2kRgb),
+        (33005, Compression::Jp2kYcbcr),
+        (50000, Compression::Zstd),
+        (99, Compression::Other(99)),
+        (999, Compression::Other(999)),
+        (9999, Compression::Other(9999)),
+    ] {
+        assert_eq!(compression_from_tag(tag), expected, "tag {tag}");
     }
 }
 
 #[test]
-fn tile_source_ndpi_restart_construction() {
-    let src = TileSource::NdpiJpeg {
-        ifd_id: IfdId(1024),
-        jpeg_header: vec![0xFF, 0xD8, 0xFF, 0xC0],
-        mcu_starts_tag: 65426,
-        tiles_across: 8,
-        tiles_down: 6,
-        restart_interval: 16,
-        strip_offset: 4096,
-        strip_byte_count: 1_000_000,
+fn oversized_level_identity_is_stable_and_depends_on_tile_byte_counts() {
+    let fallback_id = |byte_count: u64| {
+        let file = build_bigtiff(&[vec![
+            SyntheticTag::long(tags::TILE_WIDTH, 256),
+            SyntheticTag::long(tags::TILE_OFFSETS, 8),
+            SyntheticTag::long8(tags::TILE_BYTE_COUNTS, byte_count),
+        ]]);
+        let container = TiffContainer::open(file.path()).unwrap();
+        let ifd_id = container.top_ifds()[0];
+        let identity = compute_tiff_dataset_identity(&container, ifd_id, ifd_id).unwrap();
+        assert!(identity.quickhash1.is_none());
+        identity.dataset_id
     };
-    match src {
-        TileSource::NdpiJpeg {
-            ifd_id,
-            tiles_across,
-            tiles_down,
-            restart_interval,
-            strip_offset,
-            strip_byte_count,
-            mcu_starts_tag,
-            ..
-        } => {
-            assert_eq!(ifd_id, IfdId(1024));
-            assert_eq!(tiles_across, 8);
-            assert_eq!(tiles_down, 6);
-            assert_eq!(restart_interval, 16);
-            assert_eq!(strip_offset, 4096);
-            assert_eq!(strip_byte_count, 1_000_000);
-            assert_eq!(mcu_starts_tag, 65426);
-        }
-        _ => panic!("wrong variant"),
-    }
+
+    let id = fallback_id(QUICKHASH_MAX_LEVEL_BYTES + 1);
+    assert_eq!(fallback_id(QUICKHASH_MAX_LEVEL_BYTES + 1), id);
+    assert_ne!(fallback_id(QUICKHASH_MAX_LEVEL_BYTES + 2), id);
 }
 
 #[test]
-fn tile_source_ndpi_full_decode_construction() {
-    let src = TileSource::NdpiFullDecode {
-        ifd_id: IfdId(2048),
-        jpeg_header: vec![0xFF, 0xD8],
-        strip_offset: 8192,
-        strip_byte_count: 500_000,
-    };
-    match src {
-        TileSource::NdpiFullDecode {
-            ifd_id,
-            strip_offset,
-            strip_byte_count,
-            ..
-        } => {
-            assert_eq!(ifd_id, IfdId(2048));
-            assert_eq!(strip_offset, 8192);
-            assert_eq!(strip_byte_count, 500_000);
-        }
-        _ => panic!("wrong variant"),
-    }
-}
+fn dataset_identity_falls_back_when_level_byte_counts_overflow_u64() {
+    // A wrapping sum is zero, which would pass the quickhash size limit.
+    let file = build_bigtiff(&[vec![
+        SyntheticTag::long(tags::TILE_WIDTH, 256),
+        SyntheticTag::long_array(tags::TILE_OFFSETS, &[0, 0]),
+        SyntheticTag::long8_array(tags::TILE_BYTE_COUNTS, &[1 << 63, 1 << 63]),
+    ]]);
+    let container = TiffContainer::open(file.path()).unwrap();
+    let ifd_id = container.top_ifds()[0];
 
-#[test]
-fn tile_source_stripped_construction() {
-    let src = TileSource::Stripped {
-        ifd_id: IfdId(4096),
-        jpeg_tables: None,
-        compression: Compression::None,
-        strip_offsets: vec![0],
-        strip_byte_counts: vec![0],
-    };
-    match src {
-        TileSource::Stripped {
-            ifd_id,
-            compression,
-            ..
-        } => {
-            assert_eq!(ifd_id, IfdId(4096));
-            assert_eq!(compression, Compression::None);
-        }
-        _ => panic!("wrong variant"),
-    }
-}
+    let identity = compute_tiff_dataset_identity(&container, ifd_id, ifd_id).unwrap();
 
-// ── DatasetLayout construction ─────────────────────────────────────────────
-
-fn make_minimal_dataset() -> Dataset {
-    Dataset {
-        id: DatasetId::new(1),
-        scenes: vec![Scene {
-            id: "scene-0".into(),
-            name: None,
-            series: vec![Series {
-                id: "series-0".into(),
-                axes: AxesShape::default(),
-                levels: vec![Level {
-                    dimensions: (1024, 768),
-                    downsample: 1.0,
-                    tile_layout: TileLayout::Regular {
-                        tile_width: 256,
-                        tile_height: 256,
-                        tiles_across: 4,
-                        tiles_down: 3,
-                    },
-                }],
-                sample_type: SampleType::Uint8,
-                channels: vec![],
-            }],
-        }],
-        associated_images: HashMap::new(),
-        properties: Default::default(),
-        icc_profiles: HashMap::new(),
-        source_icc_profiles: Vec::new(),
-    }
-}
-
-#[test]
-fn dataset_layout_construction_with_tile_sources() {
-    let key = TileSourceKey {
-        scene: 0usize,
-        series: 0usize,
-        level: 0u32,
-        z: 0,
-        c: 0,
-        t: 0,
-    };
-    let source = TileSource::TiledIfd {
-        ifd_id: IfdId(8),
-        jpeg_tables: None,
-        compression: Compression::Jpeg,
-    };
-
-    let mut tile_sources = HashMap::new();
-    tile_sources.insert(key.clone(), source);
-
-    let layout = DatasetLayout {
-        dataset: make_minimal_dataset(),
-        tile_sources,
-        associated_sources: HashMap::new(),
-    };
-
-    assert_eq!(layout.dataset.id, DatasetId::new(1));
-    assert!(layout.tile_sources.contains_key(&key));
-    assert!(layout.associated_sources.is_empty());
-}
-
-#[test]
-fn dataset_layout_construction_with_associated_sources() {
-    let macro_src = TileSource::Stripped {
-        ifd_id: IfdId(256),
-        jpeg_tables: None,
-        compression: Compression::Jpeg,
-        strip_offsets: vec![0],
-        strip_byte_counts: vec![0],
-    };
-
-    let mut associated_sources = HashMap::new();
-    associated_sources.insert("macro".to_string(), macro_src);
-
-    let layout = DatasetLayout {
-        dataset: make_minimal_dataset(),
-        tile_sources: HashMap::new(),
-        associated_sources,
-    };
-
-    assert!(layout.associated_sources.contains_key("macro"));
-    assert!(layout.tile_sources.is_empty());
-}
-
-#[test]
-fn dataset_layout_multiple_levels() {
-    let mut tile_sources = HashMap::new();
-    for level in 0..4u32 {
-        let key = TileSourceKey {
-            scene: 0usize,
-            series: 0usize,
-            level,
-            z: 0,
-            c: 0,
-            t: 0,
-        };
-        let src = TileSource::TiledIfd {
-            ifd_id: IfdId(level as u64 * 512),
-            jpeg_tables: None,
-            compression: Compression::Jpeg,
-        };
-        tile_sources.insert(key, src);
-    }
-
-    let layout = DatasetLayout {
-        dataset: make_minimal_dataset(),
-        tile_sources,
-        associated_sources: HashMap::new(),
-    };
-
-    assert_eq!(layout.tile_sources.len(), 4);
-    let k2 = TileSourceKey {
-        scene: 0usize,
-        series: 0usize,
-        level: 2u32,
-        z: 0,
-        c: 0,
-        t: 0,
-    };
-    assert!(layout.tile_sources.contains_key(&k2));
+    assert!(identity.quickhash1.is_none());
 }

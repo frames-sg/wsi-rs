@@ -1,12 +1,20 @@
+use std::sync::Arc;
+
+use crate::core::cache::{CacheKey, TileCache};
+use crate::core::registry::SlideReader;
+use crate::core::types::{
+    ColorSpace, CpuTile, CpuTileData, CpuTileLayout, RegionRequest, SampleType, TileHit,
+};
+use crate::error::WsiError;
+
 use super::fractional_u8::{
     blit_alpha_source_saturating_u8, blit_fractional_saturating_u8, blit_premultiplied_rgba,
-    contract_pixman_unorm8, is_alpha_source, unpremultiplied_rgba_u8, unpremultiply_u8,
-    RgbaBandScratch,
+    contract_pixman_unorm8, is_alpha_source, unpremultiply_u8, RgbaBandScratch,
 };
 use super::integral::{
     blit_integral_rgb_into_rgba, blit_integral_rgb_saturating_rgba, blit_integral_samples,
     compose_dense_integral_rgb_argb32, has_integral_position, hit_covers_output, is_integral_hit,
-    mark_integral_tile_opaque, try_compose_dense_integral_u8_region, IntegralClip,
+    try_compose_dense_integral_u8_region, IntegralClip,
 };
 use super::output::{
     checked_region_pixels_usize, checked_total_samples, metadata_probe_coordinate,
@@ -34,8 +42,7 @@ fn plan_cache_keys<'a>(
         .map(move |hit| CacheKey::from_region_tile(dataset_id, req, hit.col, hit.row))
 }
 
-/// Whether `cache` holds every tile `plan` reads. A scheduling hint only:
-/// entries can still evict before composition resolves them.
+/// A scheduling hint only. Entries can evict before composition resolves them.
 pub(in crate::core::registry) fn region_plan_is_cached(
     cache: &TileCache,
     dataset_id: crate::core::types::DatasetId,
@@ -61,16 +68,12 @@ pub(crate) fn composite_region_from_source_in_batches<T: SlideReader + ?Sized>(
     let plan = RegionReadPlan::new(source.dataset(), req, None, max_region_pixels)?;
     let dataset_id = source.dataset().id;
     let cached = cache.is_some_and(|cache| region_plan_is_cached(cache, dataset_id, req, &plan));
-    let compose = || match plan.hits.len() {
-        0 | 1 => compose_resolved_region(source, cache, req, plan),
-        hit_count => {
-            let batch_ends = first_then_chunked_batch_ends(hit_count, batch_size);
-            composite_region_from_plan(source, cache, req, plan, &batch_ends)
-        }
+    let compose = || {
+        let batch_ends = first_then_chunked_batch_ends(plan.hits.len(), batch_size);
+        composite_region_from_plan(source, cache, req, plan, &batch_ends)
     };
     if cached {
-        // The hint changes scheduling only. Normal resolution still handles
-        // eviction and decodes a late miss on this thread.
+        // A tile evicted since the check decodes on this thread.
         compose()
     } else {
         crate::core::batch::install_codec_cpu(compose)
@@ -99,9 +102,8 @@ fn compose_resolved_region<T: SlideReader + ?Sized>(
     )
 }
 
-/// Writes a planned region whose tiles are all cached, opaque 8-bit RGB and
-/// densely integral straight into premultiplied ARGB32. Returns `false`,
-/// leaving `destination` untouched, for any other region.
+/// Returns `false` without writing when any tile is uncached or
+/// [`compose_dense_integral_rgb_argb32`] declines the region.
 pub(in crate::core::registry) fn compose_cached_region_argb32<T: SlideReader + ?Sized>(
     source: &T,
     cache: &TileCache,
@@ -142,8 +144,7 @@ pub(in crate::core::registry) fn composite_region_from_plan<T: SlideReader + ?Si
     if let Some(tiles) = cache
         .and_then(|cache| cache.get_complete(plan_cache_keys(source.dataset().id, req, &plan.hits)))
     {
-        // Cached tiles need no decoder staging. Reuse the dense compositor
-        // instead of treating an already resident region as streamed misses.
+        // Resident tiles need no decoder staging, so use the dense compositor.
         return compose_region_tiles(
             &plan.hits,
             &tiles,
@@ -199,17 +200,29 @@ fn compose_empty_region<T: SlideReader + ?Sized>(
     req: &RegionRequest,
     plan: &RegionReadPlan<'_>,
 ) -> Result<CpuTile, WsiError> {
+    let (width, height) = (plan.output_width, plan.output_height);
     let level = &plan.series.levels[req.level.get() as usize];
-    if let Some((probe_col, probe_row)) = metadata_probe_coordinate(&level.tile_layout) {
-        if let Ok(template) = resolver.resolve_one(probe_col, probe_row) {
-            return zero_sample_buffer_from_template(
-                plan.output_width,
-                plan.output_height,
-                template.as_ref(),
-            );
-        }
+    let template = metadata_probe_coordinate(&level.tile_layout)
+        .and_then(|(col, row)| resolver.resolve_one(col, row).ok());
+    let sample_type = template
+        .as_ref()
+        .map_or(plan.series.sample_type, |tile| tile.data.sample_type());
+    if plan.preserve_alpha && sample_type == SampleType::Uint8 {
+        // Zeros in the tiles' own color space would read as opaque black, or green in YCbCr.
+        let total_samples = checked_total_samples(width, height, 4)?;
+        return Ok(CpuTile {
+            width,
+            height,
+            channels: 4,
+            color_space: ColorSpace::Rgba,
+            layout: CpuTileLayout::Interleaved,
+            data: zero_sample_data(total_samples, SampleType::Uint8),
+        });
     }
-    zero_sample_buffer_from_series(plan.output_width, plan.output_height, plan.series)
+    match template {
+        Some(template) => zero_sample_buffer_from_template(width, height, template.as_ref()),
+        None => zero_sample_buffer_from_series(width, height, plan.series),
+    }
 }
 
 fn compose_region_tiles(
@@ -252,8 +265,6 @@ fn compose_region_tiles(
             );
         }
     }
-    // Coverage-carrying RGBA tiles never take the copy fast paths; the
-    // composer validates each against its RGB output as it blits.
     if composes_alpha_sources(hits, hit_tiles.iter().map(Arc::as_ref)) {
         return compose_general_region(
             hits,
@@ -263,28 +274,6 @@ fn compose_region_tiles(
             first_tile.as_ref(),
             preserve_alpha,
         );
-    }
-    for tile in &hit_tiles[1..] {
-        if tile.data.sample_type() != first_tile.data.sample_type() {
-            return Err(WsiError::DisplayConversion(
-                "tile sample type mismatch during compositing".into(),
-            ));
-        }
-        if tile.channels != first_tile.channels {
-            return Err(WsiError::DisplayConversion(
-                "tile channel count mismatch during compositing".into(),
-            ));
-        }
-        if tile.color_space != first_tile.color_space {
-            return Err(WsiError::DisplayConversion(
-                "tile color space mismatch during compositing".into(),
-            ));
-        }
-        if tile.layout != first_tile.layout {
-            return Err(WsiError::DisplayConversion(
-                "tile layout mismatch during compositing".into(),
-            ));
-        }
     }
 
     let out_channels = first_tile.channels;
@@ -391,10 +380,7 @@ impl RegionComposer {
         };
         let total_samples = checked_total_samples(width, height, channels)?;
         let out_data = zero_sample_data(total_samples, template.data.sample_type());
-        let alpha_buffer = if !direct_rgba
-            && matches!(&out_data, CpuTileData::U8(_))
-            && hits.iter().any(needs_fractional_blit)
-        {
+        let alpha_buffer = if pixman_compatible && !direct_rgba {
             Some(vec![0.0f32; checked_region_pixels_usize(width, height)?])
         } else {
             None
@@ -521,13 +507,24 @@ impl RegionComposer {
             let out = Arc::make_mut(out).as_mut_slice();
             return blit_alpha_source_saturating_u8(out, alpha, tile, hit, self.shape);
         }
-        if tile.data.sample_type() != self.out_data.sample_type()
-            || tile.channels != self.channels
-            || tile.color_space != self.color_space
-            || tile.layout != self.layout
-        {
+        if tile.data.sample_type() != self.out_data.sample_type() {
             return Err(WsiError::DisplayConversion(
-                "tile metadata mismatch during compositing".into(),
+                "tile sample type mismatch during compositing".into(),
+            ));
+        }
+        if tile.channels != self.channels {
+            return Err(WsiError::DisplayConversion(
+                "tile channel count mismatch during compositing".into(),
+            ));
+        }
+        if tile.color_space != self.color_space {
+            return Err(WsiError::DisplayConversion(
+                "tile color space mismatch during compositing".into(),
+            ));
+        }
+        if tile.layout != self.layout {
+            return Err(WsiError::DisplayConversion(
+                "tile layout mismatch during compositing".into(),
             ));
         }
         blit_region_tile(
@@ -560,21 +557,6 @@ impl RegionComposer {
                     "Pixman-compatible composition requires u8 pixels and alpha state".into(),
                 ));
             };
-            if self.preserve_alpha
-                && self.shape.channels == 3
-                && self.layout == CpuTileLayout::Interleaved
-            {
-                // Unpremultiply and widen in one pass; coverage becomes alpha.
-                let rgba = unpremultiplied_rgba_u8(out, alpha);
-                return Ok(CpuTile {
-                    width: self.width,
-                    height: self.height,
-                    channels: 4,
-                    color_space: ColorSpace::Rgba,
-                    layout: CpuTileLayout::Interleaved,
-                    data: CpuTileData::u8(rgba),
-                });
-            }
             unpremultiply_u8(
                 Arc::make_mut(out).as_mut_slice(),
                 alpha,
@@ -599,7 +581,11 @@ impl RegionComposer {
             .expect("Pixman-compatible composition has alpha state");
         let mut rgba = tile.into_rgba()?.into_raw();
         for (pixel, alpha) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
-            pixel[3] = contract_pixman_unorm8(alpha);
+            match contract_pixman_unorm8(alpha) {
+                // Uncovered zero samples convert to green in YCbCr.
+                0 => *pixel = [0; 4],
+                alpha => pixel[3] = alpha,
+            }
         }
         Ok(CpuTile {
             width: self.width,
@@ -629,18 +615,15 @@ fn blit_region_tile(
     match (out_data, &tile.data) {
         (CpuTileData::U8(out), CpuTileData::U8(tile_data)) => {
             let out = Arc::make_mut(out);
-            if needs_fractional_blit(hit) {
+            if is_integral_hit(hit) {
+                blit_integral_samples(out, tile_data.as_slice(), tile, hit, shape);
+            } else {
                 let alpha = alpha_buffer.ok_or_else(|| {
                     WsiError::DisplayConversion(
                         "fractional compositing alpha buffer missing".into(),
                     )
                 })?;
                 blit_fractional_saturating_u8(out, alpha, tile_data.as_slice(), tile, hit, shape);
-            } else {
-                blit_integral_samples(out, tile_data.as_slice(), tile, hit, shape);
-                if let Some(alpha) = alpha_buffer {
-                    mark_integral_tile_opaque(alpha, tile, hit, shape);
-                }
             }
         }
         (CpuTileData::U16(out), CpuTileData::U16(tile_data)) => blit_integral_samples(
@@ -666,10 +649,6 @@ fn blit_region_tile(
     Ok(())
 }
 
-fn needs_fractional_blit(hit: &TileHit) -> bool {
-    !is_integral_hit(hit)
-}
-
 /// Whether Pixman-compatible composition will treat any tile's straight alpha
 /// as coverage, which rules out copying tiles into the output.
 fn composes_alpha_sources<'a>(
@@ -682,12 +661,6 @@ fn composes_alpha_sources<'a>(
 #[cfg(test)]
 #[path = "region/tests.rs"]
 mod composition_tests;
-use std::sync::Arc;
-
-use crate::core::cache::{CacheKey, TileCache};
-use crate::core::registry::SlideReader;
-use crate::core::types::{ColorSpace, CpuTile, CpuTileData, CpuTileLayout, RegionRequest, TileHit};
-use crate::error::WsiError;
 
 #[cfg(test)]
 #[path = "region/tests/coalescing.rs"]

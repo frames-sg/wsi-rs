@@ -208,7 +208,7 @@ fn read_associated_decodes_single_strip_jpeg_image() {
 #[test]
 fn read_associated_uncompressed_single_sample_rgb_photometric_treated_as_grayscale() {
     let pixels = [12u8, 34, 56, 78, 90, 123, 150, 210];
-    let file = build_stripped_uncompressed_tiff(4, 2, &pixels, 1, Some(2));
+    let file = build_stripped_tiff(4, 2, &pixels, 1, Some(2), None, 1);
     let container = Arc::new(TiffContainer::open(file.path()).unwrap());
     let ifd_id = *container.top_ifds().first().unwrap();
     let layout = associated_image_layout(
@@ -226,34 +226,6 @@ fn read_associated_uncompressed_single_sample_rgb_photometric_treated_as_graysca
     assert_eq!(image.channels, 1);
     assert_eq!(image.color_space, ColorSpace::Grayscale);
     assert_eq!(image.data.as_u8().unwrap(), pixels.as_slice());
-}
-
-#[test]
-fn tiff_predictor_reconstructs_8bit_horizontal_deltas() {
-    let encoded = [10u8, 5, 5, 1, 2, 3];
-    let file = build_stripped_uncompressed_tiff_with_predictor(3, 2, &encoded, 1, Some(1), Some(2));
-    let container = Arc::new(TiffContainer::open(file.path()).unwrap());
-    let ifd_id = *container.top_ifds().first().unwrap();
-    let layout = DatasetLayout {
-        dataset: Dataset {
-            id: DatasetId::new(24),
-            scenes: vec![],
-            associated_images: HashMap::new(),
-            properties: Properties::new(),
-            icc_profiles: HashMap::new(),
-            source_icc_profiles: Vec::new(),
-        },
-        tile_sources: HashMap::new(),
-        associated_sources: HashMap::new(),
-    };
-    let reader = TiffPixelReader::new(container, layout);
-    let mut data = encoded.to_vec();
-
-    reader
-        .apply_tiff_predictor(ifd_id, 3, 2, &mut data)
-        .unwrap();
-
-    assert_eq!(data, [10, 15, 20, 1, 3, 6]);
 }
 
 #[test]
@@ -449,8 +421,8 @@ fn assert_sample_buffer_matches_rgb_fixture(image: &CpuTile, expected_rgb: &imag
     assert_cpu_tile_matches_rgb_fixture_with_tolerance(
         image,
         expected_rgb,
-        50,
-        1600,
+        4,
+        100,
         "JP2K tiled decode",
     );
 }

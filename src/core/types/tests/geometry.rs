@@ -8,7 +8,6 @@ fn regular_tiles_for_region_basic() {
         tiles_across: 4,
         tiles_down: 4,
     };
-    // 300x300 at (100, 100) → cols 0-1, rows 0-1 → 4 tiles
     let tiles = layout.tiles_for_region(100, 100, 300, 300);
     assert_eq!(tiles.len(), 4);
     let coords: Vec<(i64, i64)> = tiles.iter().map(|t| (t.col, t.row)).collect();
@@ -40,7 +39,6 @@ fn regular_tiles_clipped_at_bounds() {
         tiles_across: 2,
         tiles_down: 2,
     };
-    // Region extends beyond grid
     let tiles = layout.tiles_for_region(256, 256, 512, 512);
     assert_eq!(tiles.len(), 1);
     assert_eq!(tiles[0].col, 1);
@@ -55,7 +53,6 @@ fn regular_tiles_negative_coords() {
         tiles_across: 4,
         tiles_down: 4,
     };
-    // Negative start: only in-bounds tiles are returned
     let tiles = layout.tiles_for_region(-100, -100, 200, 200);
     assert_eq!(tiles.len(), 1);
     assert_eq!(tiles[0].col, 0);
@@ -106,7 +103,6 @@ fn whole_level_tiles_for_region() {
         virtual_tile_width: 256,
         virtual_tile_height: 256,
     };
-    // Region covering the entire image → ceil(1024/256) * ceil(768/256) = 4*3 = 12 tiles
     let tiles = layout.tiles_for_region(0, 0, 1024, 768);
     assert_eq!(tiles.len(), 12);
 }
@@ -119,7 +115,6 @@ fn whole_level_small_region() {
         virtual_tile_width: 512,
         virtual_tile_height: 512,
     };
-    // 100x100 at origin → 1 tile
     let tiles = layout.tiles_for_region(0, 0, 100, 100);
     assert_eq!(tiles.len(), 1);
     assert_eq!(tiles[0].col, 0);
@@ -203,8 +198,6 @@ fn irregular_tiles_negative_offset() {
         tiles: tiles_map,
     };
 
-    // Tile actual position is (-10, -5) to (246, 251)
-    // Region (0, 0, 100, 100) should hit it
     let result = layout.tiles_for_region(0, 0, 100, 100);
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].dest_x, -10);
@@ -299,6 +292,50 @@ fn tile_layout_extreme_region_coordinates_return_no_hits_instead_of_panicking() 
 }
 
 #[test]
+fn display_region_clips_to_the_right_and_bottom_edges_only() {
+    let clip = |col, row| {
+        clipped_display_region(
+            &TileViewRequest::new(0, 0, 0, col, row, 128, 64),
+            (300, 100),
+        )
+        .map(|region| (region.origin_px, region.size_px))
+    };
+
+    assert_eq!(clip(0, 0), Some(((0, 0), (128, 64))));
+    assert_eq!(clip(2, 1), Some(((256, 64), (44, 36))));
+    assert_eq!(clip(-1, -2), Some(((-128, -128), (128, 64))));
+    assert_eq!(clip(3, 0), None);
+    assert_eq!(clip(0, 2), None);
+}
+
+#[test]
+fn display_region_clips_before_narrowing_at_extreme_coordinates() {
+    let clip_x = |col, tile_width, level_width| {
+        clipped_display_region(
+            &TileViewRequest::new(0, 0, 0, col, 0, tile_width, 1),
+            (level_width, 1),
+        )
+        .map(|region| (region.origin_px.0, region.size_px.0))
+    };
+    let past_u32 = 1u64 << 32;
+
+    // The distance to the edge truncates to 0 and then 1 as `u32`.
+    assert_eq!(clip_x(0, 256, past_u32), Some((0, 256)));
+    assert_eq!(clip_x(0, 256, past_u32 + 1), Some((0, 256)));
+    assert_eq!(clip_x(1 << 24, 256, past_u32 + 1), Some((1 << 32, 1)));
+    assert_eq!(
+        clip_x(1, u32::MAX, u64::from(u32::MAX) + 7),
+        Some((i64::from(u32::MAX), 7))
+    );
+
+    assert_eq!(clip_x(i64::MIN, u32::MAX, 1), Some((i64::MIN, u32::MAX)));
+    assert_eq!(clip_x(i64::MAX, u32::MAX, u64::MAX), None);
+    assert_eq!(clip_x(i64::MAX, 1, u64::MAX), Some((i64::MAX, 1)));
+    // Inside the level, but not addressable as an `i64` origin.
+    assert_eq!(clip_x(i64::MAX, 2, u64::MAX), None);
+}
+
+#[test]
 fn whole_level_fractional_region_reads_through_the_virtual_grid() {
     let layout = TileLayout::WholeLevel {
         width: 1000,
@@ -307,7 +344,6 @@ fn whole_level_fractional_region_reads_through_the_virtual_grid() {
         virtual_tile_height: 256,
     };
 
-    // The region runs past the 4x2 virtual grid on both axes.
     let tiles = layout.tiles_for_fractional_region(700.5, 200.25, 400, 200);
 
     let cells: Vec<_> = tiles.iter().map(|hit| (hit.col, hit.row)).collect();
@@ -342,5 +378,3 @@ fn whole_level_zero_virtual_tile_size_has_no_grid_and_no_fractional_hits() {
             .is_empty());
     }
 }
-
-// --- Compression ---

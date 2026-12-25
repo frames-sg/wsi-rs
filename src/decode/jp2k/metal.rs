@@ -45,8 +45,7 @@ fn metal_request(request: DecodeRequest) -> Result<MetalDecodeRequest, WsiError>
     })
 }
 
-/// The resident tile of `job`'s decoded `surface`, cropped to the size the
-/// job expects. Its components are still as decoded.
+/// Crops without color conversion, so YCbCr components stay as decoded.
 pub(super) fn cropped_metal_jp2k_tile(
     surface: j2k_metal::Surface,
     job: &PreparedJp2kJob<'_>,

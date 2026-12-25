@@ -1,13 +1,22 @@
-use super::ndpi_core::ndpi_restart_segments_align_to_rows;
+use super::ndpi_core::{ndpi_restart_segments_align_to_rows, saturating_u32, NdpiJpegSource};
 use super::*;
 
-/// A tile read through its NDPI restart-marker segment.
 #[derive(Debug)]
 pub(super) enum NdpiRestartTile {
     Decoded(CpuTile),
     /// The MCU-starts table cannot locate the tile's restart segment; only a
     /// full strip decode can serve it.
     NeedsFullDecode,
+}
+
+fn ndpi_raw_level_dimensions(level_w: u64, level_h: u64) -> Result<(u32, u32), WsiError> {
+    let width = u32::try_from(level_w).map_err(|_| WsiError::Unsupported {
+        reason: "NDPI raw JPEG passthrough requires level width to fit in u32".into(),
+    })?;
+    let height = u32::try_from(level_h).map_err(|_| WsiError::Unsupported {
+        reason: "NDPI raw JPEG passthrough requires level height to fit in u32".into(),
+    })?;
+    Ok((width, height))
 }
 
 impl TiffPixelReader {
@@ -26,26 +35,17 @@ impl TiffPixelReader {
             .map_err(|reason| WsiError::tile_read(req, reason))
     }
 
-    /// Read a tile from an NdpiJpeg source (MCU extraction fast path).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_ndpi_restart_tile(
         &self,
         req: &TileRequest,
-        ifd_id: IfdId,
-        jpeg_header: &[u8],
-        mcu_starts_tag: u16,
-        tiles_across: u32,
-        tiles_down: u32,
-        _restart_interval: u16,
-        strip_offset: u64,
-        strip_byte_count: u64,
+        source: NdpiJpegSource<'_>,
     ) -> Result<NdpiRestartTile, WsiError> {
-        let col = req.col;
-        let row = req.row;
+        let (col, row) = checked_grid_tile(
+            req,
+            u64::from(source.tiles_across),
+            u64::from(source.tiles_down),
+        )?;
 
-        checked_grid_tile(req, u64::from(tiles_across), u64::from(tiles_down))?;
-
-        // Compute tile dimensions first (needed for empty-tile fallback and decode)
         let (level_w, level_h, vtw, vth) = self.ndpi_whole_level_geometry(
             req.scene,
             req.series,
@@ -56,40 +56,23 @@ impl TiffPixelReader {
         )?;
 
         let strip_key = NdpiStripKey {
-            ifd_id,
+            ifd_id: source.ifd_id,
             col: col as u32,
             native_row: row as u32,
             scale_denom: 1,
         };
         let strip = match self.get_or_decode_ndpi_strip(
             req,
-            ifd_id,
-            jpeg_header,
-            mcu_starts_tag,
-            tiles_across,
-            tiles_down,
-            strip_offset,
-            strip_byte_count,
+            source,
             strip_key,
-            vtw,
-            vth,
-            level_w as u32,
-            level_h as u32,
+            (vtw, vth),
+            (saturating_u32(level_w), saturating_u32(level_h)),
         ) {
             Ok(strip) => strip,
             // Checked only after a failed decode, so cached strips skip the
             // table lookup. The decode runs the same lookup before reading the
             // strip, so an unlocatable segment is what failed it.
-            Err(_)
-                if self.ndpi_restart_segment_is_unlocatable(
-                    ifd_id,
-                    mcu_starts_tag,
-                    tiles_across,
-                    strip_offset,
-                    strip_byte_count,
-                    strip_key,
-                ) =>
-            {
+            Err(_) if self.ndpi_restart_segment_is_unlocatable(source, strip_key) => {
                 return Ok(NdpiRestartTile::NeedsFullDecode);
             }
             Err(err) => return Err(err),
@@ -98,19 +81,12 @@ impl TiffPixelReader {
         Ok(NdpiRestartTile::Decoded(strip.as_ref().clone()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_ndpi_raw_compressed_display_tile(
         &self,
         req: &TileViewRequest,
-        ifd_id: IfdId,
-        jpeg_header: &[u8],
-        mcu_starts_tag: u16,
-        tiles_across: u32,
-        tiles_down: u32,
-        restart_interval: u16,
-        strip_offset: u64,
-        strip_byte_count: u64,
+        source: NdpiJpegSource<'_>,
     ) -> Result<RawCompressedTile, WsiError> {
+        let restart_interval = source.restart_interval;
         let (level_w, level_h, virtual_tile_width, virtual_tile_height) = self
             .ndpi_whole_level_geometry(
                 req.scene,
@@ -135,65 +111,49 @@ impl TiffPixelReader {
             });
         }
 
-        let tile_origin_x = req
-            .col
-            .checked_mul(i64::from(req.tile_width))
-            .ok_or_else(|| tile_error("NDPI raw JPEG retile tile x offset overflow"))?;
-        let tile_origin_y = req
-            .row
-            .checked_mul(i64::from(req.tile_height))
-            .ok_or_else(|| tile_error("NDPI raw JPEG retile tile y offset overflow"))?;
-        if tile_origin_x < 0
-            || tile_origin_y < 0
-            || tile_origin_x >= level_w as i64
-            || tile_origin_y >= level_h as i64
-        {
-            return Err(tile_error("NDPI raw JPEG retile origin out of bounds"));
+        if req.col.checked_mul(i64::from(req.tile_width)).is_none() {
+            return Err(tile_error("NDPI raw JPEG retile tile x offset overflow"));
         }
-        let content_width = req.tile_width.min((level_w as i64 - tile_origin_x) as u32);
-        let content_height = req.tile_height.min((level_h as i64 - tile_origin_y) as u32);
+        if req.row.checked_mul(i64::from(req.tile_height)).is_none() {
+            return Err(tile_error("NDPI raw JPEG retile tile y offset overflow"));
+        }
+        let region = clipped_display_region(req, (level_w, level_h))
+            .filter(|region| region.origin_px.0 >= 0 && region.origin_px.1 >= 0)
+            .ok_or_else(|| tile_error("NDPI raw JPEG retile origin out of bounds"))?;
+        let (content_width, content_height) = region.size_px;
         if content_width == 0 || content_height == 0 {
             return Err(tile_error("NDPI raw JPEG retile requested empty frame"));
         }
+        // The clipped tile lies inside the level, so its origin and end fit in `u32` too.
+        ndpi_raw_level_dimensions(level_w, level_h)?;
+        let (x, y) = region.origin_px;
+        let (tile_origin_x, tile_origin_y) = (x as u32, y as u32);
 
         let mut segments = Vec::new();
-        let tile_end_x = tile_origin_x as u32 + content_width;
-        let tile_end_y = tile_origin_y as u32 + content_height;
-        let native_col_start = tile_origin_x as u32 / virtual_tile_width;
+        let tile_end_x = tile_origin_x + content_width;
+        let tile_end_y = tile_origin_y + content_height;
+        let native_col_start = tile_origin_x / virtual_tile_width;
         let native_col_end = tile_end_x.saturating_sub(1) / virtual_tile_width;
-        let native_row_start = tile_origin_y as u32 / virtual_tile_height;
+        let native_row_start = tile_origin_y / virtual_tile_height;
         let native_row_end = tile_end_y.saturating_sub(1) / virtual_tile_height;
 
         for native_row in native_row_start..=native_row_end {
             for native_col in native_col_start..=native_col_end {
                 let strip_origin_x = native_col * virtual_tile_width;
-                let crop_start_x = (tile_origin_x as u32).saturating_sub(strip_origin_x);
-                let crop_end_x = tile_end_x.min(strip_origin_x + virtual_tile_width);
+                let crop_start_x = tile_origin_x.saturating_sub(strip_origin_x);
+                let crop_end_x = tile_end_x.min(strip_origin_x.saturating_add(virtual_tile_width));
                 let crop_width = crop_end_x.saturating_sub(strip_origin_x + crop_start_x);
-                if crop_width == 0 {
-                    continue;
-                }
                 let strip_req = TileRequest {
                     col: i64::from(native_col),
                     row: i64::from(native_row),
                     ..tile_req
                 };
-                let raw = self.read_ndpi_raw_jpeg_tile(
-                    &strip_req,
-                    ifd_id,
-                    jpeg_header,
-                    mcu_starts_tag,
-                    tiles_across,
-                    tiles_down,
-                    restart_interval,
-                    strip_offset,
-                    strip_byte_count,
-                )?;
+                let raw = self.read_ndpi_raw_jpeg_tile(&strip_req, source)?;
                 segments.push(NdpiDctRetileSegment {
                     native_row,
                     image: extract_ndpi_retile_window(
                         raw.data(),
-                        (tile_origin_x as u32, tile_origin_y as u32),
+                        (tile_origin_x, tile_origin_y),
                         crop_start_x,
                         crop_width,
                     )?,
@@ -226,29 +186,19 @@ impl TiffPixelReader {
             .build()?)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_ndpi_raw_jpeg_tile(
         &self,
         req: &TileRequest,
-        ifd_id: IfdId,
-        jpeg_header: &[u8],
-        mcu_starts_tag: u16,
-        tiles_across: u32,
-        tiles_down: u32,
-        restart_interval: u16,
-        strip_offset: u64,
-        strip_byte_count: u64,
+        source: NdpiJpegSource<'_>,
     ) -> Result<RawCompressedTile, WsiError> {
-        let (col, row) = validate_tile_coords(req.col, req.row, req.level.get())?;
-        if col >= tiles_across || row >= tiles_down {
-            return Err(WsiError::tile_read(
-                req,
-                format!(
-                    "NDPI raw JPEG tile ({},{}) out of range ({}x{})",
-                    req.col, req.row, tiles_across, tiles_down
-                ),
-            ));
-        }
+        let restart_interval = source.restart_interval;
+        let (col, row) = checked_grid_tile(
+            req,
+            u64::from(source.tiles_across),
+            u64::from(source.tiles_down),
+        )?;
+        // Both are below the grid's `u32` size.
+        let (col, row) = (col as u32, row as u32);
 
         let (level_w, level_h, virtual_tile_width, virtual_tile_height) = self
             .ndpi_whole_level_geometry(
@@ -273,29 +223,18 @@ impl TiffPixelReader {
             });
         }
 
+        let level = ndpi_raw_level_dimensions(level_w, level_h)?;
         let payload = self.ndpi_jpeg_tile_payload(
             req,
-            ifd_id,
-            jpeg_header,
-            mcu_starts_tag,
-            tiles_across,
-            tiles_down,
-            strip_offset,
-            strip_byte_count,
+            source,
             NdpiStripKey {
-                ifd_id,
+                ifd_id: source.ifd_id,
                 col,
                 native_row: row,
                 scale_denom: 1,
             },
-            virtual_tile_width,
-            virtual_tile_height,
-            u32::try_from(level_w).map_err(|_| WsiError::Unsupported {
-                reason: "NDPI raw JPEG passthrough requires level width to fit in u32".into(),
-            })?,
-            u32::try_from(level_h).map_err(|_| WsiError::Unsupported {
-                reason: "NDPI raw JPEG passthrough requires level height to fit in u32".into(),
-            })?,
+            (virtual_tile_width, virtual_tile_height),
+            level,
         )?;
         let mut data = payload.jpeg;
         patch_jpeg_sof0_dimensions(&mut data, virtual_tile_width, virtual_tile_height)?;
@@ -311,7 +250,7 @@ impl TiffPixelReader {
 
         // Color follows the whole header (Adobe APP14, then SOF component
         // ids and sampling), as the NDPI decoder reads it.
-        let photometric = self.tiff_jpeg_raw_photometric(ifd_id, &data, &info)?;
+        let photometric = self.tiff_jpeg_raw_photometric(source.ifd_id, &data, &info)?;
         let builder = RawCompressedTile::builder(Compression::Jpeg)
             .dimensions(info.width, info.height)
             .bits_allocated(info.bits_allocated)
@@ -337,11 +276,8 @@ impl TiffPixelReader {
                 ),
             ));
         };
-        let builder = if (width, height) == (info.width, info.height) {
-            builder
-        } else {
-            builder.tile_region(PixelRect::new(0, 0, width, height))
-        };
-        Ok(builder.build()?)
+        Ok(builder
+            .tile_region_unless_whole(PixelRect::new(0, 0, width, height))
+            .build()?)
     }
 }

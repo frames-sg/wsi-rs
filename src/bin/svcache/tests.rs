@@ -15,44 +15,6 @@ fn raw_jp2k_source() -> tempfile::NamedTempFile {
 }
 
 #[test]
-fn cache_grid_uses_each_supported_layout_geometry() {
-    let regular = wsi_rs::Level::new(
-        (1024, 768),
-        1.0,
-        TileLayout::Regular {
-            tile_width: 128,
-            tile_height: 256,
-            tiles_across: 8,
-            tiles_down: 3,
-        },
-    );
-    assert_eq!(cache_grid(&regular).unwrap(), (128, 256, 8, 3));
-
-    let whole = wsi_rs::Level::new(
-        (513, 257),
-        1.0,
-        TileLayout::WholeLevel {
-            width: 513,
-            height: 257,
-            virtual_tile_width: 512,
-            virtual_tile_height: 512,
-        },
-    );
-    assert_eq!(cache_grid(&whole).unwrap(), (256, 256, 3, 2));
-
-    let irregular = wsi_rs::Level::new(
-        (513, 257),
-        1.0,
-        TileLayout::Irregular {
-            tile_advance: (128.0, 128.0),
-            extra_tiles: (0, 0, 0, 0),
-            tiles: std::collections::HashMap::new(),
-        },
-    );
-    assert_eq!(cache_grid(&irregular).unwrap(), (256, 256, 3, 2));
-}
-
-#[test]
 fn numeric_size_and_pair_parsers_reject_malformed_values() {
     assert_eq!(parse_unsigned::<u32>("level", "42").unwrap(), 42);
     assert!(parse_unsigned::<u32>("level", "-1")

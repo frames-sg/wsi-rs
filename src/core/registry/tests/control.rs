@@ -42,10 +42,6 @@ fn controlled_read_tile_rejects_wrong_batch_cardinality() {
         fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
             self.inner.read_tile_cpu(req)
         }
-
-        fn read_associated(&self, name: &str) -> Result<CpuTile, WsiError> {
-            self.inner.read_associated(name)
-        }
     }
 
     let reader = BadBatchReader {

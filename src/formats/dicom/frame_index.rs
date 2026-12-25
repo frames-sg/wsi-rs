@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::Path;
 
 use crate::core::read_control::check_cancelled_opt;
@@ -12,13 +13,15 @@ mod token_stream;
 pub(super) mod validation;
 
 pub(super) use batch_io::{
-    frame_read_span, group_frame_read_spans, read_encapsulated_fragments,
+    frame_read_span, group_frame_read_spans, read_encapsulated_frame,
     read_encapsulated_frame_group, DicomFrameReadSpan,
 };
 pub(super) use model::DicomEncapsulatedFrames;
 pub(super) use validation::preflight_compressed_frame_with_limit;
 
+/// The fast scan and its token fallback both read `file`. `path` only names it in errors.
 pub(super) fn scan_encapsulated_frames_controlled(
+    file: &mut File,
     path: &Path,
     transfer_syntax_uid: &str,
     number_of_frames: u32,
@@ -26,7 +29,8 @@ pub(super) fn scan_encapsulated_frames_controlled(
 ) -> Result<DicomEncapsulatedFrames, WsiError> {
     check_cancelled_opt(control)?;
     let fast_started = index_diagnostic_timer(control);
-    match raw_little_endian::scan_encapsulated_frames_raw_little_endian_controlled(
+    match raw_little_endian::scan_encapsulated_frames(
+        file,
         path,
         transfer_syntax_uid,
         number_of_frames,
@@ -70,6 +74,7 @@ pub(super) fn scan_encapsulated_frames_controlled(
     check_cancelled_opt(control)?;
     let token_started = index_diagnostic_timer(control);
     let frames = token_stream::scan_encapsulated_frames_tokenized(
+        file,
         path,
         transfer_syntax_uid,
         number_of_frames,
@@ -125,7 +130,6 @@ pub(super) const DICOM_ITEM_TAG_LE: [u8; 4] = [0xFE, 0xFF, 0x00, 0xE0];
 pub(super) const DICOM_SEQUENCE_DELIMITER_TAG_LE: [u8; 4] = [0xFE, 0xFF, 0xDD, 0xE0];
 pub(super) const EXPLICIT_VR_LONG_HEADER_LEN: usize = 12;
 
-/// The tag and little-endian length of an Item or delimiter header.
 fn item_tag_and_length(header: [u8; 8]) -> ([u8; 4], u32) {
     let [t0, t1, t2, t3, l0, l1, l2, l3] = header;
     ([t0, t1, t2, t3], u32::from_le_bytes([l0, l1, l2, l3]))

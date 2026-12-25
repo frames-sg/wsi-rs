@@ -1,8 +1,11 @@
-use super::preflight::{preflight_czi_file_with_limits, preflight_czi_subblock_with_limits};
+use super::preflight::{
+    preflight_czi_reader_with_limits, preflight_czi_subblock_reader_with_limits, with_slide_path,
+};
 use super::raster::{bitmap_to_sample_buffer, blit_tile};
 use super::subblock::bitmap_from_raw_subblock;
 use super::*;
 use crate::core::execution_telemetry::{record, Event};
+use std::io::Cursor;
 
 const ASSOCIATED_JPEG_PROBE_BYTES: u64 = 256 << 10;
 
@@ -28,17 +31,18 @@ fn check_attachment_size(
 }
 
 pub(super) fn decode_associated_attachment(
+    path: &Path,
     czi: &mut CziContainer,
     attachment: &AttachmentInfo,
     limits: crate::SlideLimits,
 ) -> Result<Option<(AssociatedImage, CpuTile)>, WsiError> {
     check_attachment_size(attachment, limits)?;
-    let blob: AttachmentBlob = czi
+    let data = czi
         .read_attachment(attachment.index)
         .map_err(|source| WsiError::DisplayConversion(source.to_string()))?;
 
     if attachment.content_file_type.eq_ignore_ascii_case("JPG") {
-        let buffer = crate::decode::jpeg::decode_standalone_jpeg(&blob.data)?;
+        let buffer = crate::decode::jpeg::decode_standalone_jpeg(&data)?;
         return Ok(Some((
             AssociatedImage {
                 dimensions: (buffer.width, buffer.height),
@@ -51,7 +55,7 @@ pub(super) fn decode_associated_attachment(
     }
 
     if attachment.content_file_type.eq_ignore_ascii_case("CZI") {
-        return read_embedded_czi_blob(&blob.data, limits, true).map(|(metadata, tile)| {
+        return read_embedded_czi_blob(path, &data, limits, true).map(|(metadata, tile)| {
             Some((
                 metadata,
                 tile.expect("composed embedded CZI returns pixels"),
@@ -64,57 +68,62 @@ pub(super) fn decode_associated_attachment(
 
 /// The single codec of an embedded-CZI attachment's subblocks, when uniform.
 pub(super) fn embedded_czi_compression(
+    path: &Path,
     czi: &mut CziContainer,
     attachment: &AttachmentInfo,
     limits: crate::SlideLimits,
 ) -> Option<Compression> {
     check_attachment_size(attachment, limits).ok()?;
-    let blob = czi.read_attachment(attachment.index).ok()?;
-    with_temporary_czi_blob(&blob.data, |temp_path| {
-        preflight_czi_file_with_limits(temp_path, limits)?;
-        let embedded = CziContainer::open(temp_path)
-            .map_err(|source| WsiError::DisplayConversion(source.to_string()))?;
-        let mut codecs = embedded.subblocks().iter().map(|info| info.compression);
-        let first = codecs.next();
-        Ok(first
-            .filter(|first| codecs.all(|codec| codec == *first))
-            .map(CziCompressionMode::compression))
-    })
-    .ok()
-    .flatten()
+    let data = czi.read_attachment(attachment.index).ok()?;
+    let embedded = open_embedded_czi(path, &data, limits).ok()?;
+    let mut codecs = embedded.subblocks().iter().map(|info| info.compression);
+    let first = codecs.next()?;
+    codecs
+        .all(|codec| codec == first)
+        .then(|| first.compression())
+}
+
+/// Preflights and parses an embedded CZI in memory. `path` is the enclosing slide.
+fn open_embedded_czi<'a>(
+    path: &Path,
+    data: &'a [u8],
+    limits: crate::SlideLimits,
+) -> Result<CziContainer<Cursor<&'a [u8]>>, WsiError> {
+    let mut reader = Cursor::new(data);
+    let len = data.len() as u64;
+    preflight_czi_reader_with_limits(&mut reader, len, limits)
+        .map_err(|error| with_slide_path(path, error))?;
+    CziContainer::from_reader(reader, len)
 }
 
 fn read_embedded_czi_blob(
+    path: &Path,
     data: &[u8],
     limits: crate::SlideLimits,
     compose: bool,
 ) -> Result<(AssociatedImage, Option<CpuTile>), WsiError> {
-    with_temporary_czi_blob(data, |temp_path| {
-        preflight_czi_file_with_limits(temp_path, limits)?;
-        let mut embedded = CziContainer::open(temp_path)
-            .map_err(|source| WsiError::DisplayConversion(source.to_string()))?;
-        ensure_supported_embedded_czi(embedded.subblocks().iter().map(|info| info.compression))?;
-        let plane_rect = embedded
-            .statistics()
-            .bounding_box_layer0
-            .or(embedded.statistics().bounding_box)
-            .ok_or_else(|| {
-                WsiError::DisplayConversion("embedded CZI has no plane bounding box".into())
-            })?;
-        let max_bytes_per_pixel = embedded
-            .subblocks()
-            .iter()
-            .filter(|info| info.is_layer0())
-            .map(|info| info.pixel_type.bytes_per_pixel())
-            .max()
-            .unwrap_or(1);
-        ensure_embedded_czi_plane_budget_with_limit(
-            (plane_rect.w, plane_rect.h),
-            max_bytes_per_pixel,
-            limits.decoded_output_bytes(),
-        )?;
-        read_embedded_czi_plane(&mut embedded, plane_rect, temp_path, limits, compose)
-    })
+    let mut embedded = open_embedded_czi(path, data, limits)?;
+    ensure_supported_embedded_czi(embedded.subblocks().iter().map(|info| info.compression))?;
+    let plane_rect = embedded
+        .statistics()
+        .bounding_box_layer0
+        .or(embedded.statistics().bounding_box)
+        .ok_or_else(|| {
+            WsiError::DisplayConversion("embedded CZI has no plane bounding box".into())
+        })?;
+    let max_bytes_per_pixel = embedded
+        .subblocks()
+        .iter()
+        .filter(|info| info.is_layer0())
+        .map(|info| info.pixel_type.bytes_per_pixel())
+        .max()
+        .unwrap_or(1);
+    ensure_embedded_czi_plane_budget_with_limit(
+        (plane_rect.w, plane_rect.h),
+        max_bytes_per_pixel,
+        limits.decoded_output_bytes(),
+    )?;
+    read_embedded_czi_plane(&mut embedded, plane_rect, path, data, limits, compose)
 }
 
 fn ensure_supported_embedded_czi(
@@ -131,10 +140,12 @@ fn ensure_supported_embedded_czi(
     Ok(())
 }
 
+/// `data` is the blob `embedded` reads, for the preflight of each selected subblock.
 fn read_embedded_czi_plane(
-    embedded: &mut CziContainer,
+    embedded: &mut CziContainer<Cursor<&[u8]>>,
     plane_rect: IntRect,
     path: &Path,
+    data: &[u8],
     limits: crate::SlideLimits,
     compose: bool,
 ) -> Result<(AssociatedImage, Option<CpuTile>), WsiError> {
@@ -181,18 +192,19 @@ fn read_embedded_czi_plane(
             Event::ZeissEmbeddedComposedPixels,
             width as usize * height as usize,
         );
-        Some(
-            Bitmap::zeros(pixel_type, width, height)
-                .map_err(|source| WsiError::DisplayConversion(source.to_string()))?,
-        )
+        Some(Bitmap::zeros(pixel_type, width, height)?)
     } else {
         None
     };
     for info in matching {
-        preflight_czi_subblock_with_limits(path, info.file_position, limits)?;
-        let raw = embedded
-            .read_subblock(info.index)
-            .map_err(|source| WsiError::DisplayConversion(source.to_string()))?;
+        preflight_czi_subblock_reader_with_limits(
+            &mut Cursor::new(data),
+            data.len() as u64,
+            info.file_position,
+            limits,
+        )
+        .map_err(|error| with_slide_path(path, error))?;
+        let raw = embedded.read_subblock(info.index)?;
         let tile = bitmap_from_raw_subblock(&raw, limits)?;
         if let Some(bitmap) = bitmap.as_mut() {
             blit_tile(
@@ -203,9 +215,7 @@ fn read_embedded_czi_plane(
             )?;
         }
     }
-    // Probing still validates and decodes every selected source subblock, so
-    // malformed attachments keep their open-time errors. Only canvas assembly
-    // and output sample conversion are omitted when the caller needs metadata.
+    // Probing decodes every selected subblock so malformed attachments fail at open.
     let sample_type = match pixel_type {
         CziPixelType::Bgr24 | CziPixelType::Bgra32 => SampleType::Uint8,
         CziPixelType::Bgr48 => SampleType::Uint16,
@@ -274,14 +284,15 @@ pub(super) fn probe_associated_attachment(
     }
 
     if attachment.content_file_type.eq_ignore_ascii_case("CZI") {
-        let blob = czi
+        let data = czi
             .read_attachment(attachment.index)
             .map_err(|source| WsiError::DisplayConversion(source.to_string()))?;
-        return read_embedded_czi_blob(&blob.data, limits, false)
+        return read_embedded_czi_blob(path, &data, limits, false)
             .map(|(metadata, _)| Some(metadata));
     }
 
-    Ok(decode_associated_attachment(czi, attachment, limits)?.map(|(metadata, _buffer)| metadata))
+    Ok(decode_associated_attachment(path, czi, attachment, limits)?
+        .map(|(metadata, _buffer)| metadata))
 }
 
 fn read_attachment_prefix(
@@ -304,71 +315,6 @@ fn read_attachment_prefix(
     file.read_exact(&mut buffer)
         .map_err(|source| WsiError::io_with_path(path, source))?;
     Ok(buffer)
-}
-
-fn with_temporary_czi_blob<T>(
-    data: &[u8],
-    operation: impl FnOnce(&Path) -> Result<T, WsiError>,
-) -> Result<T, WsiError> {
-    with_temporary_czi_blob_in(&std::env::temp_dir(), data, operation)
-}
-
-fn with_temporary_czi_blob_in<T>(
-    directory: &Path,
-    data: &[u8],
-    operation: impl FnOnce(&Path) -> Result<T, WsiError>,
-) -> Result<T, WsiError> {
-    let mut temporary = tempfile::Builder::new()
-        .prefix("wsi-rs-zeiss-")
-        .suffix(".czi")
-        .tempfile_in(directory)
-        .map_err(WsiError::Io)?;
-    let path = temporary.path().to_path_buf();
-    temporary
-        .as_file_mut()
-        .write_all(data)
-        .and_then(|()| temporary.as_file_mut().flush())
-        .map_err(|source| WsiError::io_with_path(&path, source))?;
-    operation(temporary.path())
-}
-
-pub(super) fn guid_bytes(value: &str) -> Result<[u8; 16], WsiError> {
-    let parts: Vec<_> = value.split('-').collect();
-    if parts.len() != 5
-        || parts[0].len() != 8
-        || parts[1].len() != 4
-        || parts[2].len() != 4
-        || parts[3].len() != 4
-        || parts[4].len() != 12
-    {
-        return Err(WsiError::DisplayConversion(format!(
-            "unexpected Zeiss GUID format: {value}"
-        )));
-    }
-
-    fn parse_hex_pair(value: &str, start: usize) -> Result<u8, WsiError> {
-        u8::from_str_radix(&value[start..start + 2], 16)
-            .map_err(|_| WsiError::DisplayConversion(format!("invalid GUID hex: {value}")))
-    }
-
-    let mut bytes = [0u8; 16];
-
-    // CZI stores GUIDs with the first three fields little-endian in-file, and
-    // Compatibility hashing uses those raw bytes directly.
-    for (idx, start) in [6, 4, 2, 0].into_iter().enumerate() {
-        bytes[idx] = parse_hex_pair(parts[0], start)?;
-    }
-    for (idx, start) in [2, 0].into_iter().enumerate() {
-        bytes[4 + idx] = parse_hex_pair(parts[1], start)?;
-        bytes[6 + idx] = parse_hex_pair(parts[2], start)?;
-    }
-    for (idx, start) in [0, 2].into_iter().enumerate() {
-        bytes[8 + idx] = parse_hex_pair(parts[3], start)?;
-    }
-    for idx in 0..6 {
-        bytes[10 + idx] = parse_hex_pair(parts[4], idx * 2)?;
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

@@ -14,12 +14,9 @@ impl NdpiMcuStartsCache {
         self.entries.capacity_bytes()
     }
 
-    pub(in super::super) fn first_value(&mut self) -> Option<Arc<Vec<u64>>> {
+    pub(in super::super) fn first_base(&mut self) -> Option<u64> {
         let key = *self.entries.lru_key()?;
-        match self.get(&key)? {
-            NdpiMcuStartsEntry::Relative => None,
-            NdpiMcuStartsEntry::Normalized(starts) => Some(starts),
-        }
+        self.get(&key)
     }
 }
 

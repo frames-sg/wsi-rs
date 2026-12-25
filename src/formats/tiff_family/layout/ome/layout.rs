@@ -12,13 +12,12 @@ use crate::properties::Properties;
 
 use super::super::common::{averaged_downsample, regular_tiff_level, unique_associated_name};
 use super::super::ifd::{
-    compression_or_none, jpeg_tables, lenient_stripped_source, saturating_dimensions, tiled_source,
+    associated_source, compression_or_none, saturating_dimensions, tiled_source,
 };
 use super::super::{compute_tiff_dataset_identity, DatasetLayout, TileSource, TileSourceKey};
-use super::metadata::{parse_ome_xml, OmeDocument, OmeImage, OmePixels, PhysicalSize, PlaneShape};
+use super::metadata::{parse_ome_xml, OmeDocument, OmeImage, OmePixels, PlaneShape};
 use super::VENDOR;
 
-/// An OME image whose planes are resolved to top-level IFDs.
 struct MappedImage<'a> {
     index: usize,
     image: &'a OmeImage,
@@ -29,17 +28,16 @@ struct MappedImage<'a> {
     planes: Vec<IfdId>,
 }
 
-/// Top-level IFD bookkeeping shared by every image in the document.
 struct IfdUsage {
-    /// First IFD after the previous image's planes, for images without TiffData.
+    /// One past the highest IFD used so far, where images without TiffData start.
     next: usize,
-    /// Whether some plane already uses each top-level IFD.
+    /// Indexed by top-level IFD index.
     used: Vec<bool>,
 }
 
 struct BuiltSeries {
     series: Series,
-    /// Level IFDs of plane 0, full resolution first.
+    /// Full resolution first.
     plane0_levels: Vec<IfdId>,
     /// Every IFD referenced by the series' tile sources.
     ifds: Vec<IfdId>,
@@ -113,7 +111,12 @@ pub(super) fn interpret(container: &TiffContainer) -> Result<DatasetLayout, Tiff
                 u16::try_from(image.samples_per_pixel).unwrap_or(u16::MAX),
             ),
         );
-        associated_sources.insert(name, associated_source(container, ifd_id));
+        let compression = compression_or_none(container, ifd_id);
+        let tiled = tiled_geometry(container, ifd_id).is_some();
+        associated_sources.insert(
+            name,
+            associated_source(container, ifd_id, compression, tiled),
+        );
     }
 
     let mut properties = ome_properties(&document, description, &main);
@@ -169,8 +172,6 @@ fn map_image<'a>(
         }
     };
 
-    // Channel elements usually declare SamplesPerPixel; otherwise trust the
-    // first plane's IFD.
     let samples_per_pixel = match pixels.channels.first().and_then(|ch| ch.samples_per_pixel) {
         Some(samples) => samples,
         None => {
@@ -202,7 +203,7 @@ fn map_image<'a>(
     };
     let plane_indices = map_planes(&context, pixels, shape, top_ifds.len(), ifd_usage.next)?;
     for &ifd_index in &plane_indices {
-        // Planes never share an IFD; refusing reuse also bounds the image count.
+        // Rejecting IFD reuse also bounds the image count.
         if std::mem::replace(&mut ifd_usage.used[ifd_index], true) {
             return Err(TiffParseError::Structure(format!(
                 "{context} maps a plane to IFD {ifd_index}, which already holds another plane"
@@ -221,10 +222,9 @@ fn map_image<'a>(
             .get_u32(ifd_id, tags::SAMPLES_PER_PIXEL)
             .unwrap_or(1);
         let stored_bits = container
-            .get_u64_array(ifd_id, tags::BITS_PER_SAMPLE)
+            .get_uniform_u64(ifd_id, tags::BITS_PER_SAMPLE)
             .ok()
-            .filter(|values| values.iter().all(|&value| Some(&value) == values.first()))
-            .and_then(|values| values.first().copied());
+            .flatten();
         if stored_samples != samples_per_pixel || stored_bits != Some(bits) {
             return Err(TiffParseError::Structure(format!(
                 "{context} plane {plane} stores {stored_samples} samples of {} bits, \
@@ -262,7 +262,6 @@ fn map_planes(
     let mut planes = vec![None; plane_count as usize];
 
     if pixels.tiff_data.is_empty() {
-        // Without TiffData, planes follow the previous image's IFDs in order.
         for (plane, slot) in planes.iter_mut().enumerate() {
             *slot = Some(next_ifd + plane);
         }
@@ -494,18 +493,10 @@ fn ome_properties(
     properties.insert("openslide.comment", description);
     if let Some(first) = main.first() {
         let pixels = &first.image.pixels;
-        if let Some(mpp) = pixels
-            .physical_size_x
-            .as_ref()
-            .and_then(PhysicalSize::microns)
-        {
+        if let Some(mpp) = pixels.physical_size_x {
             properties.insert("openslide.mpp-x", mpp.to_string());
         }
-        if let Some(mpp) = pixels
-            .physical_size_y
-            .as_ref()
-            .and_then(PhysicalSize::microns)
-        {
+        if let Some(mpp) = pixels.physical_size_y {
             properties.insert("openslide.mpp-y", mpp.to_string());
         }
         if let Some(power) = document.objective_power(first.image) {
@@ -554,14 +545,4 @@ fn tiled_geometry(container: &TiffContainer, ifd_id: IfdId) -> Option<(u64, u64,
         container.get_u32(ifd_id, tags::TILE_WIDTH).ok()?,
         container.get_u32(ifd_id, tags::TILE_LENGTH).ok()?,
     ))
-}
-
-fn associated_source(container: &TiffContainer, ifd_id: IfdId) -> TileSource {
-    let compression = compression_or_none(container, ifd_id);
-    if tiled_geometry(container, ifd_id).is_some() {
-        tiled_source(container, ifd_id, compression)
-    } else {
-        let tables = jpeg_tables(container, ifd_id);
-        lenient_stripped_source(container, ifd_id, compression, tables)
-    }
 }

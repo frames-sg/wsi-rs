@@ -67,8 +67,7 @@ impl Properties {
     }
 }
 
-/// Parses `RRGGBB`, six hex digits with no prefix, as a color. Any other
-/// text, including text that is not ASCII, is `None`.
+/// Parses six ASCII bytes as three hexadecimal pairs without a prefix.
 pub(crate) fn parse_rgb_hex(hex: &str) -> Option<[u8; 3]> {
     if hex.len() != 6 {
         return None;

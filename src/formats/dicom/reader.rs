@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use j2k_core::BackendRequest;
-
 use crate::core::registry::SlideReader;
 use crate::core::types::{
     CpuTile, Dataset, LevelIdx, RawCompressedTile, SceneId, Series, SeriesId, SourceEncoding,
@@ -30,7 +28,6 @@ pub(super) fn dicom_level_for_request<'a>(
     Ok(level)
 }
 
-/// The DICOM level that `scene`, `series` and `level` name, with its series.
 fn dicom_level_at(
     slide: &DicomSlide,
     scene: SceneId,
@@ -59,12 +56,12 @@ impl SlideReader for DicomReader {
             .levels
             .iter()
             .flat_map(|level| level.parts.iter())
-            .map(|image| image.frame_store.path.clone())
+            .map(|image| image.frame_store.path.to_path_buf())
             .chain(
                 self.slide
                     .associated
                     .values()
-                    .map(|image| image.frame_store.path.clone()),
+                    .map(|image| image.frame_store.path.to_path_buf()),
             )
             .collect::<Vec<_>>();
         paths.sort();
@@ -96,7 +93,7 @@ impl SlideReader for DicomReader {
     }
 
     fn read_tiles_cpu(&self, reqs: &[TileRequest]) -> Result<Vec<CpuTile>, WsiError> {
-        self.read_tiles_cpu_with_backend_controlled(reqs, BackendRequest::Cpu, None)
+        self.read_tile_batch(reqs, None)
     }
 
     fn read_tiles_cpu_controlled(
@@ -104,14 +101,13 @@ impl SlideReader for DicomReader {
         reqs: &[TileRequest],
         control: &crate::ReadControl,
     ) -> Result<Vec<CpuTile>, WsiError> {
-        let result =
-            self.read_tiles_cpu_with_backend_controlled(reqs, BackendRequest::Cpu, Some(control));
+        let result = self.read_tile_batch(reqs, Some(control));
         control.check_cancelled()?;
         result
     }
 
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
-        self.read_tile_with_backend(req, BackendRequest::Cpu)
+        dicom_level_for_request(&self.slide, req)?.read_tile(req)
     }
 
     #[cfg(feature = "metal")]
@@ -133,12 +129,9 @@ impl SlideReader for DicomReader {
     }
 
     fn read_raw_compressed_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
-        let image = dicom_level_for_request(&self.slide, req)?;
-        image.read_raw_compressed_tile(req.col, req.row, req.level.get())
+        dicom_level_for_request(&self.slide, req)?.read_raw_compressed_tile(req)
     }
 
-    /// The frame's fragments or native byte range in the instance file that
-    /// holds it; tiles a sparse grid leaves out are absent.
     fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
         dicom_level_for_request(&self.slide, req)?.tile_location(req)
     }
@@ -164,8 +157,7 @@ impl SlideReader for DicomReader {
         }
     }
 
-    /// One encoding for the level when every part shares its codec and
-    /// lossiness; the sizes are summed over the parts.
+    /// `None` when parts differ in codec or lossiness. Sizes sum over parts.
     fn level_encoding(
         &self,
         scene: SceneId,
@@ -199,7 +191,6 @@ impl SlideReader for DicomReader {
     }
 }
 
-/// Sum of two sizes, unknown when either is unknown or the sum overflows.
 fn add_sizes(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     a?.checked_add(b?)
 }

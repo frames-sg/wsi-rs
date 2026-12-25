@@ -10,7 +10,6 @@ fn repo_file(relative: &str) -> String {
     .unwrap_or_else(|error| panic!("read {relative}: {error}"))
 }
 
-/// Every `nightly-YYYY-MM-DD` toolchain named in `text`.
 fn dated_nightlies(text: &str) -> Vec<&str> {
     text.match_indices("nightly-")
         .filter_map(|(start, _)| text.get(start..start + "nightly-YYYY-MM-DD".len()))
@@ -131,10 +130,7 @@ fn semver_check_uses_checksum_pinned_published_baseline() {
 
 #[test]
 fn semver_check_covers_default_and_device_profiles_using_versioned_compatibility() {
-    let script = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/check-semver.sh"),
-    )
-    .expect("read semver script");
+    let script = repo_file("scripts/check-semver.sh");
     assert!(script.contains("profiles=(default cuda)"));
     assert!(script.contains("profiles+=(metal)"));
     assert!(script.contains("if [[ \"$(uname -s)\" == \"Darwin\" ]]"));
@@ -145,8 +141,7 @@ fn semver_check_covers_default_and_device_profiles_using_versioned_compatibility
 
 #[test]
 fn dependency_policy_allows_path_only_dev_crates_without_allowing_registry_wildcards() {
-    let config = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../deny.toml"))
-        .expect("read cargo-deny config");
+    let config = repo_file("deny.toml");
     assert!(config.contains("wildcards = \"deny\""));
     assert!(config.contains("allow-wildcard-paths = true"));
 }
@@ -205,9 +200,7 @@ fn public_api_snapshot_update_reports_directory_and_write_failures() {
 
 #[test]
 fn fuzz_gate_covers_every_declared_fuzz_binary() {
-    let manifest =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../fuzz/Cargo.toml"))
-            .expect("read fuzz manifest");
+    let manifest = repo_file("fuzz/Cargo.toml");
 
     for target in FUZZ_TARGETS {
         assert!(
@@ -217,7 +210,6 @@ fn fuzz_gate_covers_every_declared_fuzz_binary() {
     }
     assert_eq!(manifest.matches("[[bin]]").count(), FUZZ_TARGETS.len());
 
-    // CI runs the same target list through xtask instead of naming targets.
     let workflow = repo_file(".github/workflows/ci.yml");
     assert!(workflow.contains("run: cargo xtask release-fuzz --seconds 15 --timeout 5\n"));
     for target in FUZZ_TARGETS {
@@ -308,8 +300,7 @@ fn fuzz_campaigns_pass_the_budget_to_libfuzzer() {
     );
 }
 
-/// Every `#[ignore]` test of the wsi-rs crate, with the cargo target arguments
-/// that select its test binary.
+/// Pairs each ignored test's cargo target arguments with its name.
 fn ignored_tests() -> Vec<(Vec<String>, String)> {
     fn rust_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
         for entry in fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
@@ -364,8 +355,6 @@ fn ignored_tests() -> Vec<(Vec<String>, String)> {
     tests
 }
 
-/// Every ignored-test run of `parity-corpus-test`, `conformance-test` and
-/// `perf-experiment`.
 fn lane_runs() -> Vec<IgnoredRun> {
     let experiments = PERF_EXPERIMENTS.iter().flat_map(|experiments| {
         experiments.names.iter().map(|name| IgnoredRun {
@@ -418,6 +407,25 @@ fn every_lane_run_selects_an_ignored_test() {
                 .iter()
                 .any(|(target, name)| run_covers(&run, target, name)),
             "{run:?} selects no ignored test"
+        );
+    }
+}
+
+#[test]
+fn corpus_run_aliases_match_the_public_manifest() {
+    let manifest =
+        corpus::parse_manifest(&repo_file("tests/fixtures/parity_corpus.public.toml")).unwrap();
+    let dicom = manifest
+        .slides
+        .iter()
+        .filter(|slide| slide.format == "dicom")
+        .map(|slide| slide.alias.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(dicom, DICOM_ALIASES);
+    for alias in CORPUS_RUNS.iter().flat_map(|run| run.aliases) {
+        assert!(
+            manifest.slides.iter().any(|slide| slide.alias == *alias),
+            "`{alias}` is not in the public manifest"
         );
     }
 }

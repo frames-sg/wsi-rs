@@ -23,8 +23,7 @@ pub(super) fn tracked_text_files(root: &Path) -> Vec<PathBuf> {
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .map(|path| root.join(String::from_utf8_lossy(path).as_ref()))
-        // `git ls-files` reports index entries that are deleted in a dirty
-        // release-candidate tree. Those paths are not part of the candidate.
+        // `git ls-files` also lists files deleted from the working tree.
         .filter(|path| path.is_file())
         .filter(|path| is_text_file(path))
         .collect()

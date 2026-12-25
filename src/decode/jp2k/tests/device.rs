@@ -14,7 +14,6 @@ fn device_windows_count_four_bytes_per_pixel_and_at_most_sixteen_images() {
     assert_eq!((0..8).take_while(|_| window.admit(512, 512)).count(), 4);
     let mut window = DeviceWindow::new(DEVICE_WINDOW_TARGET_BYTES);
     assert_eq!((0..32).take_while(|_| window.admit(1, 1)).count(), 16);
-    // An oversized first image still executes, alone.
     let mut window = DeviceWindow::new(DEVICE_WINDOW_TARGET_BYTES);
     assert!(window.admit(4096, 4096));
     assert!(!window.admit(1, 1));
@@ -74,37 +73,6 @@ fn strict_metal_single_decode_crops_then_converts_ycbcr() {
         tile.download_cpu().expect("Metal readback").as_u8(),
         expected.as_u8()
     );
-}
-
-#[cfg(feature = "metal")]
-#[test]
-fn strict_metal_batch_preserves_order_cardinality_and_logical_geometry() {
-    let Some(sessions) = metal_sessions() else {
-        return;
-    };
-    let full = rgb_job(J2kBackendRequest::Metal);
-    let mut cropped = rgb_job(J2kBackendRequest::Metal);
-    cropped.expected_width -= 1;
-    cropped.expected_height -= 2;
-    let expected = [
-        (cropped.expected_width, cropped.expected_height),
-        (full.expected_width, full.expected_height),
-    ];
-    let decoded = decode_batch_jp2k_metal(&[cropped, full], &sessions);
-
-    assert_eq!(decoded.len(), expected.len());
-    for (decoded, dimensions) in decoded.into_iter().zip(expected) {
-        let tile = decoded.expect("strict Metal batch tile");
-        assert_eq!((tile.width, tile.height), dimensions);
-        assert_eq!(
-            tile.download_cpu()
-                .expect("cropped readback")
-                .as_u8()
-                .expect("RGB8 data")
-                .len(),
-            dimensions.0 as usize * dimensions.1 as usize * 3
-        );
-    }
 }
 
 #[cfg(feature = "metal")]
@@ -326,26 +294,28 @@ fn strict_cuda_batch_preserves_order_crops_errors_and_pixels() {
     }
 }
 
-#[cfg(feature = "metal")]
+#[cfg(feature = "cuda")]
 #[test]
-fn native_metal_batch_keeps_success_slots_around_a_malformed_input() {
-    let Some(sessions) = metal_sessions() else {
-        return;
+fn cuda_batch_rejects_ycbcr_slots_without_decoding_them() {
+    use crate::core::execution_telemetry::{test_count, Event};
+    let sessions = crate::output::cuda::CudaBackendSessions::new();
+    let rgb = rgb_job(J2kBackendRequest::Cuda);
+    let mut ycbcr = rgb.clone();
+    ycbcr.rgb_color_space = false;
+    let mut malformed = ycbcr.clone();
+    malformed.data = Cow::Borrowed(b"invalid");
+    let before = test_count(Event::CudaDecodeJobs);
+    let results = decode_batch_jp2k_cuda(&[ycbcr.clone(), malformed, rgb, ycbcr], &sessions);
+    assert_eq!(test_count(Event::CudaDecodeJobs) - before, 1);
+    // The RGB slot depends on whether this host has a CUDA runtime.
+    let [Err(first), Err(malformed), _, Err(last)] = results.as_slice() else {
+        panic!("YCbCr and malformed slots must fail: {results:?}");
     };
-    let a = rgb_job(J2kBackendRequest::Metal);
-    let mut b = a.clone();
-    b.expected_width -= 1;
-    let mut bad = a.clone();
-    bad.data = Cow::Borrowed(b"invalid");
-    let results = decode_batch_jp2k_metal(&[b.clone(), bad, a.clone(), b], &sessions);
-    assert_eq!(results.len(), 4);
-    assert!(results[1].is_err());
-    assert_eq!(results[0].as_ref().unwrap().width, a.expected_width - 1);
-    assert_eq!(results[2].as_ref().unwrap().width, a.expected_width);
-    assert_eq!(
-        results[0].as_ref().unwrap().download_cpu().unwrap().as_u8(),
-        results[3].as_ref().unwrap().download_cpu().unwrap().as_u8()
-    );
+    for error in [first, last] {
+        assert!(matches!(error, WsiError::Unsupported { .. }), "{error}");
+        assert!(error.to_string().contains("YCbCr"), "{error}");
+    }
+    assert!(matches!(malformed, WsiError::Jp2k(_)), "{malformed}");
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]

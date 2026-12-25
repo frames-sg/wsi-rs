@@ -1,5 +1,4 @@
-//! OME-XML parsing: the subset of the OME data model needed to map image
-//! planes onto IFDs and to report channel and calibration metadata.
+//! OME-XML subset used for plane mapping, channels and calibration.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -11,7 +10,7 @@ use crate::formats::tiff_family::error::TiffParseError;
 pub(super) struct OmeDocument {
     pub(super) uuid: Option<String>,
     pub(super) creator: Option<String>,
-    /// `BinaryOnly`: the metadata lives in an external companion file.
+    /// The metadata lives in an external companion file.
     pub(super) binary_only: bool,
     pub(super) images: Vec<OmeImage>,
     /// `(ID, NominalMagnification)` for each Instrument objective.
@@ -22,7 +21,6 @@ pub(super) struct OmeImage {
     pub(super) name: Option<String>,
     objective_id: Option<String>,
     pub(super) pixels: OmePixels,
-    /// Raw attributes of `Image`, `Pixels` and each `Channel`, for properties.
     pub(super) image_attributes: BTreeMap<String, String>,
     pub(super) pixels_attributes: BTreeMap<String, String>,
     pub(super) channel_attributes: Vec<BTreeMap<String, String>>,
@@ -36,8 +34,9 @@ pub(super) struct OmePixels {
     pub(super) size_z: u32,
     pub(super) size_c: u32,
     pub(super) size_t: u32,
-    pub(super) physical_size_x: Option<PhysicalSize>,
-    pub(super) physical_size_y: Option<PhysicalSize>,
+    /// In microns, like `physical_size_y`.
+    pub(super) physical_size_x: Option<f64>,
+    pub(super) physical_size_y: Option<f64>,
     pub(super) channels: Vec<OmeChannel>,
     pub(super) tiff_data: Vec<OmeTiffData>,
 }
@@ -58,7 +57,6 @@ pub(super) struct OmeTiffData {
 }
 
 impl OmeTiffData {
-    /// Whether this element's planes are stored in a different file.
     pub(super) fn is_external(&self, root_uuid: Option<&str>, own_file_name: Option<&str>) -> bool {
         if let (Some(uuid), Some(root_uuid)) = (self.uuid.as_deref(), root_uuid) {
             return uuid != root_uuid;
@@ -68,19 +66,6 @@ impl OmeTiffData {
             (Some(_), None) => true,
             (None, _) => false,
         }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct PhysicalSize {
-    pub(super) value: f64,
-    pub(super) unit: String,
-}
-
-impl PhysicalSize {
-    pub(super) fn microns(&self) -> Option<f64> {
-        let microns = self.value * length_unit_in_microns(&self.unit)?;
-        (microns.is_finite() && microns > 0.0).then_some(microns)
     }
 }
 
@@ -112,8 +97,7 @@ impl DimensionOrder {
     }
 }
 
-/// Plane extents of one image after interleaved RGB samples are folded out
-/// of C, so `c` counts stored planes rather than samples.
+/// Plane extents, where `c` counts stored planes rather than interleaved samples.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PlaneShape {
     pub(super) z: u32,
@@ -135,7 +119,6 @@ impl PlaneShape {
         })
     }
 
-    /// Linear plane index of `(z, c, t)`, or `None` when it lies outside the image.
     pub(super) fn index(self, z: u32, c: u32, t: u32) -> Option<u64> {
         if z >= self.z || c >= self.c || t >= self.t {
             return None;
@@ -174,8 +157,7 @@ impl PlaneShape {
 }
 
 impl OmeDocument {
-    /// `NominalMagnification` of the objective used for `image`: the one its
-    /// `ObjectiveSettings` references, or the only objective in the file.
+    /// Without an `ObjectiveSettings` reference, uses the file's only objective.
     pub(super) fn objective_power(&self, image: &OmeImage) -> Option<&str> {
         match image.objective_id.as_deref() {
             Some(id) => self
@@ -271,8 +253,8 @@ fn parse_image(index: usize, image: &XmlNode) -> Result<OmeImage, TiffParseError
             size_z,
             size_c,
             size_t,
-            physical_size_x: physical_size(pixels, "PhysicalSizeX", &context)?,
-            physical_size_y: physical_size(pixels, "PhysicalSizeY", &context)?,
+            physical_size_x: length_in_microns(pixels, "PhysicalSizeX", "µm", &context)?,
+            physical_size_y: length_in_microns(pixels, "PhysicalSizeY", "µm", &context)?,
             channels,
             tiff_data,
         },
@@ -326,20 +308,20 @@ fn parse_tiff_data(tiff_data: &XmlNode, context: &str) -> Result<OmeTiffData, Ti
     })
 }
 
-fn physical_size(
-    pixels: &XmlNode,
+/// Unknown units and lengths that are not finite and positive read as absent.
+fn length_in_microns(
+    node: &XmlNode,
     name: &str,
+    default_unit: &str,
     context: &str,
-) -> Result<Option<PhysicalSize>, TiffParseError> {
-    Ok(
-        optional_attr::<f64>(pixels, name, context)?.map(|value| PhysicalSize {
-            value,
-            unit: pixels
-                .attr(&format!("{name}Unit"))
-                .unwrap_or("µm")
-                .to_owned(),
-        }),
-    )
+) -> Result<Option<f64>, TiffParseError> {
+    let Some(value) = optional_attr::<f64>(node, name, context)? else {
+        return Ok(None);
+    };
+    let unit = node.attr(&format!("{name}Unit")).unwrap_or(default_unit);
+    Ok(length_unit_in_microns(unit)
+        .map(|scale| value * scale)
+        .filter(|microns| microns.is_finite() && *microns > 0.0))
 }
 
 fn wavelength_nm(
@@ -347,13 +329,9 @@ fn wavelength_nm(
     name: &str,
     context: &str,
 ) -> Result<Option<f64>, TiffParseError> {
-    let Some(value) = optional_attr::<f64>(channel, name, context)? else {
-        return Ok(None);
-    };
-    let unit = channel.attr(&format!("{name}Unit")).unwrap_or("nm");
-    Ok(length_unit_in_microns(unit)
-        .map(|microns| value * microns * 1_000.0)
-        .filter(|nm| nm.is_finite() && *nm > 0.0))
+    Ok(length_in_microns(channel, name, "nm", context)?
+        .map(|microns| microns * 1_000.0)
+        .filter(|nm| nm.is_finite()))
 }
 
 /// Microns per unit for the OME `UnitsLength` values used by microscopy.

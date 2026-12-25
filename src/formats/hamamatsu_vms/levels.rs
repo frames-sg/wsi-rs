@@ -17,36 +17,20 @@ pub(super) fn expanded_levels(base_level: VmsLevel, map_level: VmsLevel) -> Vec<
 
 fn insert_scaled_levels(levels: &mut BTreeMap<u64, VmsLevel>, level: VmsLevel) {
     let width = base_level_dimensions(&level).0;
-    levels.insert(width, level);
-    let original = levels.get(&width).unwrap().clone_for_scale_base();
+    levels.insert(width, level.clone());
     for scale in VMS_SCALES {
-        let tile_width = original.jpegs[0].tile_width;
-        let tile_height = original.jpegs[0].tile_height;
+        let tile_width = level.jpegs[0].tile_width;
+        let tile_height = level.jpegs[0].tile_height;
         if !tile_width.is_multiple_of(scale) || !tile_height.is_multiple_of(scale) {
             continue;
         }
         levels.insert(
-            base_level_dimensions(&original).0 / scale as u64,
+            width / u64::from(scale),
             VmsLevel {
                 scale_denom: scale,
-                jpegs: original.jpegs.clone(),
-                jpegs_across: original.jpegs_across,
-                base_tiles_across: original.base_tiles_across,
-                base_tiles_down: original.base_tiles_down,
+                ..level.clone()
             },
         );
-    }
-}
-
-impl VmsLevel {
-    fn clone_for_scale_base(&self) -> Self {
-        Self {
-            scale_denom: self.scale_denom,
-            jpegs: self.jpegs.clone(),
-            jpegs_across: self.jpegs_across,
-            base_tiles_across: self.base_tiles_across,
-            base_tiles_down: self.base_tiles_down,
-        }
     }
 }
 

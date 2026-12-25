@@ -3,6 +3,7 @@ use std::fs;
 use super::super::*;
 use super::fixtures::*;
 use crate::core::registry::Slide;
+use crate::test_support::expect_error;
 
 fn read_plane(reader: &dyn SlideReader, plane: PlaneSelection, col: i64) -> CpuTile {
     reader
@@ -42,10 +43,10 @@ fn configured_metadata_limit_rejects_zvi_tag_streams() {
         .with_metadata_value_bytes(1)
         .expect("nonzero metadata limit");
     let config = BackendOpenConfig::new(crate::CacheConfig::deterministic(), limits);
-    let error = match ZeissZviBackend.open_with_config(&fixture.path, config) {
-        Ok(_) => panic!("tiny configured metadata limit must reject ZVI tags"),
-        Err(error) => error,
-    };
+    let error = expect_error(
+        ZeissZviBackend.open_with_config(&fixture.path, config),
+        "tiny configured metadata limit must reject ZVI tags",
+    );
     assert!(matches!(
         error,
         WsiError::ResourceLimit {
@@ -62,10 +63,10 @@ fn configured_index_limit_rejects_zvi_stream_table() {
         .with_tile_index_bytes(1)
         .expect("nonzero index limit");
     let config = BackendOpenConfig::new(crate::CacheConfig::deterministic(), limits);
-    let error = match ZeissZviBackend.open_with_config(&fixture.path, config) {
-        Ok(_) => panic!("tiny configured index limit must reject ZVI stream indexes"),
-        Err(error) => error,
-    };
+    let error = expect_error(
+        ZeissZviBackend.open_with_config(&fixture.path, config),
+        "tiny configured index limit must reject ZVI stream indexes",
+    );
     assert!(matches!(
         error,
         WsiError::ResourceLimit {
@@ -191,12 +192,7 @@ fn jpeg_virtual_tiles_match_full_subsampled_decode_at_interiors_and_edges() {
         None,
     );
     let reader = ZeissZviBackend.open(&fixture.path).unwrap();
-    let full = crate::core::batch::exactly_one(
-        decode_batch_jpeg(&[JpegDecodeJob::with_expected(&jpeg, width, height)]),
-        "ZVI test full JPEG decode",
-    )
-    .unwrap()
-    .unwrap();
+    let full = crate::decode::jpeg::decode_standalone_jpeg(&jpeg).unwrap();
     let full = full.as_u8().unwrap();
 
     for (col, row) in [(0_i64, 0_i64), (1, 0), (2, 0), (0, 1), (2, 1)] {
@@ -223,25 +219,28 @@ fn jpeg_virtual_tiles_match_full_subsampled_decode_at_interiors_and_edges() {
 
 #[test]
 fn u16_whole_level_reads_full_and_edge_windows_without_byte_swapping() {
-    let fixture = ZviFixture::raw_u16();
+    let fixture = ZviFixture::raw_and_zlib_u16();
     let reader = ZeissZviBackend.open(&fixture.path).expect("open U16 ZVI");
     assert_eq!(
         reader.dataset().scenes[0].series[0].sample_type,
         SampleType::Uint16
     );
 
-    let first = read_plane(reader.as_ref(), PlaneSelection::default(), 0);
-    assert_eq!((first.width(), first.height()), (256, 2));
-    assert_eq!(first.data.as_u16().unwrap()[0], 0);
-    assert_eq!(first.data.as_u16().unwrap()[255], 765);
-    assert_eq!(first.data.as_u16().unwrap()[256], 780);
+    for c in 0..2 {
+        let plane = PlaneSelection::new(0, c, 0);
+        let first = read_plane(reader.as_ref(), plane, 0);
+        assert_eq!((first.width(), first.height()), (256, 2));
+        assert_eq!(first.data.as_u16().unwrap()[0], 0);
+        assert_eq!(first.data.as_u16().unwrap()[255], 765);
+        assert_eq!(first.data.as_u16().unwrap()[256], 780);
 
-    let edge = read_plane(reader.as_ref(), PlaneSelection::default(), 1);
-    assert_eq!((edge.width(), edge.height()), (4, 2));
-    assert_eq!(
-        edge.data.as_u16().unwrap(),
-        &[768, 771, 774, 777, 1548, 1551, 1554, 1557]
-    );
+        let edge = read_plane(reader.as_ref(), plane, 1);
+        assert_eq!((edge.width(), edge.height()), (4, 2));
+        assert_eq!(
+            edge.data.as_u16().unwrap(),
+            &[768, 771, 774, 777, 1548, 1551, 1554, 1557]
+        );
+    }
 }
 
 #[test]

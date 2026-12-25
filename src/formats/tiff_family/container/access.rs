@@ -1,14 +1,8 @@
 use std::path::Path;
-#[cfg(windows)]
 use std::sync::Arc;
 
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
-#[cfg(windows)]
-use std::os::windows::fs::FileExt;
-
-use super::super::error::{IfdId, TiffParseError};
-use super::model::{Endian, Ifd, TagEntry, TagValue, TiffContainer, TiffType};
+use super::super::error::{optional_tag, IfdId, TiffParseError};
+use super::model::{tags, Endian, Ifd, TagEntry, TagValue, TiffContainer, TiffType};
 use super::ndpi_offsets::{fix_offset_ndpi, is_ndpi_data_offset_tag};
 
 impl TiffContainer {
@@ -16,12 +10,9 @@ impl TiffContainer {
         self.open_budget.limits()
     }
 
-    // ── pread (stateless positional read) ──────────────────────
-
     /// Perform a positional read using the persistent file handle.
     /// Uses pread(2) on Unix for lock-free concurrent reads (no seek state).
     pub(crate) fn pread(&self, offset: u64, len: u64) -> Result<Vec<u8>, TiffParseError> {
-        // Bounds check with checked arithmetic
         let end = offset
             .checked_add(len)
             .ok_or(TiffParseError::Bounds { offset, len })?;
@@ -39,51 +30,24 @@ impl TiffContainer {
             })?;
         buf.resize(len_usize, 0);
 
-        #[cfg(unix)]
-        {
-            self.file.read_exact_at(&mut buf, offset)?;
-        }
-
-        #[cfg(windows)]
-        {
-            // seek_read on Windows is not atomic (it modifies the shared file
-            // position), so we must serialize concurrent pread calls.
-            let _guard = self.pread_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let n = self.file.seek_read(&mut buf, offset)?;
-            if n != len_usize {
-                return Err(TiffParseError::Io {
-                    kind: std::io::ErrorKind::UnexpectedEof,
-                    source: Arc::new(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!("seek_read: expected {} bytes, got {}", len_usize, n),
-                    )),
-                    path: Some(self.path.clone()),
-                });
-            }
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file = std::fs::File::open(self.path.as_ref())?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(&mut buf)?;
-        }
+        self.file
+            .read_exact_at(&mut buf, offset)
+            .map_err(|source| TiffParseError::Io {
+                kind: source.kind(),
+                source: Arc::new(source),
+                path: Some(self.path.clone()),
+            })?;
 
         Ok(buf)
     }
 
-    // ── Tag resolution ─────────────────────────────────────────
-
-    /// A tag's raw bytes, without type interpretation. For Inline, returns
-    /// the bytes directly. For Lazy, performs a pread on first access and
-    /// caches the result (including errors) permanently via OnceLock.
+    /// Raw tag bytes. A lazy value is read once, and the result, including an error, is cached
+    /// permanently.
     pub(crate) fn get_bytes(&self, ifd_id: IfdId, tag: u16) -> Result<&[u8], TiffParseError> {
         let (_, entry) = self.tag_entry(ifd_id, tag)?;
         self.entry_bytes(entry)
     }
 
-    /// [`Self::get_bytes`] for an entry that has already been looked up.
     fn entry_bytes<'a>(&'a self, entry: &'a TagEntry) -> Result<&'a [u8], TiffParseError> {
         match &entry.value {
             TagValue::Inline(v) => Ok(v.as_bytes()),
@@ -100,9 +64,6 @@ impl TiffContainer {
         }
     }
 
-    // ── Typed scalar accessors ─────────────────────────────────
-
-    /// Read a single u32 value. Accepts BYTE, SHORT, LONG types.
     pub(crate) fn get_u32(&self, ifd_id: IfdId, tag: u16) -> Result<u32, TiffParseError> {
         let (ifd_offset, tiff_type, bytes) = self.single_value(ifd_id, tag)?;
         match tiff_type {
@@ -117,7 +78,6 @@ impl TiffContainer {
         }
     }
 
-    /// Read a single u64 value. Accepts BYTE, SHORT, LONG, LONG8 types.
     pub(crate) fn get_u64(&self, ifd_id: IfdId, tag: u16) -> Result<u64, TiffParseError> {
         let (ifd_offset, tiff_type, bytes) = self.single_value(ifd_id, tag)?;
         match tiff_type {
@@ -125,11 +85,7 @@ impl TiffContainer {
             TiffType::Short => Ok(read_u16(self.endian, bytes) as u64),
             TiffType::Long => {
                 let val = read_u32(self.endian, bytes) as u64;
-                if self.ndpi && is_ndpi_data_offset_tag(tag) {
-                    Ok(self.fix_ndpi_data_offset(ifd_offset, val))
-                } else {
-                    Ok(val)
-                }
+                Ok(self.fix_ndpi_data_offset(ifd_offset, tag, val))
             }
             TiffType::Long8 => Ok(read_u64(self.endian, bytes)),
             _ => Err(invalid_tag(
@@ -140,15 +96,14 @@ impl TiffContainer {
         }
     }
 
-    /// Read a single f64 value. Accepts FLOAT, DOUBLE, RATIONAL, SRATIONAL types.
     pub(crate) fn get_f64(&self, ifd_id: IfdId, tag: u16) -> Result<f64, TiffParseError> {
         let (ifd_offset, tiff_type, bytes) = self.single_value(ifd_id, tag)?;
         let value = match tiff_type {
             TiffType::Float => f32::from_bits(read_u32(self.endian, bytes)) as f64,
             TiffType::Double => f64::from_bits(read_u64(self.endian, bytes)),
             TiffType::Rational | TiffType::SRational => {
-                let signed = tiff_type == TiffType::SRational;
-                let (num, den) = self.decode_rational(bytes, signed)?;
+                let num = read_u32(self.endian, bytes);
+                let den = read_u32(self.endian, &bytes[4..]);
                 if den == 0 {
                     return Err(invalid_tag(
                         ifd_offset,
@@ -156,7 +111,7 @@ impl TiffContainer {
                         "rational denominator must be nonzero".to_string(),
                     ));
                 }
-                if signed {
+                if tiff_type == TiffType::SRational {
                     num as i32 as f64 / den as i32 as f64
                 } else {
                     num as f64 / den as f64
@@ -184,7 +139,6 @@ impl TiffContainer {
         }
     }
 
-    /// Read an ASCII string value.
     pub(crate) fn get_string(&self, ifd_id: IfdId, tag: u16) -> Result<&str, TiffParseError> {
         let (ifd_offset, entry) = self.tag_entry(ifd_id, tag)?;
         if entry.tiff_type != TiffType::Ascii {
@@ -195,7 +149,6 @@ impl TiffContainer {
             ));
         }
         let bytes = self.entry_bytes(entry)?;
-        // Strip null terminator(s)
         let trimmed = match bytes.iter().position(|&b| b == 0) {
             Some(pos) => &bytes[..pos],
             None => bytes,
@@ -209,9 +162,6 @@ impl TiffContainer {
         })
     }
 
-    // ── Internal decode helpers ────────────────────────────────
-
-    /// The IFD offset and entry for `tag`, or `TagNotFound`.
     fn tag_entry(&self, ifd_id: IfdId, tag: u16) -> Result<(u64, &TagEntry), TiffParseError> {
         let ifd = self.ifd_by_id(ifd_id)?;
         let entry = ifd.tags.get(&tag).ok_or(TiffParseError::TagNotFound {
@@ -221,7 +171,6 @@ impl TiffContainer {
         Ok((ifd.offset, entry))
     }
 
-    /// The IFD offset, type and raw bytes of a tag that must hold exactly one value.
     fn single_value(
         &self,
         ifd_id: IfdId,
@@ -239,24 +188,7 @@ impl TiffContainer {
         Ok((ifd_offset, entry.tiff_type, bytes))
     }
 
-    /// The raw numerator and denominator words of a RATIONAL or SRATIONAL.
-    fn decode_rational(&self, bytes: &[u8], signed: bool) -> Result<(u32, u32), TiffParseError> {
-        if bytes.len() < 8 {
-            let kind = if signed { "SRATIONAL" } else { "RATIONAL" };
-            return Err(TiffParseError::Structure(format!(
-                "{kind} requires 8 bytes"
-            )));
-        }
-        Ok((
-            read_u32(self.endian, &bytes[..4]),
-            read_u32(self.endian, &bytes[4..8]),
-        ))
-    }
-
-    // ── Typed array accessors (cached decode) ──────────────────
-
-    /// Read a u64 array. Accepts SHORT, LONG, LONG8 types, plus IFD and IFD8
-    /// (offset-typed LONG/LONG8, as written for SubIFDs). Cached via OnceLock.
+    /// IFD and IFD8 are the offset types used for SubIFDs.
     pub(crate) fn get_u64_array(&self, ifd_id: IfdId, tag: u16) -> Result<&[u64], TiffParseError> {
         let (ifd_offset, entry) = self.tag_entry(ifd_id, tag)?;
 
@@ -281,13 +213,7 @@ impl TiffContainer {
                 .iter()
                 .take(count)
                 .map(|c| read_u32(self.endian, c) as u64)
-                .map(|value| {
-                    if self.ndpi && is_ndpi_data_offset_tag(tag) {
-                        self.fix_ndpi_data_offset(ifd_offset, value)
-                    } else {
-                        value
-                    }
-                })
+                .map(|value| self.fix_ndpi_data_offset(ifd_offset, tag, value))
                 .collect(),
             TiffType::Long8 | TiffType::Ifd8 => bytes
                 .as_chunks::<8>()
@@ -311,13 +237,71 @@ impl TiffContainer {
         Ok(entry.decoded_u64.get_or_init(|| decoded).as_slice())
     }
 
-    // ── Metadata accessors ─────────────────────────────────────
+    /// The value all samples share in a tag stored once or once per sample.
+    /// `None` when the tag is absent; differing values are an error.
+    pub(crate) fn get_uniform_u64(
+        &self,
+        ifd_id: IfdId,
+        tag: u16,
+    ) -> Result<Option<u64>, TiffParseError> {
+        let Some((ifd_offset, entry)) = optional_tag(self.tag_entry(ifd_id, tag))? else {
+            return Ok(None);
+        };
+        // SamplesPerPixel is a SHORT, so reject longer arrays before reading them.
+        if entry.count == 0 || entry.count > u64::from(u16::MAX) {
+            return Err(invalid_tag(
+                ifd_offset,
+                tag,
+                format!("expected one value or one per sample, got {}", entry.count),
+            ));
+        }
+        let width = entry.tiff_type.byte_size() as usize;
+        let (first, rest) = self.entry_bytes(entry)?.split_at(width);
+        let value = match entry.tiff_type {
+            TiffType::Byte => u64::from(first[0]),
+            TiffType::Short => u64::from(read_u16(self.endian, first)),
+            TiffType::Long => u64::from(read_u32(self.endian, first)),
+            TiffType::Long8 => read_u64(self.endian, first),
+            _ => {
+                return Err(invalid_tag(
+                    ifd_offset,
+                    tag,
+                    format!(
+                        "get_uniform_u64 expects BYTE/SHORT/LONG/LONG8, got {:?}",
+                        entry.tiff_type
+                    ),
+                ));
+            }
+        };
+        if rest.chunks_exact(width).any(|other| other != first) {
+            return Err(invalid_tag(
+                ifd_offset,
+                tag,
+                "samples have mixed values".to_string(),
+            ));
+        }
+        Ok(Some(value))
+    }
+
+    /// 8 when BitsPerSample is absent.
+    pub(crate) fn bits_per_sample(&self, ifd_id: IfdId) -> Result<u64, TiffParseError> {
+        Ok(self
+            .get_uniform_u64(ifd_id, tags::BITS_PER_SAMPLE)?
+            .unwrap_or(8))
+    }
+
+    /// 1 (unsigned integer) when SampleFormat is absent.
+    pub(crate) fn sample_format(&self, ifd_id: IfdId) -> Result<u64, TiffParseError> {
+        Ok(self
+            .get_uniform_u64(ifd_id, tags::SAMPLE_FORMAT)?
+            .unwrap_or(1))
+    }
 
     pub(crate) fn path(&self) -> &Path {
         self.path.as_ref()
     }
 
-    /// Size of the file in bytes, as measured when it was opened.
+    /// In bytes, measured when the file was opened.
     pub(crate) fn file_len(&self) -> u64 {
         self.file_len
     }
@@ -347,12 +331,15 @@ impl TiffContainer {
         self.ifds.get(&id).ok_or(TiffParseError::IfdNotFound(id))
     }
 
-    /// SubIFD children of a top-level IFD, in tag order; empty when it has none.
     pub(crate) fn sub_ifds(&self, parent: IfdId) -> &[IfdId] {
         self.sub_ifds.get(&parent).map_or(&[], Vec::as_slice)
     }
 
-    fn fix_ndpi_data_offset(&self, ifd_offset: u64, raw_offset: u64) -> u64 {
+    /// Only NDPI strip and tile offsets are repaired; any other value is returned as is.
+    fn fix_ndpi_data_offset(&self, ifd_offset: u64, tag: u16, raw_offset: u64) -> u64 {
+        if !self.ndpi || !is_ndpi_data_offset_tag(tag) {
+            return raw_offset;
+        }
         let fixed = fix_offset_ndpi(ifd_offset, raw_offset);
         for candidate in [
             raw_offset,

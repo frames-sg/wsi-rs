@@ -1,31 +1,15 @@
+use super::ndpi_core::NdpiJpegSource;
 use super::*;
 
 impl TiffPixelReader {
-    /// The cache key of the synthetic level and plane `req` names.
-    fn synthetic_level_key(req: &TileRequest, base_level: u32) -> SyntheticLevelKey {
-        let plane = req.plane.get();
-        SyntheticLevelKey {
-            scene: req.scene.get(),
-            series: req.series.get(),
-            base_level,
-            target_level: req.level.get(),
-            z: plane.z,
-            c: plane.c,
-            t: plane.t,
-        }
-    }
-
-    pub(super) fn get_cached_synthetic_level(
-        &self,
-        key: &SyntheticLevelKey,
-    ) -> Option<Arc<CpuTile>> {
+    pub(super) fn get_cached_synthetic_level(&self, key: &TileSourceKey) -> Option<Arc<CpuTile>> {
         self.synthetic_region_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
     }
 
-    pub(super) fn put_synthetic_level_cache(&self, key: SyntheticLevelKey, image: Arc<CpuTile>) {
+    pub(super) fn put_synthetic_level_cache(&self, key: TileSourceKey, image: Arc<CpuTile>) {
         self.synthetic_region_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -83,19 +67,17 @@ impl TiffPixelReader {
         }
     }
 
-    /// Reads `rect` (`x, y, width, height` in synthetic-level pixels) of a
-    /// synthetic level whose base is a restart-marker NDPI level.
+    /// `rect` is `(x, y, width, height)` in synthetic-level pixels. Returns `None`,
+    /// leaving the box-filter path, unless the base is a restart-marker NDPI level whose
+    /// strips divide evenly by a `factor` of 2, 4 or 8.
     ///
-    /// OpenSlide derives these levels by decoding each restart interval with
-    /// libjpeg `scale_denom`, and only when the interval divides evenly by the
-    /// factor. Box-filtering full-resolution pixels differs from that by up to
-    /// 3 levels, so this assembles DCT-scaled strips instead. Other bases and
-    /// layouts return `None` and keep the box-filter path. Strips are shared
-    /// through `cache` under the base level's strip grid.
+    /// Assembles DCT-scaled strips because OpenSlide decodes each restart interval with
+    /// libjpeg `scale_denom`. Box-filtering full-resolution pixels differs from that by
+    /// up to 3 intensity levels.
     ///
-    /// Bands decode on the calling thread. A caller holding a single-flight
-    /// claim therefore never waits on stolen work that sits beneath another
-    /// waiter, and concurrent region reads do not queue in the shared pool.
+    /// Bands decode on the calling thread so `get_or_decode_synthetic_level`, which holds
+    /// a single-flight claim, never waits on stolen work beneath another waiter.
+    /// Concurrent region reads also avoid queueing in the shared pool.
     pub(super) fn try_read_synthetic_rect_from_scaled_ndpi_strips(
         &self,
         cache: Option<&crate::core::cache::TileCache>,
@@ -110,15 +92,23 @@ impl TiffPixelReader {
         let TileSource::NdpiJpeg {
             ifd_id,
             jpeg_header,
-            mcu_starts_tag,
             tiles_across,
             tiles_down,
+            restart_interval,
             strip_offset,
             strip_byte_count,
-            ..
         } = self.tile_source_for(base_tile_req)?
         else {
             return Ok(None);
+        };
+        let source = NdpiJpegSource {
+            ifd_id: *ifd_id,
+            jpeg_header,
+            tiles_across: *tiles_across,
+            tiles_down: *tiles_down,
+            restart_interval: *restart_interval,
+            strip_offset: *strip_offset,
+            strip_byte_count: *strip_byte_count,
         };
         let (_, _, base) = self.layout.dataset.level(
             base_tile_req.scene,
@@ -161,8 +151,6 @@ impl TiffPixelReader {
             return Ok(None);
         }
 
-        // One task per strip row writes its own band of output rows, so strip
-        // decodes need no batch barrier or intermediate collection.
         let dst_stride = rect_w as usize * 3;
         let mut rgb = vec![255u8; checked_rgb_u8_len(rect_w, rect_h)?];
         let mut bands = Vec::with_capacity((row_end - row_start + 1) as usize);
@@ -178,22 +166,17 @@ impl TiffPixelReader {
             for col in col_start..=col_end {
                 let strip = self.scaled_ndpi_strip(
                     cache,
-                    &TileRequest {
-                        col: i64::from(col),
-                        row: i64::from(row),
-                        ..*base_tile_req
-                    },
+                    base_tile_req,
                     ScaledNdpiStrip {
-                        ifd_id: *ifd_id,
-                        jpeg_header,
-                        mcu_starts_tag: *mcu_starts_tag,
-                        tiles_across: *tiles_across,
-                        tiles_down: *tiles_down,
-                        strip_offset: *strip_offset,
-                        strip_byte_count: *strip_byte_count,
+                        key: NdpiStripKey {
+                            ifd_id: source.ifd_id,
+                            col,
+                            native_row: row,
+                            scale_denom: factor,
+                        },
+                        source,
                         base_strip: (base_strip_w, base_strip_h),
                         base_dims: (base_w, base_h),
-                        factor,
                     },
                 )?;
                 let (CpuTileLayout::Interleaved, 3, CpuTileData::U8(strip_rgb)) =
@@ -227,45 +210,34 @@ impl TiffPixelReader {
         Ok(Some(cpu_tile_from_rgb_pixels(rect_w, rect_h, rgb)?))
     }
 
-    /// One DCT-scaled restart-interval strip, shared through `cache`. It skips
-    /// the small single-flight NDPI strip cache: scaled strips are numerous and
-    /// tiny, and churning that LRU would evict full-resolution strips.
+    /// Skips the small NDPI strip cache because numerous tiny scaled strips would evict
+    /// its full-resolution strips. `cache` shares them under the base level's strip grid.
     fn scaled_ndpi_strip(
         &self,
         cache: Option<&crate::core::cache::TileCache>,
-        strip_req: &TileRequest,
+        base_tile_req: &TileRequest,
         strip: ScaledNdpiStrip<'_>,
     ) -> Result<Arc<CpuTile>, WsiError> {
+        let strip_req = TileRequest {
+            col: i64::from(strip.key.col),
+            row: i64::from(strip.key.native_row),
+            ..*base_tile_req
+        };
         let cache_key = CacheKey {
             kind: CacheKeyKind::NdpiScaledStrip {
-                scale_denom: strip.factor,
+                scale_denom: strip.key.scale_denom,
             },
-            ..CacheKey::from_tile_request(self.layout.dataset.id, strip_req)
+            ..CacheKey::from_tile_request(self.layout.dataset.id, &strip_req)
         };
         if let Some(cached) = cache.and_then(|cache| cache.get(&cache_key)) {
             return Ok(cached);
         }
-        let (col, native_row) =
-            validate_tile_coords(strip_req.col, strip_req.row, strip_req.level.get())?;
         let decoded = self.decode_ndpi_strip(
-            strip_req,
-            strip.ifd_id,
-            strip.jpeg_header,
-            strip.mcu_starts_tag,
-            strip.tiles_across,
-            strip.tiles_down,
-            strip.strip_offset,
-            strip.strip_byte_count,
-            NdpiStripKey {
-                ifd_id: strip.ifd_id,
-                col,
-                native_row,
-                scale_denom: strip.factor,
-            },
-            strip.base_strip.0,
-            strip.base_strip.1,
-            strip.base_dims.0,
-            strip.base_dims.1,
+            &strip_req,
+            strip.source,
+            strip.key,
+            strip.base_strip,
+            strip.base_dims,
         )?;
         if let Some(cache) = cache {
             cache.put(cache_key, decoded.clone());
@@ -308,8 +280,6 @@ impl TiffPixelReader {
             u32::try_from(target.dimensions.0),
             u32::try_from(target.dimensions.1),
         ) {
-            // `get_or_decode_synthetic_level` holds this level's single-flight
-            // claim while this runs.
             if let Some(image) = self.try_read_synthetic_rect_from_scaled_ndpi_strips(
                 None,
                 &base_tile_req,
@@ -319,13 +289,22 @@ impl TiffPixelReader {
                 return Ok(Arc::new(image));
             }
         }
-        let current = if matches!(
-            self.tile_source_for(&base_tile_req),
-            Ok(TileSource::NdpiFullDecode { .. })
-        ) {
-            self.read_tile_cpu(&base_tile_req)?
+        let base_image = if let TileSource::NdpiFullDecode {
+            ifd_id,
+            strip_offset,
+            strip_byte_count,
+            ..
+        } = self.tile_source_for(&base_tile_req)?
+        {
+            // A virtual tile can be smaller than the level.
+            self.get_or_decode_ndpi_full_image(
+                &base_tile_req,
+                *ifd_id,
+                *strip_offset,
+                *strip_byte_count,
+            )?
         } else {
-            composite_region_from_source(
+            let composed = composite_region_from_source(
                 self,
                 None,
                 &RegionRequest {
@@ -340,10 +319,10 @@ impl TiffPixelReader {
                     ),
                 },
                 DEFAULT_MAX_REGION_PIXELS,
-            )?
+            )?;
+            Arc::new(ensure_interleaved_rgb_u8(composed)?)
         };
 
-        let base_image = ensure_interleaved_rgb_u8(current)?;
         let image = fit_synthetic_rgb_tile_to_dimensions(
             downsample_rgb_pow2_box(&base_image, factor)?,
             target.dimensions.0 as u32,
@@ -397,7 +376,7 @@ impl TiffPixelReader {
         }
 
         let tile_req = req.tile_at(0, 0);
-        let synthetic_key = Self::synthetic_level_key(&tile_req, base_level);
+        let synthetic_key = TileSourceKey::from(&tile_req);
         if let Some(cached) = self.get_cached_synthetic_level(&synthetic_key) {
             if let Some(cache) = cache {
                 cache.put(key, cached.clone());
@@ -409,30 +388,14 @@ impl TiffPixelReader {
             level: LevelIdx::new(base_level),
             ..tile_req
         };
-        let TileSource::NdpiFullDecode {
-            ifd_id,
-            strip_offset,
-            strip_byte_count,
-            ..
-        } = self.tile_source_for(&base_req)?
-        else {
+        if !matches!(
+            self.tile_source_for(&base_req)?,
+            TileSource::NdpiFullDecode { .. }
+        ) {
             return composite_region_from_source(self, cache, req, max_region_pixels);
-        };
+        }
 
-        let scaled = if let Some(image) =
-            self.try_decode_synthetic_level_with_j2k(&tile_req, base_level, factor)?
-        {
-            image
-        } else {
-            let full = self.get_or_decode_ndpi_full_image(
-                &base_req,
-                *ifd_id,
-                *strip_offset,
-                *strip_byte_count,
-            )?;
-            downsample_rgb_pow2_box(full.as_ref(), factor)?
-        };
-        let image = Arc::new(fit_synthetic_rgb_tile_to_dimensions(scaled, w, h)?);
+        let image = self.decode_synthetic_level(&tile_req, base_level, factor)?;
         self.put_synthetic_level_cache(synthetic_key, image.clone());
         if let Some(cache) = cache {
             cache.put(key, image.clone());
@@ -585,48 +548,21 @@ impl TiffPixelReader {
             .dataset
             .level(req.scene, req.series, req.level)?;
 
-        let origin_x = req.col.saturating_mul(i64::from(req.tile_width));
-        let origin_y = req.row.saturating_mul(i64::from(req.tile_height));
-        let level_w = i64::try_from(level.dimensions.0).unwrap_or(i64::MAX);
-        let level_h = i64::try_from(level.dimensions.1).unwrap_or(i64::MAX);
-        if origin_x >= level_w || origin_y >= level_h {
-            return Err(WsiError::display_tile_read(
-                req,
-                "display tile origin out of bounds",
-            ));
-        }
-        // The tile clipped to the level's right and bottom edges. A negative
-        // origin lies further from them than any tile reaches.
-        let clipped = |tile_extent: u32, level_extent: i64, origin: i64| {
-            let to_edge = i128::from(level_extent) - i128::from(origin);
-            tile_extent.min(u32::try_from(to_edge).unwrap_or(u32::MAX))
-        };
-        let crop_width = clipped(req.tile_width, level_w, origin_x);
-        let crop_height = clipped(req.tile_height, level_h, origin_y);
-        if origin_x >= 0 && origin_y >= 0 && self.synthetic_level_cache_can_hold(level.dimensions) {
-            let tile_req = TileRequest {
-                col: 0,
-                row: 0,
-                ..req.source_tile()
-            };
-            let image = self.get_or_decode_synthetic_level(&tile_req, base_level, factor)?;
-            return crop_rgb_interleaved_u8_buffer(
-                image.as_ref(),
-                origin_x as u32,
-                origin_y as u32,
-                crop_width,
-                crop_height,
-            );
+        let region = clipped_display_region(req, level.dimensions)
+            .ok_or_else(|| WsiError::display_tile_read(req, "display tile origin out of bounds"))?;
+        // A negative origin needs the region path's zero padding.
+        if let (Ok(x), Ok(y)) = (
+            u32::try_from(region.origin_px.0),
+            u32::try_from(region.origin_px.1),
+        ) {
+            if self.synthetic_level_cache_can_hold(level.dimensions) {
+                let (width, height) = region.size_px;
+                let image =
+                    self.get_or_decode_synthetic_level(&region.tile_at(0, 0), base_level, factor)?;
+                return crop_rgb_interleaved_u8_buffer(image.as_ref(), x, y, width, height);
+            }
         }
 
-        let region = RegionRequest {
-            scene: req.scene,
-            series: req.series,
-            level: req.level,
-            plane: req.plane,
-            origin_px: (origin_x, origin_y),
-            size_px: (crop_width, crop_height),
-        };
         self.read_full_synthetic_region_fastpath(
             None,
             &region,
@@ -642,9 +578,8 @@ impl TiffPixelReader {
         base_level: u32,
         factor: u32,
     ) -> Result<Arc<CpuTile>, WsiError> {
-        let key = Self::synthetic_level_key(req, base_level);
         self.synthetic_level_cache
-            .get_or_try_insert_with(key, || {
+            .get_or_try_insert_with(TileSourceKey::from(req), || {
                 self.decode_synthetic_level(req, base_level, factor)
                     .map_err(|err| err.to_string())
             })
@@ -652,17 +587,10 @@ impl TiffPixelReader {
     }
 }
 
-/// The base NDPI restart-marker level and scale of one DCT-scaled strip.
 #[derive(Clone, Copy)]
 struct ScaledNdpiStrip<'a> {
-    ifd_id: IfdId,
-    jpeg_header: &'a [u8],
-    mcu_starts_tag: u16,
-    tiles_across: u32,
-    tiles_down: u32,
-    strip_offset: u64,
-    strip_byte_count: u64,
+    key: NdpiStripKey,
+    source: NdpiJpegSource<'a>,
     base_strip: (u32, u32),
     base_dims: (u32, u32),
-    factor: u32,
 }

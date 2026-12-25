@@ -99,7 +99,8 @@ pub(crate) fn crop_rgb_interleaved_u8_buffer(
         .data
         .as_u8()
         .ok_or_else(|| WsiError::DisplayConversion("RGB crop expects U8 source data".into()))?;
-    let out = crop_rgb_interleaved_samples(src_data, src.width, x, y, width, height)?;
+    let out = crop_interleaved_samples(src_data, 3, src.width, x, y, width, height)
+        .map_err(rgb_crop_error)?;
     Ok(CpuTile::rgb_u8(width, height, out))
 }
 
@@ -115,7 +116,8 @@ pub(crate) fn crop_rgb_interleaved_buffer(
         return crop_rgb_interleaved_u8_buffer(src, x, y, width, height);
     };
     validate_rgb_crop(src, x, y, width, height)?;
-    let out = crop_rgb_interleaved_samples(src_data, src.width, x, y, width, height)?;
+    let out = crop_interleaved_samples(src_data, 3, src.width, x, y, width, height)
+        .map_err(rgb_crop_error)?;
     Ok(CpuTile {
         width,
         height,
@@ -151,29 +153,46 @@ fn validate_rgb_crop(
     Ok(())
 }
 
-fn crop_rgb_interleaved_samples<T: Copy + Default>(
+fn rgb_crop_error(reason: &str) -> WsiError {
+    WsiError::DisplayConversion(format!("RGB crop {reason}"))
+}
+
+/// Rejects a crop past the right edge, which would read from the next row, and
+/// one larger than the source data. Callers add context to the error.
+pub(crate) fn crop_interleaved_samples<T: Copy>(
     src_data: &[T],
+    channels: usize,
     src_width: u32,
     x: u32,
     y: u32,
     width: u32,
     height: u32,
-) -> Result<Vec<T>, WsiError> {
+) -> Result<Vec<T>, &'static str> {
     let src_stride = (src_width as usize)
-        .checked_mul(3)
-        .ok_or_else(|| WsiError::DisplayConversion("RGB crop source stride overflow".into()))?;
-    let dst_stride = (width as usize).checked_mul(3).ok_or_else(|| {
-        WsiError::DisplayConversion("RGB crop destination stride overflow".into())
-    })?;
-    let out_len = dst_stride.checked_mul(height as usize).ok_or_else(|| {
-        WsiError::DisplayConversion("RGB crop destination byte count overflow".into())
-    })?;
-    let mut out = vec![T::default(); out_len];
+        .checked_mul(channels)
+        .ok_or("source stride overflow")?;
+    let src_offset = (x as usize)
+        .checked_mul(channels)
+        .ok_or("source offset overflow")?;
+    let dst_stride = (width as usize)
+        .checked_mul(channels)
+        .ok_or("destination stride overflow")?;
+    let out_len = dst_stride
+        .checked_mul(height as usize)
+        .ok_or("destination byte count overflow")?;
+    let row_end = src_offset.checked_add(dst_stride);
+    if row_end.is_none_or(|end| end > src_stride) || out_len > src_data.len() {
+        return Err("source row is out of bounds");
+    }
+    let mut out = Vec::with_capacity(out_len);
     for row in 0..height as usize {
-        let src_start = (y as usize + row) * src_stride + x as usize * 3;
-        let src_end = src_start + dst_stride;
-        let dst_start = row * dst_stride;
-        out[dst_start..dst_start + dst_stride].copy_from_slice(&src_data[src_start..src_end]);
+        let src_row = (y as usize)
+            .checked_add(row)
+            .and_then(|src_y| src_y.checked_mul(src_stride))
+            .and_then(|row_start| row_start.checked_add(src_offset))
+            .and_then(|start| src_data.get(start..start.checked_add(dst_stride)?))
+            .ok_or("source row is out of bounds")?;
+        out.extend_from_slice(src_row);
     }
     Ok(out)
 }

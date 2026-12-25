@@ -150,8 +150,7 @@ pub(in crate::formats::zeiss) struct Bitmap {
 }
 
 impl Bitmap {
-    /// Bytes of one row and of the whole image of a `width` x `height`
-    /// bitmap.
+    /// Returns the row stride and total length in bytes.
     fn layout(pixel_type: PixelType, width: u32, height: u32) -> Result<(usize, usize), WsiError> {
         let stride = usize::try_from(width)
             .ok()

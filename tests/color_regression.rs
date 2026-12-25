@@ -1,8 +1,5 @@
-//! Cross-format brightfield color regression tests.
-//!
-//! These checks intentionally operate on decoded RGBA buffers instead of the
-//! GUI. They catch gross color regressions such as channel swaps, grayscale
-//! decode, missing YCbCr conversion, or unexpectedly desaturated output.
+//! Detects gross color regressions in decoded brightfield RGBA, such as channel swaps, grayscale
+//! decode, missing YCbCr conversion or desaturation.
 
 mod support;
 
@@ -89,9 +86,8 @@ fn public_brightfield_color_sanity_svs_ndpi_dicom() {
 #[test]
 #[ignore = "requires selected SVS/NDPI corpus and OpenSlide; run cargo xtask parity-corpus-test"]
 fn svs_and_ndpi_overview_color_matches_openslide() {
-    let lib = support::openslide_shim::try_load()
-        .unwrap_or_else(|error| panic!("[color-openslide] {error}"))
-        .expect("OpenSlide is required for the color corpus comparison");
+    let lib = support::openslide_shim::LoadedOpenSlide::discover()
+        .unwrap_or_else(|error| panic!("[color-openslide] OpenSlide is required: {error}"));
     let cases: Vec<_> = color_cases()
         .into_iter()
         .filter(|case| matches!(case.label, "svs" | "ndpi"))

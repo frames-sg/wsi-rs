@@ -18,12 +18,12 @@ mod tests;
 use std::collections::{BTreeSet, HashMap};
 use std::convert::TryFrom;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use container::{
-    AttachmentBlob, AttachmentInfo, Bitmap, CompressionMode as CziCompressionMode, CziContainer,
+    AttachmentInfo, Bitmap, CompressionMode as CziCompressionMode, CziContainer,
     Dimension as CziDimension, DirectorySubBlockInfo, FileHeaderInfo, IntRect, MetadataSummary,
     PixelType as CziPixelType, RawSubBlock, SubBlockStatistics,
 };
@@ -35,9 +35,8 @@ use crate::core::file_identity::FileIdentity;
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
 use crate::core::limits::{checked_product_to_usize, ensure_within, MAX_DECODED_IMAGE_BYTES};
 use crate::core::registry::{
-    crop_rgb_interleaved_u8_buffer, BackendOpenConfig, ConfiguredDatasetReader,
-    ConfiguredFormatProbe, ConservativeManagedReader, DatasetReader, FormatProbe,
-    ManagedSlideReader, ProbeConfidence, ProbeResult, SlideReader,
+    BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, ConservativeManagedReader,
+    FormatProbe, ManagedSlideReader, ProbeConfidence, ProbeResult, SlideReader,
 };
 use crate::core::types::*;
 use crate::decode::jpeg::{decode_batch_jpeg, JpegDecodeJob};
@@ -76,13 +75,6 @@ impl FormatProbe for ZeissBackend {
 }
 
 impl ConfiguredFormatProbe for ZeissBackend {}
-
-impl DatasetReader for ZeissBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
-        Ok(reader)
-    }
-}
 
 impl ConfiguredDatasetReader for ZeissBackend {
     fn open_with_config(

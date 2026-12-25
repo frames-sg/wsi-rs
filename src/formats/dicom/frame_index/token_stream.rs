@@ -15,6 +15,7 @@ use crate::formats::dicom::preflight::preflight_file_meta;
 use crate::formats::dicom::preflight::DicomMetadataTransferSyntaxIndex;
 
 pub(super) fn scan_encapsulated_frames_tokenized(
+    file: &File,
     path: &Path,
     transfer_syntax_uid: &str,
     number_of_frames: u32,
@@ -29,8 +30,7 @@ pub(super) fn scan_encapsulated_frames_tokenized(
                 format!("unknown transfer syntax {transfer_syntax_uid}"),
             )
         })?;
-    let file = File::open(path).map_err(|source| WsiError::io_with_path(path, source))?;
-    let mut reader = BufReader::new(&file);
+    let mut reader = BufReader::new(file);
     let actual_transfer_syntax = preflight_file_meta(&mut reader, path)?;
     if actual_transfer_syntax != transfer_syntax_uid {
         return Err(WsiError::invalid_slide(
@@ -114,7 +114,7 @@ pub(super) fn scan_encapsulated_frames_tokenized(
     check_cancelled_opt(control)?;
     if offset_table.is_empty() {
         if let Some(frame_ranges) = super::j2k_frames::ranges(
-            &file,
+            file,
             path,
             transfer_syntax_uid,
             &fragments,

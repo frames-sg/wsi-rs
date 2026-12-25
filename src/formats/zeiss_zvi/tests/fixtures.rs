@@ -53,8 +53,7 @@ impl ZviFixture {
         Self::whole_u8_with_version(cfb::Version::V4)
     }
 
-    /// One raw, one zlib and one JPEG 8x4 plane, each small enough for the
-    /// compound file's mini stream.
+    /// Each 8x4 plane is small enough for the compound file's mini stream.
     pub(super) fn whole_u8_with_version(version: cfb::Version) -> Self {
         let width = 8;
         let height = 4;
@@ -98,7 +97,8 @@ impl ZviFixture {
         )
     }
 
-    pub(super) fn raw_u16() -> Self {
+    /// Channels 0 and 1 hold the same samples.
+    pub(super) fn raw_and_zlib_u16() -> Self {
         let width = 260;
         let height = 2;
         let samples = (0..width * height)
@@ -107,19 +107,18 @@ impl ZviFixture {
         let bytes = samples
             .iter()
             .flat_map(|sample| sample.to_le_bytes())
-            .collect();
+            .collect::<Vec<_>>();
+        let plane = |c, encoding| PlaneSpec {
+            bytes_per_sample: 2,
+            c,
+            encoding,
+            ..PlaneSpec::raw_u8(width, height, Vec::new())
+        };
         Self::write(
-            &[PlaneSpec {
-                width,
-                height,
-                bytes_per_sample: 2,
-                z: 0,
-                c: 0,
-                t: 0,
-                tile_index: 0,
-                encoding: PlaneEncoding::Raw(bytes),
-                tags: Vec::new(),
-            }],
+            &[
+                plane(0, PlaneEncoding::Raw(bytes.clone())),
+                plane(1, PlaneEncoding::Zlib(bytes)),
+            ],
             &[(515, width.to_string()), (516, height.to_string())],
             None,
         )
@@ -162,8 +161,7 @@ impl ZviFixture {
         Self::write_with_version(planes, global_tags, thumbnail, cfb::Version::V4)
     }
 
-    /// Like [`Self::write`], in a compound file of `version`: 512-byte
-    /// sectors for version 3, as AxioVision writes, or 4096 for version 4.
+    /// Version 3 has 512-byte sectors, as AxioVision writes. Version 4 has 4096.
     pub(super) fn write_with_version(
         planes: &[PlaneSpec],
         global_tags: &[(i32, String)],
@@ -306,6 +304,24 @@ pub(super) fn encode_gray_jpeg(width: u32, height: u32, samples: &[u8]) -> Vec<u
         },
     )
     .expect("encode synthetic grayscale JPEG")
+    .data
+}
+
+pub(super) fn encode_color_jpeg(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    j2k_jpeg::encode_jpeg_baseline(
+        j2k_jpeg::JpegSamples::Rgb8 {
+            data: rgb,
+            width,
+            height,
+        },
+        j2k_jpeg::JpegEncodeOptions {
+            quality: 95,
+            subsampling: j2k_jpeg::JpegSubsampling::Ybr420,
+            restart_interval: None,
+            backend: j2k_jpeg::JpegBackend::Cpu,
+        },
+    )
+    .expect("encode synthetic color JPEG")
     .data
 }
 

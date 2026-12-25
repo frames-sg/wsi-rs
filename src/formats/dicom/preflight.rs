@@ -7,7 +7,6 @@ use super::transfer_syntax::{
 };
 use super::*;
 use crate::core::registry::OpenBudget;
-use crate::SlideLimits;
 
 const MAX_FILE_META_BYTES: u32 = 1024 * 1024;
 const MAX_FILE_META_ELEMENTS: usize = 128;
@@ -21,9 +20,8 @@ impl TransferSyntaxIndex for DicomMetadataTransferSyntaxIndex {
     fn get(&self, uid: &str) -> Option<&dicom_transfer_syntax_registry::TransferSyntax> {
         let uid = uid.trim_end_matches('\0');
         TransferSyntaxRegistry.get(uid).or_else(|| {
-            // These retired JPEG syntaxes use Explicit VR Little Endian for
-            // metadata. Pixel frames are decoded and process-validated by our
-            // JPEG path, independently of the dicom-rs codec registry.
+            // Retired JPEG syntaxes encode metadata as Explicit VR Little Endian.
+            // Our JPEG path validates and decodes frames without the dicom-rs registry.
             matches!(
                 uid,
                 JPEG_SPECTRAL_SELECTION_TRANSFER_SYNTAX | JPEG_FULL_PROGRESSION_TRANSFER_SYNTAX
@@ -47,37 +45,55 @@ pub(super) struct OpenedDicomMetadata {
     pub(super) source_identity: FileIdentity,
 }
 
-pub(super) fn open_metadata_object_until(
-    path: &Path,
-    stop_tag: Tag,
-) -> Result<OpenedDicomMetadata, WsiError> {
-    let budget = OpenBudget::new(SlideLimits::default());
-    open_metadata_object_until_with_budget(path, stop_tag, budget.as_ref())
-}
-
 pub(super) fn open_metadata_object_until_with_budget(
     path: &Path,
     stop_tag: Tag,
     budget: &OpenBudget,
 ) -> Result<OpenedDicomMetadata, WsiError> {
     let mut file = File::open(path).map_err(|source| WsiError::io_with_path(path, source))?;
-    let pixel_data = preflight_dicom_metadata_with_budget(&mut file, path, budget)?;
+    // Rereads trust the preflight of this identity, so take it first. A change
+    // during the preflight then fails their check.
     let source_identity = FileIdentity::from_open_file(path, &file)?;
+    let pixel_data = preflight_dicom_metadata_with_budget(&mut file, path, budget)?;
+    let object = read_metadata_object_until(path, file, stop_tag)?;
+    Ok(OpenedDicomMetadata {
+        object,
+        pixel_data,
+        source_identity,
+    })
+}
+
+/// `source_identity` must come from [`open_metadata_object_until_with_budget`].
+/// Its preflight validated and charged everything before Pixel Data, whatever
+/// the stop tag, so an unchanged file needs neither again.
+pub(super) fn reread_metadata_object_until(
+    path: &Path,
+    stop_tag: Tag,
+    source_identity: &FileIdentity,
+) -> Result<DefaultDicomObject, WsiError> {
+    let file = FileIdentity::open_verified(
+        path,
+        source_identity,
+        "DICOM source changed while metadata was parsed",
+    )?;
+    read_metadata_object_until(path, file, stop_tag)
+}
+
+fn read_metadata_object_until(
+    path: &Path,
+    mut file: File,
+    stop_tag: Tag,
+) -> Result<DefaultDicomObject, WsiError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|source| WsiError::io_with_path(path, source))?;
-    let object = OpenFileOptions::new()
+    OpenFileOptions::new()
         .transfer_syntax_index(DicomMetadataTransferSyntaxIndex)
         .read_until(stop_tag)
         .read_preamble(ReadPreamble::Auto)
         .from_reader(file)
         .map_err(|source| {
             WsiError::invalid_slide(path, format!("cannot parse DICOM metadata: {source}"))
-        })?;
-    Ok(OpenedDicomMetadata {
-        object,
-        pixel_data,
-        source_identity,
-    })
+        })
 }
 
 pub(super) fn preflight_dicom_metadata_with_budget(
@@ -95,8 +111,7 @@ pub(super) fn preflight_dicom_metadata_with_budget(
             )
         })?;
     let pixel_data = {
-        // The lazy parser reads headers in small pieces. Buffer those reads while
-        // retaining its byte positions and all pre-allocation budget checks.
+        // Buffer the parser's small header reads. Byte positions are unaffected.
         let mut buffered = std::io::BufReader::new(&mut *file);
         let mut reader =
             LazyDataSetReader::new_with_ts(&mut buffered, transfer_syntax).map_err(|source| {
@@ -176,9 +191,7 @@ pub(super) fn preflight_dicom_metadata_with_budget(
                         };
                         break;
                     }
-                    let value_bytes = u64::from(header.len.0);
-                    budget.check_metadata_value(value_bytes)?;
-                    budget.retain_metadata(value_bytes)?;
+                    budget.retain_metadata(u64::from(header.len.0))?;
                 }
                 LazyDataToken::SequenceStart { tag, .. } => {
                     if tag == tags::PIXEL_DATA {

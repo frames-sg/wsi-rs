@@ -2,8 +2,6 @@ use super::*;
 use crate::commands::perf::PERF_CAPTURE_SCHEMA_VERSION;
 use serde_json::{json, Value};
 
-// These tests build captures as JSON. Each adapter parses it the way
-// `perf-compare` does before it evaluates a capture.
 fn evaluate_openslide_acceptance(
     openslide: &Value,
     wsi_rs: &Value,
@@ -120,7 +118,6 @@ fn engine_capture(library: &str, p50: u64, p95: u64, p99: u64, rss: u64) -> Valu
             "benchmark": {
                 "library": library,
                 "cache_bytes": 268_435_456,
-                "workloads": viewer_workloads(),
                 "planned_workloads": viewer_workloads(),
                 "client_worker_matrix": WORKERS,
                 "physical_core_count": 4,
@@ -335,7 +332,7 @@ fn cpu_decode_evidence_rejects_any_gpu_decode() {
         "cuda_decode_jobs",
     ] {
         let mut capture = engine_capture("wsi_rs", 10_000, 20_000, 30_000, 1_000);
-        // A non-viewer cell counts: any device decode invalidates the run.
+        // GPU decodes in non-viewer workloads also invalidate the run.
         let workloads = first_jp2k_run(&mut capture)["workloads"]
             .as_array_mut()
             .expect("workloads");
@@ -493,6 +490,41 @@ fn openslide_acceptance_rejects_a_repeat_missing_from_both_captures() {
 }
 
 #[test]
+fn openslide_acceptance_requires_exactly_five_complete_repeats() {
+    let with_repeats = |library: &str, repeats: u64| {
+        let mut capture = engine_capture(library, 10_000, 20_000, 30_000, 1_000);
+        let runs = capture["runs"].as_array_mut().expect("runs");
+        let sixth = runs
+            .iter()
+            .filter(|run| run["repeat_index"] == 3)
+            .cloned()
+            .map(|mut run| {
+                run["repeat_index"] = json!(5);
+                run
+            })
+            .collect::<Vec<_>>();
+        runs.extend(sixth);
+        runs.retain(|run| run["repeat_index"].as_u64().expect("repeat index") < repeats);
+        capture["repeat_count"] = json!(repeats);
+        validate_declared_capture_plan(&capture).expect("internally complete repeats");
+        capture
+    };
+
+    evaluate_openslide_acceptance(&with_repeats("openslide", 5), &with_repeats("wsi_rs", 5))
+        .expect("five repeats");
+    for repeats in [4, 6] {
+        let error = evaluate_openslide_acceptance(
+            &with_repeats("openslide", repeats),
+            &with_repeats("wsi_rs", repeats),
+        )
+        .expect_err("only five repeats may be gated");
+
+        assert!(error.contains("exactly 5"), "{error}");
+        assert!(error.contains(&format!("found {repeats}")), "{error}");
+    }
+}
+
+#[test]
 fn cache_pressure_is_a_headline_and_critical_viewer_cell() {
     let openslide = engine_capture("openslide", 10_000, 20_000, 30_000, 1_000);
     let mut wsi_rs = engine_capture("wsi_rs", 5_000, 10_000, 15_000, 1_000);
@@ -557,13 +589,15 @@ fn openslide_comparison_rejects_a_missing_worker_cell() {
 
 fn headline_summary(benchmark_group: &str, ratio: f64) -> super::super::comparison::MetricSummary {
     super::super::comparison::MetricSummary {
-        slide_path: "fixture.svs".into(),
-        alias: "fixture".into(),
-        format: "fixture".into(),
-        benchmark_group: benchmark_group.into(),
-        workload: "pan_trace_l0".into(),
-        worker_count: 1,
-        metric: "p50_us",
+        cell: super::super::comparison::MetricKey {
+            slide_path: "fixture.svs".into(),
+            alias: "fixture".into(),
+            format: "fixture".into(),
+            benchmark_group: benchmark_group.into(),
+            workload: "pan_trace_l0".into(),
+            worker_count: 1,
+            metric: "p50_us",
+        },
         comparable_runs: 3,
         regressed_runs: 0,
         median_before: 10_000,

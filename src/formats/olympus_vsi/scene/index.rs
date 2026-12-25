@@ -1,5 +1,3 @@
-//! Validated ETS chunk records and their pyramid geometry.
-
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -55,8 +53,7 @@ impl EtsIndex {
         let mut max_z = 0u32;
         let mut max_c = 0u32;
         let mut max_t = 0u32;
-        // Keep scalar fields and reserved padding in one bounded read window.
-        // seek_relative consumes buffered padding without another file seek.
+        // seek_relative skips reserved padding inside the buffer without a file seek.
         let mut buffered = std::io::BufReader::with_capacity(8 * 1024, file);
         let file = &mut buffered;
         let mut coords = Vec::new();
@@ -132,10 +129,8 @@ impl EtsIndex {
         tile_width: u32,
         tile_height: u32,
     ) -> Result<Vec<EtsLevel>, WsiError> {
-        let max_level = self.max_level;
-        let tiles = &self.tiles;
-        let level_count = checked_ets_level_count(max_level)
-            .map_err(|message| WsiError::invalid_slide(path, message))?;
+        // `read` bounded every level index.
+        let level_count = self.max_level as usize + 1;
         let level_index_bytes = u64::try_from(level_count)
             .unwrap_or(u64::MAX)
             .saturating_mul(8);
@@ -152,7 +147,7 @@ impl EtsIndex {
         max_col_by_level.resize(level_count, 0u32);
         let mut max_row_by_level = level_extents()?;
         max_row_by_level.resize(level_count, 0u32);
-        for key in tiles.keys() {
+        for key in self.tiles.keys() {
             let idx = key.level as usize;
             max_col_by_level[idx] = max_col_by_level[idx].max(key.col);
             max_row_by_level[idx] = max_row_by_level[idx].max(key.row);
@@ -177,18 +172,9 @@ impl EtsIndex {
         Ok(levels)
     }
 
-    pub(super) fn axes(&self, path: &Path) -> Result<AxesShape, WsiError> {
-        let (max_z, max_c, max_t) = (self.max_z, self.max_c, self.max_t);
-        let axes = AxesShape {
-            z: checked_ets_axis_len(max_z, "z")
-                .map_err(|message| WsiError::invalid_slide(path, message))?,
-            c: checked_ets_axis_len(max_c, "c")
-                .map_err(|message| WsiError::invalid_slide(path, message))?,
-            t: checked_ets_axis_len(max_t, "t")
-                .map_err(|message| WsiError::invalid_slide(path, message))?,
-        };
-
-        Ok(axes)
+    /// `read` bounded every axis index, so the lengths cannot overflow.
+    pub(super) fn axes(&self) -> AxesShape {
+        AxesShape::new(self.max_z + 1, self.max_c + 1, self.max_t + 1)
     }
 }
 
@@ -213,9 +199,7 @@ pub(in crate::formats::olympus_vsi) fn checked_ets_axis_len(
             "ETS {name} index {max_index} exceeds the supported maximum {MAX_ETS_AXIS_INDEX}"
         ));
     }
-    max_index
-        .checked_add(1)
-        .ok_or_else(|| format!("ETS {name} axis length overflows"))
+    Ok(max_index + 1)
 }
 
 pub(in crate::formats::olympus_vsi) fn checked_ets_extent(

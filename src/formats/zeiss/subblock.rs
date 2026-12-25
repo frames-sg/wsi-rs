@@ -1,48 +1,18 @@
 use super::*;
 
-pub(super) fn bitmap_from_raw_uncompressed_subblock(raw: &RawSubBlock) -> Result<Bitmap, WsiError> {
-    if raw.info.compression != CziCompressionMode::UnCompressed {
-        return Err(WsiError::DisplayConversion(format!(
-            "unsupported Zeiss compression {}",
-            raw.info.compression.as_str()
-        )));
-    }
-    let Some(stride) =
-        (raw.info.stored_size.w as usize).checked_mul(raw.info.pixel_type.bytes_per_pixel())
-    else {
-        return Err(WsiError::DisplayConversion(
-            "Zeiss bitmap size overflow".into(),
-        ));
-    };
-    let Some(expected_len) = stride.checked_mul(raw.info.stored_size.h as usize) else {
-        return Err(WsiError::DisplayConversion(
-            "Zeiss bitmap size overflow".into(),
-        ));
-    };
-    if raw.data.len() != expected_len {
-        return Err(WsiError::DisplayConversion(format!(
-            "Zeiss uncompressed payload length {} does not match expected {expected_len}",
-            raw.data.len()
-        )));
-    }
-    Ok(Bitmap {
-        pixel_type: raw.info.pixel_type,
-        width: raw.info.stored_size.w,
-        height: raw.info.stored_size.h,
-        stride,
-        data: raw.data.clone(),
-    })
-}
-
 pub(super) fn bitmap_from_raw_subblock(
     raw: &RawSubBlock,
     limits: crate::SlideLimits,
 ) -> Result<Bitmap, WsiError> {
     if raw.info.compression == CziCompressionMode::UnCompressed {
-        return bitmap_from_raw_uncompressed_subblock(raw);
+        return Bitmap::new(
+            raw.info.pixel_type,
+            raw.info.stored_size.w,
+            raw.info.stored_size.h,
+            raw.data.clone(),
+        );
     }
-    // Embedded CZI attachment composition still uses the container's BGR bitmap.
-    // WSI composition consumes the codec's RGB tile directly.
+    // Bitmap composition expects BGR, but the decoders return RGB.
     let tile = tile_from_raw_subblock(raw, limits)?;
     let bgr = match &tile.data {
         CpuTileData::U8(values) => super::raster::swapping_red_and_blue::<_, 3>(values),
@@ -60,17 +30,14 @@ pub(super) fn bitmap_from_raw_subblock(
         }
     };
     Bitmap::new(raw.info.pixel_type, tile.width, tile.height, bgr)
-        .map_err(|e| WsiError::DisplayConversion(e.to_string()))
 }
 
+/// Decodes a compressed subblock. Callers copy uncompressed samples directly.
 pub(super) fn tile_from_raw_subblock(
     raw: &RawSubBlock,
     limits: crate::SlideLimits,
 ) -> Result<CpuTile, WsiError> {
     match raw.info.compression {
-        CziCompressionMode::UnCompressed => {
-            super::raster::bitmap_to_sample_buffer(bitmap_from_raw_uncompressed_subblock(raw)?)
-        }
         CziCompressionMode::Jpg => tile_from_raw_jpeg_subblock(raw),
         CziCompressionMode::JpgXr => tile_from_raw_jpegxr_subblock(raw, limits),
         other => Err(WsiError::DisplayConversion(format!(

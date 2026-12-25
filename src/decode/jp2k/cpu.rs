@@ -7,7 +7,6 @@ use super::output::sample_buffer_from_rgb8_bytes;
 use super::prepare::{prepare_jp2k_input_and_view, PreparedJp2kJob};
 use super::{codec_error, Jp2kColorSpace, Jp2kDecodeJob};
 use crate::core::types::CpuTile;
-use crate::decode::jp2k_backend::effective_output_colorspace;
 use crate::decode::jp2k_codestream::{
     codestream_header_from_view, validate_component_contract, validate_decoded_size,
 };
@@ -30,18 +29,13 @@ pub(crate) fn decode_jp2k_to_sample_buffer(
     )
 }
 
-/// Decodes `region`, in full-resolution coordinates, from the codestream's own
-/// reduced-resolution image. Each reduction level discards one wavelet level;
-/// nothing is resampled from a full decode. Only the region's output is
-/// bounded, so this reads regions of codestreams too large to decode whole. A
-/// `Serial` decode runs Tier-1 in bands as the inverse DWT reads them, holding
-/// one band of coefficients per sub-band.
-pub(crate) fn decode_jp2k_region_to_sample_buffer(
+/// Decodes `region`, in full-resolution coordinates, after discarding
+/// `reduction_levels` wavelet levels. Only the region's output is bounded, so
+/// regions of codestreams too large to decode whole stay readable.
+pub(super) fn decode_jp2k_region_to_sample_buffer(
     data: &[u8],
     region: Rect,
     reduction_levels: u8,
-    parallelism: CpuDecodeParallelism,
-    colorspace: Jp2kColorSpace,
 ) -> Result<CpuTile, WsiError> {
     let view = J2kView::parse(data).map_err(codec_error)?;
     let header = codestream_header_from_view(&view)?;
@@ -51,7 +45,7 @@ pub(crate) fn decode_jp2k_region_to_sample_buffer(
     let row_bytes = width as usize * J2kPixelFormat::Rgb8.bytes_per_pixel();
     let mut rgb = vec![0; row_bytes * height as usize];
     let mut decoder = J2kJp2kDecoder::from_view(view).map_err(codec_error)?;
-    decoder.set_cpu_decode_parallelism(parallelism);
+    decoder.set_cpu_decode_parallelism(CpuDecodeParallelism::Auto);
     decoder
         .decode_region_scaled_pow2_into(
             &mut J2kScratchPool::default(),
@@ -62,18 +56,10 @@ pub(crate) fn decode_jp2k_region_to_sample_buffer(
             reduction_levels,
         )
         .map_err(|err| WsiError::Jp2k(format!("j2k JP2K region decode failed: {err}")))?;
-    sample_buffer_from_rgb8_bytes(
-        rgb,
-        width,
-        height,
-        width,
-        height,
-        effective_output_colorspace(&header, colorspace),
-    )
+    sample_buffer_from_rgb8_bytes(rgb, width, height, width, height, Jp2kColorSpace::Rgb)
 }
 
-/// Dimensions of the whole image at `reduction_levels`, on the codestream's
-/// reference grid, image origin included.
+/// Reduced whole-image dimensions, accounting for the reference-grid origin.
 pub(crate) fn reduced_jp2k_dimensions(
     grid: &J2kReferenceGrid,
     reduction_levels: u8,
@@ -82,8 +68,7 @@ pub(crate) fn reduced_jp2k_dimensions(
     reduced_jp2k_region_dimensions(grid, Rect { x: 0, y: 0, w, h }, reduction_levels)
 }
 
-/// The reduced samples a decode of `region`, in full-resolution coordinates,
-/// covers at `reduction_levels`, as j2k decodes it.
+/// Reduced dimensions of `region`, given in full-resolution coordinates.
 fn reduced_jp2k_region_dimensions(
     grid: &J2kReferenceGrid,
     region: Rect,
@@ -99,8 +84,7 @@ fn reduced_jp2k_region_dimensions(
         })
 }
 
-/// [`reduced_jp2k_region_dimensions`] for a region that is decoded: its output
-/// must fit the decoded-image limit.
+/// Reduced region dimensions, checked against the decoded-image limit.
 pub(super) fn decoded_region_dimensions(
     grid: &J2kReferenceGrid,
     region: Rect,
@@ -111,12 +95,10 @@ pub(super) fn decoded_region_dimensions(
     Ok((width, height))
 }
 
-/// The deepest reduction every component and tile of this codestream decodes.
-/// j2k reports the ladder after tile and component coding-style overrides
-/// shorten the main header's. A level whose reduced image holds no samples,
-/// which a small image at an odd reference-grid origin can reach, is not
-/// offered. The top-left reduced sample is then decoded at that depth, so a
-/// codestream whose packets cannot be read fails when it is opened.
+/// The deepest reduction every component and tile supports, after coding-style
+/// overrides. Levels with no samples, possible for a small image at an odd
+/// reference-grid origin, are excluded. A nonzero depth is probed by decoding one
+/// sample, so unreadable packets fail at open.
 pub(crate) fn jp2k_decodable_reduction_levels(view: J2kView<'_>) -> Result<u8, WsiError> {
     let probe_error =
         |error: j2k::J2kError| WsiError::Jp2k(format!("j2k JP2K reduction probe failed: {error}"));
@@ -129,9 +111,8 @@ pub(crate) fn jp2k_decodable_reduction_levels(view: J2kView<'_>) -> Result<u8, W
     if levels == 0 {
         return Ok(0);
     }
-    // One full-resolution block of 2^levels per side, clamped to the image,
-    // spans exactly one reduced sample whatever the origin; a single pixel
-    // at (0, 0) covers none when the origin is not a multiple of 2^levels.
+    // A block of 2^levels per side covers exactly one reduced sample at any origin.
+    // A single pixel covers none when the origin is not a multiple of 2^levels.
     let side = 1_u32 << levels;
     let probe = Rect {
         x: 0,
@@ -171,7 +152,6 @@ fn decode_jp2k_to_sample_buffer_with_backend_and_parallelism(
     decode_with_decoder(&prepared, parallelism, decoder)
 }
 
-/// Whether the CPU decoder serves `backend`.
 pub(super) fn is_cpu_backend(backend: J2kBackendRequest) -> bool {
     match backend {
         J2kBackendRequest::Auto | J2kBackendRequest::Cpu => true,

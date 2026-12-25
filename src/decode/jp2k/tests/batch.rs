@@ -105,34 +105,6 @@ fn decode_batch_jp2k_preserves_order_and_per_tile_results() {
 }
 
 #[test]
-fn decode_batch_jp2k_reports_malformed_tile_without_losing_good_tiles() {
-    let codestream = include_bytes!("../../../../tests/fixtures/jp2k/rgb_nomct.j2k");
-    let header = parse_codestream_header(codestream).unwrap();
-    let jobs = [
-        Jp2kDecodeJob {
-            data: Cow::Borrowed(codestream),
-            expected_width: header.image_width,
-            expected_height: header.image_height,
-            rgb_color_space: true,
-            backend: J2kBackendRequest::Cpu,
-        },
-        Jp2kDecodeJob {
-            data: Cow::Borrowed(b"not j2k"),
-            expected_width: header.image_width,
-            expected_height: header.image_height,
-            rgb_color_space: true,
-            backend: J2kBackendRequest::Cpu,
-        },
-    ];
-
-    let decoded = decode_batch_jp2k(&jobs);
-
-    assert_eq!(decoded.len(), 2);
-    assert!(decoded[0].is_ok());
-    assert!(decoded[1].is_err());
-}
-
-#[test]
 fn decode_batch_jp2k_reports_tile_failures_as_j2k_codec_errors_at_every_batch_size() {
     let good = rgb_job(J2kBackendRequest::Cpu);
     let mut malformed = good.clone();
@@ -140,7 +112,6 @@ fn decode_batch_jp2k_reports_tile_failures_as_j2k_codec_errors_at_every_batch_si
     let mut device = good.clone();
     device.backend = J2kBackendRequest::Metal;
 
-    // One, two and three jobs take the three CPU batch routes.
     for count in 1..=3 {
         for (failing, reason) in [(&malformed, None), (&device, Some("device backend"))] {
             let mut jobs = vec![good.clone(); count];

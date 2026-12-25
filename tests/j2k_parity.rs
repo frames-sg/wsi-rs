@@ -1,5 +1,3 @@
-//! J2k CPU vs reference parity harness.
-
 mod support;
 
 use std::path::Path;
@@ -107,8 +105,6 @@ fn j2k_cpu_vs_reference_within_tolerance() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Level 0 is compared with `{stem}.ppm`; reduced level `k` with the
-/// independent OpenJPEG `-r k` decode in `{stem}.r{k}.ppm`.
 fn reference_ppm_path(codestream: &Path, level: u32) -> std::path::PathBuf {
     if level == 0 {
         return codestream.with_extension("ppm");

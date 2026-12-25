@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::limits::{checked_product_to_usize, MAX_COMPRESSED_INPUT_BYTES};
+use crate::core::positioned_file::PositionedFile;
 
 pub(super) struct CachedMiraxFile {
     pub(super) file: File,
@@ -21,14 +22,30 @@ fn cached_file<'a>(
     Ok(files.get_mut(path).expect("MIRAX cached file was inserted"))
 }
 
-pub(super) fn read_record_bytes(record: &MiraxRecord) -> Result<Vec<u8>, WsiError> {
-    read_record_bytes_fields(&record.path, record.offset, record.len)
+pub(super) fn read_record_bytes(
+    file: &PositionedFile,
+    record: &MiraxRecord,
+    limit: u64,
+) -> Result<Vec<u8>, WsiError> {
+    let len = checked_product_to_usize(&[record.len], limit, "MIRAX record")
+        .map_err(|message| WsiError::invalid_slide(&record.path, message))?;
+    let mut bytes = vec![0; len];
+    file.read_exact_at(&mut bytes, record.offset)
+        .map_err(|source| WsiError::io_with_path(&record.path, source))?;
+    Ok(bytes)
+}
+
+pub(super) fn open_and_read_record(record: &MiraxRecord, limit: u64) -> Result<Vec<u8>, WsiError> {
+    let file =
+        File::open(&record.path).map_err(|source| WsiError::io_with_path(&record.path, source))?;
+    read_record_bytes(&PositionedFile::new(file), record, limit)
 }
 
 pub(super) fn read_jpeg_dimensions_from_record(
     path: &Path,
     quickhash_files: &mut HashMap<PathBuf, CachedMiraxFile>,
     record: &MiraxRecord,
+    encoded_unit_bytes: u64,
 ) -> Result<(u32, u32), WsiError> {
     let file = &mut cached_file(quickhash_files, &record.path)?.file;
     seek_to(file, &record.path, record.offset)?;
@@ -41,7 +58,8 @@ pub(super) fn read_jpeg_dimensions_from_record(
         return Ok(dimensions);
     }
 
-    jpeg_dimensions(&read_record_bytes(record)?).map_err(|err| {
+    let limit = MAX_COMPRESSED_INPUT_BYTES.min(encoded_unit_bytes);
+    jpeg_dimensions(&open_and_read_record(record, limit)?).map_err(|err| {
         WsiError::invalid_slide(
             path,
             format!(
@@ -50,30 +68,6 @@ pub(super) fn read_jpeg_dimensions_from_record(
             ),
         )
     })
-}
-
-pub(super) fn read_record_bytes_fields(
-    path: &Path,
-    offset: u64,
-    len: u64,
-) -> Result<Vec<u8>, WsiError> {
-    let file = File::open(path).map_err(|source| WsiError::io_with_path(path, source))?;
-    read_record_bytes_from_file_with_limit(&file, path, offset, len, MAX_COMPRESSED_INPUT_BYTES)
-}
-
-pub(super) fn read_record_bytes_from_file_with_limit(
-    file: &File,
-    path: &Path,
-    offset: u64,
-    len: u64,
-    limit: u64,
-) -> Result<Vec<u8>, WsiError> {
-    let len = checked_product_to_usize(&[len], limit, "MIRAX record")
-        .map_err(|message| WsiError::invalid_slide(path, message))?;
-    let mut buf = vec![0u8; len];
-    crate::core::positioned_file::read_exact_at(file, &mut buf, offset)
-        .map_err(|source| WsiError::io_with_path(path, source))?;
-    Ok(buf)
 }
 
 pub(super) fn quickhash_file_part_cached(
@@ -108,43 +102,14 @@ pub(super) fn quickhash_file_part_cached(
     }
     seek_to(file, path, offset)?;
 
-    let mut staged = quickhash.clone();
-    let mut remaining = len;
     let mut buf = [0u8; MIRAX_QUICKHASH_READ_BUFFER_BYTES];
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        let read = file
-            .read(&mut buf[..to_read])
-            .map_err(|source| WsiError::io_with_path(path, source))?;
-        if read == 0 {
-            return Err(WsiError::io_with_path(
-                path,
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "MIRAX quickhash range at offset {offset} requires {len} bytes; {} bytes remain unread",
-                        remaining
-                    ),
-                ),
-            ));
-        }
-        staged.update(&buf[..read]);
-        remaining -= read as u64;
-    }
-    *quickhash = staged;
-    Ok(())
-}
-
-pub(super) fn rgb_image_to_sample_buffer(image: image::RgbImage) -> CpuTile {
-    CpuTile::new(
-        image.width(),
-        image.height(),
-        3,
-        ColorSpace::Rgb,
-        CpuTileLayout::Interleaved,
-        CpuTileData::u8(image.into_raw()),
-    )
-    .expect("RGB image dimensions must match")
+    quickhash
+        .hash_exact(file, len, &mut buf, |unread| {
+            format!(
+                "MIRAX quickhash range at offset {offset} requires {len} bytes; {unread} bytes remain unread"
+            )
+        })
+        .map_err(|source| WsiError::io_with_path(path, source))
 }
 
 pub(super) fn parse_image_format(value: &str) -> Result<MiraxImageFormat, WsiError> {
@@ -162,7 +127,6 @@ pub(super) fn bgr_to_rgb(bgr: u32) -> u32 {
     ((bgr << 16) & 0x00FF0000) | (bgr & 0x0000FF00) | ((bgr >> 16) & 0x000000FF)
 }
 
-/// The value of `key`, which the group must hold.
 fn required_ini_value<'a>(
     path: &Path,
     group: &'a HashMap<String, String>,
@@ -253,7 +217,6 @@ pub(super) fn read_exact_string(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Moves `file` to `offset` from its start, naming `path` in the error.
 pub(super) fn seek_to(file: &mut impl Seek, path: &Path, offset: u64) -> Result<(), WsiError> {
     file.seek(SeekFrom::Start(offset))
         .map_err(|source| WsiError::io_with_path(path, source))?;

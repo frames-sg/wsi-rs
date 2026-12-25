@@ -11,10 +11,6 @@ impl SlideReader for AdmittedReader<'_, '_> {
         self.source.dataset()
     }
 
-    fn tile_codec_kind(&self, req: &TileRequest) -> TileCodecKind {
-        self.source.tile_codec_kind(req)
-    }
-
     fn read_tile_cpu(&self, req: &TileRequest) -> Result<CpuTile, WsiError> {
         crate::core::batch::exactly_one(
             self.read_tiles_cpu(std::slice::from_ref(req))?,

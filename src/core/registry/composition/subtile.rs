@@ -6,14 +6,12 @@ use crate::error::WsiError;
 /// Pixman's 8-bit bilinear filter keeps 7 fractional weight bits.
 const BILINEAR_INTERPOLATION_BITS: u32 = 7;
 
-/// Copies the `size` window at fractional `origin` out of an opaque RGB8
-/// source the way OpenSlide crops a Ventana subtile: Cairo lacks source
-/// clipping, so it bilinearly paints the translated source OVER a clear
-/// `ceil(width) x ceil(height)` ARGB32 surface. Pixman runs that composite on
-/// its 8-bit path, so samples use 7-bit weights and truncate, and samples
-/// past the source edge lose coverage. A fully covered surface is returned as
-/// RGB; otherwise the result is straight-alpha RGBA, which region composition
-/// treats as coverage.
+/// Cairo lacks source clipping, so OpenSlide crops a Ventana subtile by
+/// bilinearly painting the translated source OVER a clear ARGB32 surface of
+/// `size`, the subtile size rounded up. Pixman's 8-bit path truncates samples
+/// with 7-bit weights, and samples past the source edge lose coverage. Returns
+/// RGB when fully covered, otherwise straight-alpha RGBA that region
+/// composition treats as coverage.
 pub(crate) fn cairo_subtile_surface_u8(
     source: &CpuTile,
     origin: (f64, f64),
@@ -34,8 +32,7 @@ pub(crate) fn cairo_subtile_surface_u8(
             size.0, size.1, origin.0, origin.1
         )));
     }
-    // Cairo places the source at -origin, splitting the translation between
-    // Pixman's integer offset and a 16.16 transform.
+    // Cairo places the source at -origin.
     let dest = (
         cairo_bilinear_destination(-origin.0),
         cairo_bilinear_destination(-origin.1),

@@ -30,20 +30,6 @@ fn pixel_format_reports_layout_metadata_for_all_variants() {
 }
 
 #[test]
-fn sample_buffer_new_valid() {
-    let buf = CpuTile::new(
-        2,
-        1,
-        3,
-        ColorSpace::Rgb,
-        CpuTileLayout::Interleaved,
-        CpuTileData::u8(vec![0; 6]),
-    );
-    assert!(buf.is_ok());
-    assert_eq!(buf.unwrap().width, 2);
-}
-
-#[test]
 fn cpu_tile_accessors_expose_validated_metadata() {
     let tile = CpuTile::new(
         2,
@@ -127,5 +113,3 @@ fn sample_buffer_new_overflow_dimensions() {
     );
     assert!(buf.is_err());
 }
-
-// --- Direct to_rgb() paths ---

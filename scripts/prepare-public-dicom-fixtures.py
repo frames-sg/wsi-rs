@@ -103,10 +103,8 @@ def main():
                 raise ValueError("expected explicit-VR encapsulated Pixel Data")
             frames = generate_frames(source, number_of_frames=int(header.NumberOfFrames))
             if codec == "jpeg":
-                # The scanner mixed baseline and progressive frames in this
-                # object. Its progressive frames are background tiles. This
-                # fixture covers that real encoded process/container boundary;
-                # the existing generated JPEG tests cover varied-color scans.
+                # This scanner mixed baseline and progressive frames in the same object.
+                # Only background tiles were progressive. Generated JPEG tests cover varied colors.
                 for frame_index, frame in enumerate(frames):
                     candidate = Image.open(io.BytesIO(frame))
                     if candidate.info.get("progressive"):
@@ -114,9 +112,8 @@ def main():
                 else:
                     raise ValueError("no progressive frame in the source object")
             else:
-                # The matrix center lies between tissue pieces. A substantial
-                # compressed tile selects tissue; the independent decode below
-                # separately verifies that the pixels are actually varied.
+                # The matrix center misses tissue. Pick a large frame and verify
+                # that its decoded pixels vary.
                 frame_index, frame = next(
                     (index, value) for index, value in enumerate(frames) if len(value) > 65536
                 )

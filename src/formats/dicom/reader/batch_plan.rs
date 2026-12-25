@@ -1,3 +1,4 @@
+use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::core::read_control::check_cancelled_opt;
@@ -17,7 +18,6 @@ pub(super) struct DicomResolvedBatchFrame {
     pub(super) frame_index: u32,
     pub(super) actual_width: u32,
     pub(super) actual_height: u32,
-    pub(super) cache_decoded_frame: bool,
 }
 
 pub(super) enum DicomResolvedBatchPlanEntry {
@@ -32,18 +32,14 @@ pub(super) enum DicomResolvedBatchPlanEntry {
 pub(super) enum DicomBatchPlanMode {
     Cpu,
     #[cfg(any(feature = "metal", feature = "cuda"))]
-    Device {
-        requires_device: bool,
-    },
+    Device,
 }
 
-pub(super) type DicomFrameBytes = (DicomResolvedBatchFrame, Arc<Vec<u8>>);
-
-#[derive(Clone, Copy)]
-pub(super) enum DicomFrameBatchKind {
-    Cpu,
-    #[cfg(any(feature = "metal", feature = "cuda"))]
-    Device,
+pub(super) struct DicomFrameBytes {
+    pub(super) meta: DicomResolvedBatchFrame,
+    pub(super) bytes: Arc<Vec<u8>>,
+    /// Based on the estimated decoded size of this image's batch.
+    pub(super) cache_decoded_frame: bool,
 }
 
 pub(super) struct DicomBatchPlanner<'a> {
@@ -78,7 +74,7 @@ impl<'a> DicomBatchPlanner<'a> {
             .map_err(|error| match self.mode {
                 DicomBatchPlanMode::Cpu => error,
                 #[cfg(any(feature = "metal", feature = "cuda"))]
-                DicomBatchPlanMode::Device { .. } => WsiError::Unsupported {
+                DicomBatchPlanMode::Device => WsiError::Unsupported {
                     reason: format!(
                         "tile ({},{}) out of range for DICOM device decode",
                         req.col, req.row
@@ -88,12 +84,7 @@ impl<'a> DicomBatchPlanner<'a> {
         let (actual_width, actual_height) = level.actual_tile_dimensions(col, row);
         let Some((image, frame_index)) = level.frame_for_tile(col, row) else {
             #[cfg(any(feature = "metal", feature = "cuda"))]
-            if matches!(
-                self.mode,
-                DicomBatchPlanMode::Device {
-                    requires_device: true
-                }
-            ) {
+            if matches!(self.mode, DicomBatchPlanMode::Device) {
                 return Err(WsiError::Unsupported {
                     reason:
                         "DICOM device batch cannot return CPU black tile for sparse missing tile"
@@ -107,8 +98,7 @@ impl<'a> DicomBatchPlanner<'a> {
         };
 
         #[cfg(any(feature = "metal", feature = "cuda"))]
-        if matches!(self.mode, DicomBatchPlanMode::Device { .. })
-            && !_is_device_decodable(image.as_ref())
+        if matches!(self.mode, DicomBatchPlanMode::Device) && !_is_device_decodable(image.as_ref())
         {
             return Ok(DicomResolvedBatchPlanEntry::Skipped);
         }
@@ -125,17 +115,9 @@ impl<'a> DicomBatchPlanner<'a> {
                 }
             }
             #[cfg(any(feature = "metal", feature = "cuda"))]
-            DicomBatchPlanMode::Device { requires_device } => {
+            DicomBatchPlanMode::Device => {
                 if image.samples_per_pixel != 3 {
                     return Ok(DicomResolvedBatchPlanEntry::Skipped);
-                }
-                if !requires_device {
-                    if let Some(cached) = image.cached_decoded_frame(frame_index) {
-                        return Ok(DicomResolvedBatchPlanEntry::CachedFrame(
-                            slot,
-                            cached.as_ref().clone(),
-                        ));
-                    }
                 }
             }
         }
@@ -148,15 +130,21 @@ impl<'a> DicomBatchPlanner<'a> {
                 frame_index,
                 actual_width,
                 actual_height,
-                cache_decoded_frame: true,
             },
         ))
     }
 }
 
-/// `items` grouped by the image each belongs to, images in first-seen order.
-/// A batch reads each image's frames together, and admission sizes the read
-/// the same way.
+/// Equal for repeated requests. Batch reads and admission must drop the same
+/// duplicates.
+pub(super) fn request_key(req: &TileRequest) -> impl Eq + Hash {
+    (
+        req.scene, req.series, req.level, req.plane, req.col, req.row,
+    )
+}
+
+/// Groups in first-seen image order. Batch reads and admission must group
+/// frames the same way.
 pub(super) fn group_by_image<T>(
     items: impl IntoIterator<Item = (Arc<DicomImage>, T)>,
 ) -> Vec<(Arc<DicomImage>, Vec<T>)> {
@@ -175,20 +163,21 @@ pub(super) fn group_by_image<T>(
 
 pub(super) fn attach_encapsulated_frame_bytes(
     metas: Vec<DicomResolvedBatchFrame>,
-    cache_result: bool,
     control: Option<&crate::ReadControl>,
-    batch_kind: DicomFrameBatchKind,
+    mode: DicomBatchPlanMode,
 ) -> Result<Vec<DicomFrameBytes>, WsiError> {
     check_cancelled_opt(control)?;
+    let cache_result = match mode {
+        DicomBatchPlanMode::Cpu => false,
+        #[cfg(any(feature = "metal", feature = "cuda"))]
+        DicomBatchPlanMode::Device => true,
+    };
     let groups = group_by_image(metas.into_iter().map(|meta| (meta.image.clone(), meta)));
 
     let mut jobs = Vec::new();
-    for (image, mut metas) in groups {
+    for (image, metas) in groups {
         check_cancelled_opt(control)?;
         let cache_decoded_frame = image.should_cache_decoded_frames_for_batch(metas.len());
-        for meta in &mut metas {
-            meta.cache_decoded_frame = cache_decoded_frame;
-        }
         let frame_indices = metas
             .iter()
             .map(|meta| meta.frame_index)
@@ -208,21 +197,25 @@ pub(super) fn attach_encapsulated_frame_bytes(
                 let req = &meta.req;
                 WsiError::tile_read(
                     req,
-                    match batch_kind {
-                        DicomFrameBatchKind::Cpu => {
+                    match mode {
+                        DicomBatchPlanMode::Cpu => {
                             format!("DICOM batch frame {frame_index} was not extracted")
                         }
                         #[cfg(any(feature = "metal", feature = "cuda"))]
-                        DicomFrameBatchKind::Device => {
+                        DicomBatchPlanMode::Device => {
                             format!("DICOM device batch frame {frame_index} was not extracted")
                         }
                     },
                 )
             })?;
-            jobs.push((meta, bytes));
+            jobs.push(DicomFrameBytes {
+                meta,
+                bytes,
+                cache_decoded_frame,
+            });
         }
     }
-    jobs.sort_by_key(|(meta, _)| meta.slot);
+    jobs.sort_by_key(|job| job.meta.slot);
     check_cancelled_opt(control)?;
     Ok(jobs)
 }

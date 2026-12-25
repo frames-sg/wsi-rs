@@ -1,4 +1,3 @@
-//! JPEG XR container-to-codec adapter. Entropy and reconstruction belong to jxr.
 use jxr::{
     AlphaMode, ChannelLayout, ColorFormat, DecodeLimits, DecodeRequest, DecodedSamples, JxrView,
 };
@@ -103,9 +102,8 @@ pub(crate) fn decode_jpegxr(
             max_host_allocation_bytes: codec_budget,
             ..DecodeLimits::default()
         });
-    // Keep JPEG XR's nested Rayon stages inside the process codec pool. A
-    // plain caller may hold slide admission while global Rayon workers are
-    // blocked on the same slide; dispatching here prevents that wait cycle.
+    // Run JPEG XR's nested Rayon stages in the codec pool. Otherwise a caller holding
+    // slide admission could wait on global Rayon workers blocked on the same slide.
     let decoded =
         crate::core::batch::install_codec_cpu(|| view.decoder().decode(&request)).map_err(error)?;
     decoded.validate_layout().map_err(error)?;

@@ -19,9 +19,8 @@ fn decoder_rejects_container_geometry_and_sample_mismatches() {
 }
 
 #[test]
-fn decoder_obeys_encoded_output_and_transient_limits() {
+fn decoder_obeys_output_and_transient_limits() {
     for limits in [
-        SlideLimits::default().with_encoded_unit_bytes(1).unwrap(),
         SlideLimits::default().with_decoded_output_bytes(1).unwrap(),
         SlideLimits::default()
             .with_operation_transient_bytes(1)

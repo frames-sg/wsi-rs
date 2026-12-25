@@ -6,19 +6,16 @@ use std::sync::Weak;
 
 mod parse;
 
-/// Indexes held by open MIRAX handles. Entries are few and `SlideLimits` is
-/// not `Hash`, so lookup is linear.
+/// Entries are few and `SlideLimits` is not `Hash`, so lookup is linear.
 static SHARED_INDEXES: Mutex<Vec<(MiraxShareKey, Weak<MiraxShared>)>> = Mutex::new(Vec::new());
 
-/// The files a MIRAX index was parsed from and the limits it was validated
-/// under. Keying on the complete limits means an index parsed under looser
-/// limits never serves a stricter open.
+/// Includes the complete limits so an index parsed under looser limits never
+/// serves a stricter open.
 #[derive(PartialEq, Eq)]
 struct MiraxShareKey {
     limits: crate::SlideLimits,
     /// Data file paths as Slidedat.ini resolved them, which records retain.
     datafile_paths: Vec<PathBuf>,
-    /// Slidedat.ini, the index and every data file.
     identities: Vec<FileIdentity>,
 }
 
@@ -58,8 +55,8 @@ fn shared_index(key: &MiraxShareKey) -> Option<Arc<MiraxShared>> {
         .and_then(|(_, shared)| shared.upgrade())
 }
 
-/// Registers a freshly parsed index. When a concurrent open registered the
-/// same key first, returns that one so only one copy stays alive.
+/// When a concurrent open registered the same key first, returns that index
+/// so only one copy stays alive.
 fn register_shared_index(key: MiraxShareKey, shared: MiraxShared) -> Arc<MiraxShared> {
     let mut registry = SHARED_INDEXES
         .lock()
@@ -143,39 +140,33 @@ impl MiraxSlide {
                     MiraxImageFormat::Bmp24 => image::ImageFormat::Bmp,
                     MiraxImageFormat::Jpeg => unreachable!("JPEG uses the first-party codec"),
                 };
-                let image = image::load_from_memory_with_format(&bytes, image_format)
-                    .map_err(|err| {
-                        WsiError::DisplayConversion(format!("failed to decode MIRAX image: {err}"))
-                    })?
-                    .to_rgb8();
+                let decode_error = |err: image::ImageError| {
+                    WsiError::DisplayConversion(format!("failed to decode MIRAX image: {err}"))
+                };
+                // Reject a mismatched header before allocating its pixels.
+                let (width, height) =
+                    image::ImageReader::with_format(std::io::Cursor::new(&bytes), image_format)
+                        .into_dimensions()
+                        .map_err(decode_error)?;
                 if let Some((expected_width, expected_height)) = expected_dimensions {
-                    if image.width() != expected_width || image.height() != expected_height {
+                    if (width, height) != (expected_width, expected_height) {
                         return Err(WsiError::DisplayConversion(format!(
                             "MIRAX image dimensions mismatch: expected {}x{}, got {}x{}",
-                            expected_width,
-                            expected_height,
-                            image.width(),
-                            image.height()
+                            expected_width, expected_height, width, height
                         )));
                     }
                 }
-                Ok(rgb_image_to_sample_buffer(image))
+                let image = image::load_from_memory_with_format(&bytes, image_format)
+                    .map_err(decode_error)?
+                    .to_rgb8();
+                CpuTile::from_u8_interleaved(width, height, 3, ColorSpace::Rgb, image.into_raw())
             }
         }
     }
 
     pub(super) fn read_record_bytes(&self, record: &MiraxRecord) -> Result<Vec<u8>, WsiError> {
         let file = self.open_file_handle(&record.path)?;
-        let len = crate::core::limits::checked_product_to_usize(
-            &[record.len],
-            self.encoded_unit_bytes,
-            "MIRAX record",
-        )
-        .map_err(|message| WsiError::invalid_slide(&record.path, message))?;
-        let mut bytes = vec![0; len];
-        file.read_exact_at(&mut bytes, record.offset)
-            .map_err(|source| WsiError::io_with_path(&record.path, source))?;
-        Ok(bytes)
+        read_record_bytes(&file, record, self.encoded_unit_bytes)
     }
 
     fn open_file_handle(

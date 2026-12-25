@@ -1,30 +1,25 @@
 use super::model::VmsJpeg;
 use super::*;
+use crate::core::limits::{ensure_within, reserved_vec};
 use crate::decode::jpeg::frame::{
     disable_jpeg_restart_interval, jpeg_mcu_dimensions, jpeg_segment_color_hint,
-    JpegBitstreamColorHint,
+    jpeg_sof_dimensions, jpeg_sof_sampling, JpegBitstreamColorHint,
 };
-use crate::decode::jpeg::{log_recovered_jpeg, slide_jpeg_decode_options};
+use crate::decode::jpeg::{decode_jpeg_view, slide_jpeg_decode_options};
 use memchr::memchr;
 
 const JPEG_HEADER_MAX_BYTES: usize = 1 << 20;
 const JPEG_SCAN_CHUNK_BYTES: usize = 64 << 10;
-const MAX_VMS_TILE_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+
 impl VmsJpeg {
     pub(super) fn parse_with_private_cache_budget(
         path: &Path,
         row_starts: Vec<Option<u64>>,
         private_cache_budget: &mut PrivateCacheBudget,
-        encoded_unit_bytes: u64,
+        budget: &OpenBudget,
     ) -> Result<Self, WsiError> {
         let header = Self::read_header(path)?;
-        Self::from_header(
-            path,
-            header,
-            row_starts,
-            private_cache_budget,
-            encoded_unit_bytes,
-        )
+        Self::from_header(path, header, row_starts, private_cache_budget, budget)
     }
 
     pub(super) fn read_header(path: &Path) -> Result<VmsJpegHeader, WsiError> {
@@ -41,39 +36,34 @@ impl VmsJpeg {
         header: VmsJpegHeader,
         row_starts: Vec<Option<u64>>,
         private_cache_budget: &mut PrivateCacheBudget,
-        encoded_unit_bytes: u64,
+        budget: &OpenBudget,
     ) -> Result<Self, WsiError> {
+        let limits = budget.limits();
         let geometry = header.geometry;
         let tiles_across = geometry.width.div_ceil(geometry.tile_width);
         let tiles_down = geometry.height.div_ceil(geometry.tile_height);
-        let tile_count = checked_vms_tile_count(path, tiles_across, tiles_down)?;
-        let mut unreliable_mcu_starts = Vec::new();
-        unreliable_mcu_starts
-            .try_reserve_exact(tile_count)
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "VMS JPEG tile index",
-                requested: MAX_VMS_TILE_INDEX_BYTES,
-                limit: MAX_VMS_TILE_INDEX_BYTES,
-            })?;
-        unreliable_mcu_starts.resize(tile_count, None);
+        let (tile_count, index_bytes) =
+            retain_vms_tile_index(path, tiles_across, tiles_down, budget)?;
+        let unknown_starts = || -> Result<Vec<Option<u64>>, WsiError> {
+            let mut starts = reserved_vec(
+                tile_count,
+                "VMS JPEG tile index",
+                index_bytes,
+                limits.tile_index_bytes(),
+            )?;
+            starts.resize(tile_count, None);
+            Ok(starts)
+        };
+        let mut unreliable_mcu_starts = unknown_starts()?;
         for (row, offset) in row_starts.into_iter().enumerate().take(tiles_down as usize) {
             let idx = row * tiles_across as usize;
             if idx < unreliable_mcu_starts.len() {
                 unreliable_mcu_starts[idx] = offset;
             }
         }
-        let mut mcu_starts = Vec::new();
-        mcu_starts
-            .try_reserve_exact(tile_count)
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "VMS JPEG tile index",
-                requested: MAX_VMS_TILE_INDEX_BYTES,
-                limit: MAX_VMS_TILE_INDEX_BYTES,
-            })?;
-        mcu_starts.resize(tile_count, None);
-        if !mcu_starts.is_empty() {
-            mcu_starts[0] = Some(header.scan_data_offset);
-        }
+        let mut mcu_starts = unknown_starts()?;
+        // A parsed header has nonzero dimensions, so there is always a first tile.
+        mcu_starts[0] = Some(header.header.len() as u64);
         let scan_file = header.file;
         #[cfg(unix)]
         let payload_file = scan_file
@@ -91,8 +81,7 @@ impl VmsJpeg {
             _ => EncodedTilePhotometricInterpretation::YbrFull422,
         };
         Ok(Self {
-            path: path.to_path_buf(),
-            location_path: Arc::from(path),
+            path: Arc::from(path),
             codec: EncodedCodec::new(
                 Compression::Jpeg,
                 8,
@@ -117,11 +106,10 @@ impl VmsJpeg {
                 private_cache_budget.allocate_share(),
             )),
             comment: header.comment,
-            encoded_unit_bytes,
+            encoded_unit_bytes: limits.encoded_unit_bytes(),
         })
     }
 
-    /// Size of tile (`tile_col`, `tile_row`) of this JPEG, clipped to its edge.
     pub(super) fn tile_size(&self, tile_col: u32, tile_row: u32) -> (u32, u32) {
         (
             self.tile_width
@@ -167,22 +155,16 @@ impl VmsJpeg {
             slide_jpeg_decode_options(j2k_jpeg::ColorTransform::Auto),
         )
         .map_err(|err| WsiError::Jpeg(err.to_string()))?;
-        let decoder =
-            J2kJpegDecoder::from_view(view).map_err(|err| WsiError::Jpeg(err.to_string()))?;
         let roi = J2kRect {
             x: 0,
             y: 0,
             w: width,
             h: height,
         };
-        let (pixels, outcome) = decoder
-            .decode_request(J2kJpegDecodeRequest::region_scaled(
-                J2kPixelFormat::Rgb8,
-                roi,
-                scale,
-            ))
-            .map_err(|err| WsiError::Jpeg(err.to_string()))?;
-        log_recovered_jpeg(&outcome);
+        let (pixels, _) = decode_jpeg_view(
+            view,
+            J2kJpegDecodeRequest::region_scaled(J2kPixelFormat::Rgb8, roi, scale),
+        )?;
         let scale_denom = scale.denominator();
         let width = width.div_ceil(scale_denom);
         let height = height.div_ceil(scale_denom);
@@ -202,8 +184,7 @@ impl VmsJpeg {
         Ok(tile)
     }
 
-    /// A standalone JPEG of one tile: [`Self::tile_prefix`], the tile's
-    /// restart interval, and EOI in place of the trailing marker.
+    /// Returns a standalone JPEG whose trailing marker is replaced by EOI.
     pub(super) fn tile_jpeg_bytes(
         &self,
         tile_index: usize,
@@ -217,15 +198,15 @@ impl VmsJpeg {
             prefix.len(),
             self.encoded_unit_bytes,
         )?;
-        let mut tile = Vec::new();
-        tile.try_reserve_exact(prefix.len() + data_len)
-            .map_err(|_| WsiError::ResourceLimit {
-                resource: "VMS JPEG tile",
-                requested: (prefix.len() + data_len) as u64,
-                limit: self.encoded_unit_bytes,
-            })?;
+        let tile_len = prefix.len() + data_len;
+        let mut tile = reserved_vec(
+            tile_len,
+            "VMS JPEG tile",
+            tile_len as u64,
+            self.encoded_unit_bytes,
+        )?;
         tile.extend_from_slice(&prefix);
-        tile.resize(prefix.len() + data_len, 0);
+        tile.resize(tile_len, 0);
         self.payload_file
             .read_exact_at(&mut tile[prefix.len()..], start)
             .map_err(|source| WsiError::io_with_path(&self.path, source))?;
@@ -240,8 +221,7 @@ impl VmsJpeg {
         Ok(tile)
     }
 
-    /// The file header for a `width` x `height` tile: SOF patched to the
-    /// tile size and the restart interval removed, since a tile is exactly
+    /// The file header with the restart interval zeroed, because a tile is exactly
     /// one restart interval.
     pub(super) fn tile_prefix(&self, width: u32, height: u32) -> Result<Arc<[u8]>, WsiError> {
         let shape =
@@ -256,9 +236,8 @@ impl VmsJpeg {
         Ok(Arc::clone(self.tile_prefixes[shape].get_or_init(|| prefix)))
     }
 
-    /// Entropy bytes of one tile: from the byte after the previous restart
-    /// marker to the end of its own trailing marker (RSTn, or EOI for the
-    /// last tile), found through the lazy restart-marker index.
+    /// The end includes the trailing RSTn marker. The last tile runs to the end
+    /// of the file.
     pub(super) fn checked_tile_entropy_bounds(
         &self,
         tile_index: usize,
@@ -308,36 +287,27 @@ impl VmsJpeg {
         if target >= starts.len() || starts[target].is_some() {
             return Ok(());
         }
-        if starts[0].is_none() {
-            starts[0] = Some(self.header.len() as u64);
-        }
 
         let mut first_good = target;
-        loop {
-            if starts[first_good].is_some() {
-                break;
+        let offset = loop {
+            if let Some(offset) = starts[first_good] {
+                break offset;
             }
             if let Some(offset) = self
                 .unreliable_mcu_starts
                 .get(first_good)
                 .and_then(|offset| *offset)
             {
-                if first_good == 0 || self.valid_recorded_restart_offset(offset)? {
+                if self.valid_recorded_restart_offset(offset)? {
                     starts[first_good] = Some(offset);
-                    break;
+                    break offset;
                 }
             }
-            if first_good == 0 {
-                starts[0] = Some(self.header.len() as u64);
-                break;
-            }
-            first_good -= 1;
-        }
-
-        let Some(offset) = starts[first_good] else {
-            return Err(WsiError::Jpeg(format!(
-                "missing VMS JPEG known MCU start before tile {target}"
-            )));
+            first_good = first_good.checked_sub(1).ok_or_else(|| {
+                WsiError::Jpeg(format!(
+                    "missing VMS JPEG known MCU start before tile {target}"
+                ))
+            })?;
         };
         if first_good == target {
             return Ok(());
@@ -364,10 +334,8 @@ impl VmsJpeg {
     }
 
     fn valid_recorded_restart_offset(&self, offset: u64) -> Result<bool, WsiError> {
-        if offset == self.header.len() as u64 {
-            return Ok(true);
-        }
-        if offset < 2 || offset > self.file_len {
+        // The two-byte marker before the offset must lie inside the scan.
+        if offset < self.header.len() as u64 + 2 || offset > self.file_len {
             return Ok(false);
         }
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
@@ -380,26 +348,24 @@ impl VmsJpeg {
     }
 }
 
-fn checked_vms_tile_count(
+/// Charges both offset vectors to `budget` and returns the tile count with their
+/// total size in bytes.
+fn retain_vms_tile_index(
     path: &Path,
     tiles_across: u32,
     tiles_down: u32,
-) -> Result<usize, WsiError> {
+    budget: &OpenBudget,
+) -> Result<(usize, u64), WsiError> {
+    let overflow = || WsiError::invalid_slide(path, "VMS JPEG tile index size overflow");
     // Both factors are u32, so their product always fits in u64.
     let tile_count = u64::from(tiles_across) * u64::from(tiles_down);
     let index_bytes = tile_count
         .checked_mul(2)
         .and_then(|count| count.checked_mul(std::mem::size_of::<Option<u64>>() as u64))
-        .ok_or_else(|| WsiError::invalid_slide(path, "VMS JPEG tile index size overflow"))?;
-    if index_bytes > MAX_VMS_TILE_INDEX_BYTES {
-        return Err(WsiError::ResourceLimit {
-            resource: "VMS JPEG tile index",
-            requested: index_bytes,
-            limit: MAX_VMS_TILE_INDEX_BYTES,
-        });
-    }
-    // The byte budget above bounds this well below usize::MAX even on 32-bit.
-    Ok(tile_count as usize)
+        .ok_or_else(overflow)?;
+    budget.retain_index(index_bytes)?;
+    let tile_count = usize::try_from(tile_count).map_err(|_| overflow())?;
+    Ok((tile_count, index_bytes))
 }
 
 fn checked_vms_entropy_len_with_limit(
@@ -412,15 +378,17 @@ fn checked_vms_entropy_len_with_limit(
     let total_len = segment_len
         .checked_add(header_len)
         .ok_or_else(|| WsiError::Jpeg("VMS JPEG tile length overflow".into()))?;
-    if total_len > limit {
-        return Err(WsiError::ResourceLimit {
-            resource: "VMS JPEG tile",
-            requested: total_len,
-            limit,
-        });
-    }
+    let limit = limit.min(usize::MAX as u64);
+    ensure_within("VMS JPEG tile", total_len, limit)?;
     // The compressed-input budget above is below the 32-bit address-space limit.
     Ok(segment_len as usize)
+}
+
+pub(super) struct JpegTileGeometry {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) tile_width: u32,
+    pub(super) tile_height: u32,
 }
 
 pub(super) struct VmsJpegHeader {
@@ -429,7 +397,6 @@ pub(super) struct VmsJpegHeader {
     pub(super) components: u8,
     pub(super) geometry: JpegTileGeometry,
     pub(super) sof_dimensions_offset: usize,
-    pub(super) scan_data_offset: u64,
     pub(super) file_len: u64,
     pub(super) comment: Option<String>,
 }
@@ -476,28 +443,21 @@ pub(super) fn read_vms_jpeg_header(path: &Path) -> Result<VmsJpegHeader, WsiErro
 
         match marker {
             0xC0..=0xC2 => {
-                if payload.len() < 6 {
+                let (Some((width, height)), Some(&component_count)) =
+                    (jpeg_sof_dimensions(&payload), payload.get(5))
+                else {
                     return Err(WsiError::Jpeg("truncated VMS JPEG SOF segment".into()));
-                }
+                };
                 if payload[0] != 8 {
                     return Err(WsiError::Jpeg(format!(
                         "unsupported VMS JPEG precision {}",
                         payload[0]
                     )));
                 }
-                let height = u16::from_be_bytes([payload[1], payload[2]]) as u32;
-                let width = u16::from_be_bytes([payload[3], payload[4]]) as u32;
-                components = payload[5];
-                let component_count = usize::from(components);
-                if component_count == 0 || payload.len() < 6 + component_count * 3 {
-                    return Err(WsiError::Jpeg("truncated VMS JPEG component list".into()));
-                }
-                let sampling: Vec<(u8, u8)> = payload[6..6 + component_count * 3]
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .map(|component| (component[1] >> 4, component[1] & 0x0F))
-                    .collect();
+                components = component_count;
+                let sampling = jpeg_sof_sampling(&payload)
+                    .filter(|sampling| !sampling.is_empty())
+                    .ok_or_else(|| WsiError::Jpeg("truncated VMS JPEG component list".into()))?;
                 mcu_dimensions = jpeg_mcu_dimensions(&sampling);
                 if width == 0 || height == 0 || mcu_dimensions.is_none() {
                     return Err(WsiError::Jpeg(
@@ -549,7 +509,6 @@ pub(super) fn read_vms_jpeg_header(path: &Path) -> Result<VmsJpegHeader, WsiErro
                 // Sampling factors are four-bit values and the restart interval
                 // is u16, so this product is bounded well below u32::MAX.
                 let tile_width = mcu_width * restart;
-                let scan_data_offset = header.len() as u64;
                 let sof_dimensions_offset = sof_dimensions_offset
                     .expect("SOF dimensions and their byte offset are recorded together");
                 return Ok(VmsJpegHeader {
@@ -563,7 +522,6 @@ pub(super) fn read_vms_jpeg_header(path: &Path) -> Result<VmsJpegHeader, WsiErro
                         tile_height: mcu_height,
                     },
                     sof_dimensions_offset,
-                    scan_data_offset,
                     file_len,
                     comment,
                 });

@@ -1,27 +1,24 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use j2k_core::BackendRequest;
-
 use crate::core::read_control::check_cancelled_opt;
 use crate::core::types::{CpuTile, TileRequest};
 use crate::decode::jp2k::decode_batch_jp2k;
 use crate::error::WsiError;
 
 use super::batch_plan::{
-    attach_encapsulated_frame_bytes, DicomBatchPlanMode, DicomBatchPlanner, DicomFrameBatchKind,
-    DicomFrameBytes, DicomResolvedBatchFrame, DicomResolvedBatchPlanEntry,
+    attach_encapsulated_frame_bytes, request_key, DicomBatchPlanMode, DicomBatchPlanner,
+    DicomFrameBytes, DicomResolvedBatchPlanEntry,
 };
-use super::{dicom_level_for_request, DicomReader};
+use super::DicomReader;
 use crate::formats::dicom::decode::{crop_or_keep_sample_buffer_rgb, decode_dicom_jpeg_batch};
 use crate::formats::dicom::metadata::DicomBitDepth;
 use crate::formats::dicom::transfer_syntax::DicomTransferSyntax;
 
 impl DicomReader {
-    pub(super) fn read_tiles_cpu_with_backend_controlled(
+    pub(super) fn read_tile_batch(
         &self,
         reqs: &[TileRequest],
-        backend: BackendRequest,
         control: Option<&crate::ReadControl>,
     ) -> Result<Vec<CpuTile>, WsiError> {
         check_cancelled_opt(control)?;
@@ -47,14 +44,7 @@ impl DicomReader {
                 }
                 DicomResolvedBatchPlanEntry::Frame(meta) => {
                     if deduplicate_frames {
-                        let key = (
-                            req.scene.get(),
-                            req.series.get(),
-                            req.level.get(),
-                            req.plane.get(),
-                            req.col,
-                            req.row,
-                        );
+                        let key = request_key(req);
                         if let Some(&first_slot) = first_frame_slots.get(&key) {
                             duplicate_frame_slots.push((slot, first_slot));
                             continue;
@@ -67,7 +57,11 @@ impl DicomReader {
                         DicomTransferSyntax::Rle => rle_metas.push(meta),
                         DicomTransferSyntax::JpegLs { .. } => jpegls_metas.push(meta),
                         DicomTransferSyntax::Native { .. } => {
-                            results[slot] = Some(self.read_tile_with_backend(req, backend)?);
+                            results[slot] = Some(meta.image.read_tile(
+                                req,
+                                meta.frame_index,
+                                (meta.actual_width, meta.actual_height),
+                            )?);
                         }
                     }
                 }
@@ -79,24 +73,24 @@ impl DicomReader {
         }
 
         let jpeg_jobs =
-            attach_encapsulated_frame_bytes(jpeg_metas, false, control, DicomFrameBatchKind::Cpu)?;
+            attach_encapsulated_frame_bytes(jpeg_metas, control, DicomBatchPlanMode::Cpu)?;
         // Pyramid levels share one precision, so the whole batch has one output type.
-        if let Some(bit_depth) = jpeg_jobs.first().map(|(meta, _)| meta.image.bit_depth) {
+        if let Some(bit_depth) = jpeg_jobs.first().map(|job| job.meta.image.bit_depth) {
             decode_jpeg_frames_into(bit_depth, jpeg_jobs, control, &mut results)?;
         }
 
         let jp2k_jobs =
-            attach_encapsulated_frame_bytes(jp2k_metas, false, control, DicomFrameBatchKind::Cpu)?;
+            attach_encapsulated_frame_bytes(jp2k_metas, control, DicomBatchPlanMode::Cpu)?;
         check_cancelled_opt(control)?;
         let jp2k_decoded = if jp2k_jobs
             .first()
-            .is_some_and(|(meta, _)| matches!(meta.image.bit_depth, DicomBitDepth::Uint16 { .. }))
+            .is_some_and(|job| matches!(job.meta.image.bit_depth, DicomBitDepth::Uint16 { .. }))
         {
             crate::core::batch::install_codec_cpu(|| {
                 use rayon::prelude::*;
                 jp2k_jobs
                     .par_iter()
-                    .map(|(meta, bytes)| {
+                    .map(|DicomFrameBytes { meta, bytes, .. }| {
                         meta.image.decode_jp2k_u16_frame(
                             bytes.as_slice(),
                             j2k::CpuDecodeParallelism::Serial,
@@ -107,7 +101,7 @@ impl DicomReader {
         } else {
             let jp2k_decode_jobs = jp2k_jobs
                 .iter()
-                .map(|(meta, bytes)| meta.image.jp2k_job(bytes.as_slice(), backend))
+                .map(|job| job.meta.image.jp2k_job(job.bytes.as_slice()))
                 .collect::<Vec<_>>();
             decode_batch_jp2k(&jp2k_decode_jobs)
         };
@@ -117,27 +111,22 @@ impl DicomReader {
             "DICOM JP2K batch decode",
         )?;
         check_cancelled_opt(control)?;
-        for ((meta, _), decoded) in jp2k_jobs.into_iter().zip(jp2k_decoded) {
-            store_decoded(meta, decoded, &mut results)?;
+        for (job, decoded) in jp2k_jobs.into_iter().zip(jp2k_decoded) {
+            store_decoded(job, decoded, &mut results)?;
         }
 
         let rle_jobs =
-            attach_encapsulated_frame_bytes(rle_metas, false, control, DicomFrameBatchKind::Cpu)?;
-        for (meta, bytes) in rle_jobs {
+            attach_encapsulated_frame_bytes(rle_metas, control, DicomBatchPlanMode::Cpu)?;
+        for job in rle_jobs {
             check_cancelled_opt(control)?;
-            let decoded = meta.image.decode_rle(bytes.as_slice());
-            store_decoded(meta, decoded, &mut results)?;
+            let decoded = job.meta.image.decode_rle(job.bytes.as_slice());
+            store_decoded(job, decoded, &mut results)?;
         }
 
-        let jpegls_jobs = attach_encapsulated_frame_bytes(
-            jpegls_metas,
-            false,
-            control,
-            DicomFrameBatchKind::Cpu,
-        )?;
+        let jpegls_jobs =
+            attach_encapsulated_frame_bytes(jpegls_metas, control, DicomBatchPlanMode::Cpu)?;
         check_cancelled_opt(control)?;
-        // Most batches hold no JPEG-LS frame; entering the codec pool for
-        // none costs every other batch a dispatch.
+        // Skip the codec pool dispatch when no frame is JPEG-LS.
         let jpegls_decoded = if jpegls_jobs.is_empty() {
             Vec::new()
         } else {
@@ -145,13 +134,13 @@ impl DicomReader {
                 use rayon::prelude::*;
                 jpegls_jobs
                     .par_iter()
-                    .map(|(meta, bytes)| meta.image.decode_jpegls(bytes.as_slice()))
+                    .map(|job| job.meta.image.decode_jpegls(job.bytes.as_slice()))
                     .collect::<Vec<_>>()
             })
         };
         check_cancelled_opt(control)?;
-        for ((meta, _), decoded) in jpegls_jobs.into_iter().zip(jpegls_decoded) {
-            store_decoded(meta, decoded, &mut results)?;
+        for (job, decoded) in jpegls_jobs.into_iter().zip(jpegls_decoded) {
+            store_decoded(job, decoded, &mut results)?;
         }
 
         for (slot, first_slot) in duplicate_frame_slots {
@@ -169,19 +158,9 @@ impl DicomReader {
             })
             .collect()
     }
-
-    pub(super) fn read_tile_with_backend(
-        &self,
-        req: &TileRequest,
-        backend: BackendRequest,
-    ) -> Result<CpuTile, WsiError> {
-        let image = dicom_level_for_request(&self.slide, req)?;
-        image.read_tile(req.col, req.row, req.level.get(), backend)
-    }
 }
 
-/// Decode JPEG frames of one precision and store the cropped tiles in their
-/// request slots.
+/// All jobs must have precision `bit_depth`.
 fn decode_jpeg_frames_into(
     bit_depth: DicomBitDepth,
     jpeg_jobs: Vec<DicomFrameBytes>,
@@ -190,7 +169,7 @@ fn decode_jpeg_frames_into(
 ) -> Result<(), WsiError> {
     let jpeg_decode_jobs = jpeg_jobs
         .iter()
-        .map(|(meta, bytes)| {
+        .map(|DicomFrameBytes { meta, bytes, .. }| {
             meta.image
                 .jpeg_job(bytes.as_slice())
                 .map_err(|err| WsiError::tile_read(&meta.req, err.to_string()))
@@ -203,21 +182,20 @@ fn decode_jpeg_frames_into(
         "DICOM JPEG batch decode",
     )?;
     check_cancelled_opt(control)?;
-    for ((meta, _), decoded) in jpeg_jobs.into_iter().zip(jpeg_decoded) {
-        store_decoded(meta, decoded, results)?;
+    for (job, decoded) in jpeg_jobs.into_iter().zip(jpeg_decoded) {
+        store_decoded(job, decoded, results)?;
     }
     Ok(())
 }
 
-/// Store a decoded batch frame, cropped to its tile, in its request slot,
-/// caching the full frame when the batch allows it.
 fn store_decoded(
-    meta: DicomResolvedBatchFrame,
+    job: DicomFrameBytes,
     decoded: Result<CpuTile, WsiError>,
     results: &mut [Option<CpuTile>],
 ) -> Result<(), WsiError> {
+    let meta = job.meta;
     let tile = decoded.map_err(|err| WsiError::tile_read(&meta.req, err.to_string()))?;
-    if meta.cache_decoded_frame {
+    if job.cache_decoded_frame {
         meta.image
             .cache_decoded_frame(meta.frame_index, Arc::new(tile.clone()));
     }

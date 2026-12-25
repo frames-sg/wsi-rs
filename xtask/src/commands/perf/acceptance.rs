@@ -7,11 +7,11 @@ use super::checksum::{validate_cross_capture_checksums, validate_declared_captur
 use super::comparison::{comparison_summaries, P99_MIN_SAMPLE_COUNT};
 use super::process_metrics::PEAK_RSS_METRIC;
 use super::schema::CaptureDocument;
+use super::GATED_REPEAT_COUNT;
 
 pub(super) const OPENSLIDE_HEADLINE_RATIO: f64 = 1.00;
 const OPENSLIDE_CELL_REGRESSION_RATIO: f64 = 1.05;
 const OPENSLIDE_RSS_RATIO: f64 = 1.20;
-const ACCEPTANCE_REPEATS: u64 = 5;
 const REQUIRED_OPENSLIDE_GROUPS: [(&str, &str); 7] = [
     ("svs-001", "aperio/jpeg"),
     ("svs-jp2k-001", "aperio/j2k"),
@@ -68,31 +68,31 @@ pub(super) fn evaluate_openslide_acceptance(
     }
 
     for summary in &summaries {
-        if viewer_workloads().contains(&summary.workload.as_str())
-            && matches!(summary.metric, "p50_us" | "p95_us" | "p99_us")
+        if viewer_workloads().contains(&summary.cell.workload.as_str())
+            && matches!(summary.cell.metric, "p50_us" | "p95_us" | "p99_us")
             && summary.ratio > OPENSLIDE_CELL_REGRESSION_RATIO
         {
             failures.push(format!(
                 "{} alias={} format={} group={} workers={} {} {} ratio {:.3} exceeds {:.2}",
-                summary.slide_path,
-                summary.alias,
-                summary.format,
-                summary.benchmark_group,
-                summary.worker_count,
-                summary.workload,
-                summary.metric,
+                summary.cell.slide_path,
+                summary.cell.alias,
+                summary.cell.format,
+                summary.cell.benchmark_group,
+                summary.cell.worker_count,
+                summary.cell.workload,
+                summary.cell.metric,
                 summary.ratio,
                 OPENSLIDE_CELL_REGRESSION_RATIO
             ));
         }
-        if summary.metric == PEAK_RSS_METRIC && summary.ratio > OPENSLIDE_RSS_RATIO {
+        if summary.cell.metric == PEAK_RSS_METRIC && summary.ratio > OPENSLIDE_RSS_RATIO {
             failures.push(format!(
                 "{} alias={} format={} group={} workers={} peak RSS ratio {:.3} exceeds {:.2}",
-                summary.slide_path,
-                summary.alias,
-                summary.format,
-                summary.benchmark_group,
-                summary.worker_count,
+                summary.cell.slide_path,
+                summary.cell.alias,
+                summary.cell.format,
+                summary.cell.benchmark_group,
+                summary.cell.worker_count,
                 summary.ratio,
                 OPENSLIDE_RSS_RATIO
             ));
@@ -118,11 +118,13 @@ fn headline_viewer_ratio(
 ) -> Result<(f64, usize), String> {
     let mut group_workload_ratios: BTreeMap<&str, BTreeMap<&str, Vec<f64>>> = BTreeMap::new();
     for summary in summaries {
-        if summary.metric == "p50_us" && viewer_workloads().contains(&summary.workload.as_str()) {
+        if summary.cell.metric == "p50_us"
+            && viewer_workloads().contains(&summary.cell.workload.as_str())
+        {
             group_workload_ratios
-                .entry(&summary.benchmark_group)
+                .entry(&summary.cell.benchmark_group)
                 .or_default()
-                .entry(&summary.workload)
+                .entry(&summary.cell.workload)
                 .or_default()
                 .push(summary.ratio);
         }
@@ -217,9 +219,9 @@ fn validate_mandatory_acceptance_matrix(capture: &CaptureDocument) -> Result<(),
     }
 
     let repeats = capture.repeat_count;
-    if repeats != ACCEPTANCE_REPEATS {
+    if repeats != u64::from(GATED_REPEAT_COUNT) {
         return Err(format!(
-            "OpenSlide acceptance requires exactly {ACCEPTANCE_REPEATS} alternating process repeats, found {repeats}"
+            "OpenSlide acceptance requires exactly {GATED_REPEAT_COUNT} alternating process repeats, found {repeats}"
         ));
     }
     Ok(())
@@ -270,9 +272,7 @@ fn validate_paired_run_order(capture: &CaptureDocument) -> Result<(), String> {
     Ok(())
 }
 
-/// Ordinary reads decode on the CPU in every build, with or without a GPU
-/// feature. Each cell must therefore report zero GPU decodes, and a run that
-/// reports no `device_decode` telemetry at all fails closed.
+/// Ordinary reads decode on the CPU even in GPU-feature builds.
 fn validate_cpu_decode_evidence(capture: &CaptureDocument) -> Result<(), String> {
     for run in &capture.runs {
         let mut reported = false;
@@ -420,7 +420,6 @@ fn codec_thread_budget_enforced(capture: &CaptureDocument) -> Option<bool> {
         .as_bool()
 }
 
-/// Whether the capture has runs and each reports a positive peak RSS.
 fn has_complete_peak_rss(capture: &CaptureDocument) -> bool {
     !capture.runs.is_empty()
         && capture

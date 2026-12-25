@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
 use crate::core::limits::{ensure_within, read_to_end_bounded, MAX_COMPRESSED_INPUT_BYTES};
 use crate::core::registry::{
-    BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, DatasetReader, FormatProbe,
+    BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, FormatProbe,
     ManagedSlideReader, ProbeConfidence, ProbeResult, SlideReader,
 };
 use crate::core::types::{
@@ -31,23 +31,17 @@ use j2k_core::Rect;
 mod tests;
 
 const MARKER_SOC_BYTES: [u8; 2] = [0xFF, 0x4F];
-/// Probe vendor and `openslide.vendor`; also salts the dataset quickhash.
+/// Also salts the quickhash, so changing it changes dataset IDs.
 const VENDOR: &str = "raw-jp2k";
 
-/// How the reader divides levels into tiles.
 #[derive(Debug, Clone, Copy)]
 struct LevelGrid {
-    /// A level with no side longer than this decodes whole, as one tile.
     whole_level_max_side: u32,
-    /// Tile side for larger levels, each tile a region decode.
     tile_side: u32,
 }
 
 impl LevelGrid {
-    /// On an 18000x12000 codestream, a whole 2250x1500 level decodes faster
-    /// than its tiles and a whole 4500x3000 level no faster; whole levels from
-    /// 9000x6000 up exceed J2K's decoder allocation cap. A viewport's 1024 px
-    /// tiles decode in one parallel round.
+    /// Decoding a large level whole can exceed J2K's allocation cap.
     const DEFAULT: Self = Self {
         whole_level_max_side: 4096,
         tile_side: 1024,
@@ -96,13 +90,6 @@ impl FormatProbe for RawJp2kBackend {
 }
 
 impl ConfiguredFormatProbe for RawJp2kBackend {}
-
-impl DatasetReader for RawJp2kBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
-        Ok(reader)
-    }
-}
 
 impl ConfiguredDatasetReader for RawJp2kBackend {
     fn open_with_config(
@@ -160,10 +147,8 @@ fn open_raw_jp2k(
     })
 }
 
-/// Each decodable wavelet reduction is exposed as a pyramid level. Reduced
-/// levels are decoded from the codestream's lower resolutions on demand. Levels
-/// larger than `grid` allows are tiled, each tile a region decode, so a read
-/// decodes only the tiles it covers.
+/// Each decodable wavelet reduction is a pyramid level. Tiles of larger levels
+/// are region decodes, so a read decodes only the tiles it covers.
 fn dataset_for_codestream(
     path: &Path,
     data: &[u8],
@@ -244,21 +229,17 @@ fn is_one_tile(level: &Level) -> bool {
 
 struct RawJp2kReader {
     dataset: Dataset,
-    /// The whole file, which is the codestream.
     source: CodestreamSource,
-    /// The file as opened, shared by its tile location.
     path: Arc<Path>,
     width: u32,
     height: u32,
 }
 
-/// One tile's decode: a codestream region, in full-resolution coordinates, at
-/// a reduction.
+/// `region` is in full-resolution coordinates.
 #[derive(Debug, Clone, Copy)]
 struct TileDecode {
     reduction: u8,
     region: Rect,
-    /// The tile is its whole level.
     whole_level: bool,
 }
 
@@ -267,7 +248,7 @@ impl RawJp2kReader {
         &self.dataset.scenes[0].series[0].levels
     }
 
-    /// Bytes of the codestream, which every read holds whole.
+    /// Every read holds the whole codestream, so this is also the encoded bound.
     fn codestream_len(&self) -> u64 {
         u64::try_from(self.source.bytes().len()).unwrap_or(u64::MAX)
     }
@@ -284,8 +265,7 @@ impl RawJp2kReader {
         let tile = level
             .regular_tile(req)?
             .ok_or_else(|| WsiError::tile_read(req, "raw JP2K levels are regular grids"))?;
-        // A level pixel covers 2^reduction source pixels; the last row and
-        // column of tiles end at the image edge.
+        // Rounded-up reduced sizes can reach past the image, so clamp tile ends.
         let to_source = |start: u64, len: u32, full: u32| {
             let end = (start + u64::from(len)) << reduction;
             let start = start << reduction;
@@ -321,45 +301,30 @@ impl RawJp2kReader {
         Ok(())
     }
 
-    /// Only full resolution is stored as a codestream, and only a full
-    /// resolution that is one tile is that codestream. Reduced levels and the
-    /// tiles of a larger image are decoded from it on the CPU.
     #[cfg(feature = "cuda")]
-    fn validate_full_resolution_request(
-        &self,
-        req: &TileRequest,
-        operation: &str,
-    ) -> Result<(), WsiError> {
+    fn validate_full_resolution_request(&self, req: &TileRequest) -> Result<(), WsiError> {
         let tile = self.tile_decode(req)?;
         if tile.reduction != 0 {
             return Err(WsiError::Unsupported {
-                reason: format!(
-                    "raw JP2K {operation} is available at full resolution only; reduced levels are decoded on the CPU"
-                ),
+                reason: "raw JP2K device decode is available at full resolution only; reduced levels are decoded on the CPU".into(),
             });
         }
         if !tile.whole_level {
             return Err(WsiError::Unsupported {
-                reason: format!(
-                    "raw JP2K {operation} needs the full resolution as one tile; its tiles are region decodes on the CPU"
-                ),
+                reason: "raw JP2K device decode needs the full resolution as one tile; its tiles are region decodes on the CPU".into(),
             });
         }
         Ok(())
     }
 
-    /// One decode job for the stored full-resolution codestream.
     #[cfg(feature = "cuda")]
-    fn jp2k_job(
-        &self,
-        backend: j2k_core::BackendRequest,
-    ) -> crate::decode::jp2k::Jp2kDecodeJob<'_> {
+    fn jp2k_job(&self) -> crate::decode::jp2k::Jp2kDecodeJob<'_> {
         crate::decode::jp2k::Jp2kDecodeJob {
             data: Cow::Borrowed(self.source.bytes()),
             expected_width: self.width,
             expected_height: self.height,
             rgb_color_space: true,
-            backend,
+            backend: j2k_core::BackendRequest::Cuda,
         }
     }
 }
@@ -397,8 +362,6 @@ impl SlideReader for RawJp2kReader {
         reqs: &[TileRequest],
         sessions: &crate::output::metal::MetalBackendSessions,
     ) -> Result<Vec<crate::output::metal::MetalDeviceTile>, WsiError> {
-        // Every tile is a region of the one codestream, so a batch decodes as
-        // one Metal batch sharing its bytes.
         let regions = reqs
             .iter()
             .map(|req| {
@@ -424,22 +387,17 @@ impl SlideReader for RawJp2kReader {
         sessions: &crate::output::cuda::CudaBackendSessions,
     ) -> Result<Vec<crate::output::cuda::CudaDeviceTile>, WsiError> {
         for request in reqs {
-            self.validate_full_resolution_request(request, "device decode")?;
+            self.validate_full_resolution_request(request)?;
         }
-        let jobs = reqs
-            .iter()
-            .map(|_| self.jp2k_job(j2k_core::BackendRequest::Cuda))
-            .collect::<Vec<_>>();
-        crate::decode::jp2k::decode_batch_jp2k_cuda(&jobs, sessions)
-            .into_iter()
-            .collect()
+        let jobs = reqs.iter().map(|_| self.jp2k_job()).collect::<Vec<_>>();
+        crate::core::batch::map_tile_results(
+            crate::decode::jp2k::decode_batch_jp2k_cuda(&jobs, sessions),
+            reqs,
+        )
     }
 
-    /// The file's codestream, unchanged. A full-resolution tile of a larger
-    /// image is a window of that one codestream, so it comes back whole with
-    /// [`RawCompressedTile::tile_region`] locating the tile. Reduced levels
-    /// are decoded from the codestream's lower resolutions and have no
-    /// stored bytes of their own.
+    /// A full-resolution tile of a larger image returns the whole codestream, with
+    /// [`RawCompressedTile::tile_region`] locating the tile.
     fn read_raw_compressed_tile(&self, req: &TileRequest) -> Result<RawCompressedTile, WsiError> {
         let tile = self.tile_decode(req)?;
         if tile.reduction != 0 {
@@ -450,21 +408,19 @@ impl SlideReader for RawJp2kReader {
                 ),
             });
         }
-        let mut builder = RawCompressedTile::builder(Compression::Jp2kRgb)
+        let Rect { x, y, w, h } = tile.region;
+        Ok(RawCompressedTile::builder(Compression::Jp2kRgb)
             .dimensions(self.width, self.height)
             .bits_allocated(8)
             .samples_per_pixel(3)
-            .photometric_interpretation(EncodedTilePhotometricInterpretation::Rgb);
-        if !tile.whole_level {
-            let Rect { x, y, w, h } = tile.region;
-            builder = builder.tile_region(PixelRect::new(x, y, w, h));
-        }
-        Ok(builder.shared_data(self.source.bytes_owner()).build()?)
+            .photometric_interpretation(EncodedTilePhotometricInterpretation::Rgb)
+            .tile_region_unless_whole(PixelRect::new(x, y, w, h))
+            .shared_data(self.source.bytes_owner())
+            .build()?)
     }
 
-    /// The whole file when full resolution is one tile. Other tiles are
-    /// windows or reductions of the one codestream, which has no byte range
-    /// per wsi-rs tile.
+    /// Tiled and reduced levels are windows or reductions of the one codestream,
+    /// which has no byte range per tile.
     fn tile_location(&self, req: &TileRequest) -> Result<TileLocation, WsiError> {
         let tile = self.tile_decode(req)?;
         if tile.reduction != 0 || !tile.whole_level {

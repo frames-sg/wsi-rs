@@ -2,14 +2,15 @@ use super::super::*;
 use super::fixtures::*;
 use crate::core::types::{ColorSpace, CpuTile, TileRequest};
 use crate::formats::tiff_family::container::tags;
-use crate::formats::tiff_family::test_support::{build_tiff_tree, SyntheticIfd, SyntheticTag};
+use crate::formats::tiff_family::test_support::{
+    build_ndpi_with_strips, build_tiff_tree, SyntheticIfd, SyntheticTag,
+};
 
 #[test]
 fn open_produces_slide_reader() {
-    let file = build_ndpi_tiff(&[(1024, 768, 40.0)]);
+    let file = build_ndpi_with_strips(&[(1024, 768, 40.0, 0, None)], None);
     let backend = TiffFamilyBackend::new();
 
-    // First probe, then open (the normal flow)
     let probe_result = backend.probe(file.path()).unwrap();
     assert!(probe_result.detected);
 
@@ -27,18 +28,15 @@ fn open_produces_slide_reader() {
 
 #[test]
 fn open_without_prior_probe_works() {
-    let file = build_ndpi_tiff(&[(512, 384, 20.0)]);
+    let file = build_ndpi_with_strips(&[(512, 384, 20.0, 0, None)], None);
     let backend = TiffFamilyBackend::new();
 
-    // Skip probe and call open() directly
     let source = backend.open(file.path()).unwrap();
     let dataset = source.dataset();
 
     assert_eq!(dataset.scenes.len(), 1);
     assert_eq!(dataset.scenes[0].series[0].levels[0].dimensions, (512, 384));
 }
-
-// ── TiledIfd end-to-end test ─────────────────────────────────
 
 #[test]
 fn aperio_open_and_read_tile() {
@@ -50,16 +48,7 @@ fn aperio_open_and_read_tile() {
     assert_eq!(dataset.scenes.len(), 1);
     assert_eq!(dataset.scenes[0].series[0].levels[0].dimensions, (64, 64));
 
-    // Tile (0, 0) must decode as JPEG
-    let req = crate::core::types::TileRequest {
-        scene: 0usize.into(),
-        series: 0usize.into(),
-        level: 0u32.into(),
-        plane: crate::core::types::PlaneSelection::default().into(),
-        col: 0,
-        row: 0,
-    };
-    let tile = source.read_tile_cpu(&req).unwrap();
+    let tile = read_level0_tile(source.as_ref(), 0, 0).unwrap();
     assert_eq!(tile.width, 64);
     assert_eq!(tile.height, 64);
     assert_eq!(tile.channels, 3);
@@ -85,15 +74,7 @@ fn generic_tiff_open_and_read_tile() {
     assert_eq!(dataset.scenes.len(), 1);
     assert_eq!(dataset.properties.vendor(), Some("generic-tiff"));
 
-    let req = crate::core::types::TileRequest {
-        scene: 0usize.into(),
-        series: 0usize.into(),
-        level: 0u32.into(),
-        plane: crate::core::types::PlaneSelection::default().into(),
-        col: 0,
-        row: 0,
-    };
-    let tile = source.read_tile_cpu(&req).unwrap();
+    let tile = read_level0_tile(source.as_ref(), 0, 0).unwrap();
     assert_eq!(tile.width, 64);
     assert_eq!(tile.height, 64);
     assert_eq!(tile.channels, 3);
@@ -121,16 +102,7 @@ fn generic_planar_stripped_rgb_tiff_opens_and_reads_synthetic_edge_tile() {
         }
     ));
 
-    let tile = source
-        .read_tile_cpu(&crate::core::types::TileRequest {
-            scene: 0usize.into(),
-            series: 0usize.into(),
-            level: 0u32.into(),
-            plane: crate::core::types::PlaneSelection::default().into(),
-            col: 1,
-            row: 1,
-        })
-        .unwrap();
+    let tile = read_level0_tile(source.as_ref(), 1, 1).unwrap();
     assert_eq!((tile.width, tile.height), (4, 2));
     assert_eq!(tile.channels, 3);
     assert_eq!(tile.color_space, ColorSpace::Rgb);
@@ -144,24 +116,14 @@ fn uncompressed_tiled_tiff_le_read() {
     let file = build_uncompressed_tiled_tiff(8, 8, false);
     let backend = TiffFamilyBackend::new();
     let source = backend.open(file.path()).unwrap();
-    let req = crate::core::types::TileRequest {
-        scene: 0usize.into(),
-        series: 0usize.into(),
-        level: 0u32.into(),
-        plane: crate::core::types::PlaneSelection::default().into(),
-        col: 0,
-        row: 0,
-    };
-    let tile = source.read_tile_cpu(&req).unwrap();
+    let tile = read_level0_tile(source.as_ref(), 0, 0).unwrap();
     assert_eq!(tile.width, 8);
     assert_eq!(tile.height, 8);
     assert_eq!(tile.channels, 3);
-    // Verify test pattern: pixel (0,0) = (0, 0, 128)
     let data = tile.data.as_u8().unwrap();
-    assert_eq!(data[0], 0); // R
-    assert_eq!(data[1], 0); // G
-    assert_eq!(data[2], 128); // B
-                              // pixel (1,0) = (1, 0, 128)
+    assert_eq!(data[0], 0);
+    assert_eq!(data[1], 0);
+    assert_eq!(data[2], 128);
     assert_eq!(data[3], 1);
     assert_eq!(data[4], 0);
     assert_eq!(data[5], 128);
@@ -169,21 +131,11 @@ fn uncompressed_tiled_tiff_le_read() {
 
 #[test]
 fn uncompressed_tiled_tiff_be_read() {
-    // Big-endian TIFF with uncompressed RGB u8 data.
-    // u8 data is endian-neutral, so this tests that the IFD parsing
-    // and tag decoding handles big-endian correctly.
+    // u8 samples are endian-neutral, so this covers big-endian IFD and tag decoding.
     let file = build_uncompressed_tiled_tiff(8, 8, true);
     let backend = TiffFamilyBackend::new();
     let source = backend.open(file.path()).unwrap();
-    let req = crate::core::types::TileRequest {
-        scene: 0usize.into(),
-        series: 0usize.into(),
-        level: 0u32.into(),
-        plane: crate::core::types::PlaneSelection::default().into(),
-        col: 0,
-        row: 0,
-    };
-    let tile = source.read_tile_cpu(&req).unwrap();
+    let tile = read_level0_tile(source.as_ref(), 0, 0).unwrap();
     assert_eq!(tile.width, 8);
     assert_eq!(tile.height, 8);
     let data = tile.data.as_u8().unwrap();
@@ -197,20 +149,11 @@ fn u16_grayscale_big_endian_decode() {
     let file = build_u16_grayscale_tiff(4, 4, true);
     let backend = TiffFamilyBackend::new();
     let source = backend.open(file.path()).unwrap();
-    let req = crate::core::types::TileRequest {
-        scene: 0usize.into(),
-        series: 0usize.into(),
-        level: 0u32.into(),
-        plane: crate::core::types::PlaneSelection::default().into(),
-        col: 0,
-        row: 0,
-    };
-    let tile = source.read_tile_cpu(&req).unwrap();
+    let tile = read_level0_tile(source.as_ref(), 0, 0).unwrap();
     assert_eq!(tile.width, 4);
     assert_eq!(tile.height, 4);
     assert_eq!(tile.channels, 1);
     let data = tile.data.as_u16().unwrap();
-    // pixel (0,0) = 0, pixel (1,0) = 1, pixel (0,1) = 4
     assert_eq!(data[0], 0);
     assert_eq!(data[1], 1);
     assert_eq!(data[4], 4);
@@ -221,15 +164,7 @@ fn u16_grayscale_little_endian_decode() {
     let file = build_u16_grayscale_tiff(4, 4, false);
     let backend = TiffFamilyBackend::new();
     let source = backend.open(file.path()).unwrap();
-    let req = crate::core::types::TileRequest {
-        scene: 0usize.into(),
-        series: 0usize.into(),
-        level: 0u32.into(),
-        plane: crate::core::types::PlaneSelection::default().into(),
-        col: 0,
-        row: 0,
-    };
-    let tile = source.read_tile_cpu(&req).unwrap();
+    let tile = read_level0_tile(source.as_ref(), 0, 0).unwrap();
     let data = tile.data.as_u16().unwrap();
     assert_eq!(data[0], 0);
     assert_eq!(data[1], 1);
@@ -241,32 +176,20 @@ fn min_is_white_inversion() {
     let file = build_min_is_white_tiff(8, 8);
     let backend = TiffFamilyBackend::new();
     let source = backend.open(file.path()).unwrap();
-    let req = crate::core::types::TileRequest {
-        scene: 0usize.into(),
-        series: 0usize.into(),
-        level: 0u32.into(),
-        plane: crate::core::types::PlaneSelection::default().into(),
-        col: 0,
-        row: 0,
-    };
-    let tile = source.read_tile_cpu(&req).unwrap();
+    let tile = read_level0_tile(source.as_ref(), 0, 0).unwrap();
     assert_eq!(tile.channels, 1);
     assert_eq!(tile.color_space, ColorSpace::Grayscale);
     let data = tile.data.as_u8().unwrap();
-    // In MinIsWhite, raw 0 = white → inverted to 255
-    assert_eq!(data[0], 255); // pixel (0,0): raw=0 → 255
-    assert_eq!(data[1], 254); // pixel (1,0): raw=1 → 254
-    assert_eq!(data[7], 248); // pixel (7,0): raw=7 → 248
+    // Raw samples equal x, and MinIsWhite inverts them.
+    assert_eq!(data[0], 255);
+    assert_eq!(data[1], 254);
+    assert_eq!(data[7], 248);
 }
-
-// ── Strip-only TIFF ──────────────────────────────────────────
 
 fn read_level0_tile(source: &dyn SlideReader, col: i64, row: i64) -> Result<CpuTile, WsiError> {
     source.read_tile_cpu(&TileRequest::new(0usize, 0usize, 0, col, row))
 }
 
-/// Asserts every 256-pixel tile of a `width` x `height` level holds the
-/// strip pattern with `channels` samples per pixel.
 fn assert_tiles_match_strip_pattern(
     source: &dyn SlideReader,
     width: u32,
@@ -383,8 +306,7 @@ fn min_is_white_strips_are_inverted() {
 
 #[test]
 fn jpeg_ycbcr_strips_decode_to_rgb_including_a_short_last_strip() {
-    // 300 rows in 16-row strips: strip 16 starts tile row 1, strip 18 holds
-    // the last 12 rows.
+    // Strip 16 starts tile row 1, and strip 18 holds the last 12 rows.
     let (width, height, rows_per_strip) = (40, 300, 16);
     let strip_color = |index: usize| {
         let index = index as u8;

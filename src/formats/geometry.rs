@@ -1,9 +1,8 @@
 use crate::core::types::{Dataset, NativeDisplayMismatch, TileRequest, TileViewRequest};
 use crate::{SlideLimits, WsiError};
 
-/// The native tile a raw display request names, once its level has a
-/// regular grid with the requested tile size. A tile outside the grid is
-/// returned as is, for the tile read to reject with `TileRead`.
+/// A tile outside the grid is returned as is, for the tile read to reject
+/// with `TileRead`.
 pub(crate) fn native_regular_display_tile(
     dataset: &Dataset,
     req: &TileViewRequest,

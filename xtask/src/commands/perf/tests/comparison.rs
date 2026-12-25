@@ -2,8 +2,6 @@ use super::*;
 use crate::commands::perf::PERF_CAPTURE_SCHEMA_VERSION;
 use serde_json::{json, Value};
 
-// These tests build captures as JSON. Each adapter parses it the way
-// `perf-compare` does before it compares captures.
 fn comparison_summaries(before: &Value, after: &Value) -> Result<Vec<MetricSummary>, String> {
     super::comparison_summaries(
         &CaptureDocument::parse(before)?,
@@ -30,14 +28,13 @@ fn validate_same_engine_inputs(before: &Value, after: &Value) -> Result<(), Stri
     )
 }
 
-/// Whether the captures form an OpenSlide and wsi-rs pair, in either order.
 fn openslide_capture_pair(first: &Value, second: &Value) -> Option<()> {
     let first = CaptureDocument::parse(first).expect("first capture");
     let second = CaptureDocument::parse(second).expect("second capture");
     super::openslide_capture_pair(&first, &second).map(|_| ())
 }
 
-fn compare_captures(before: &Value, after: &Value) -> Result<Vec<Regression>, String> {
+fn compare_captures(before: &Value, after: &Value) -> Result<Vec<MetricSummary>, String> {
     Ok(regressions_from_summaries(&comparison_summaries(
         before, after,
     )?))
@@ -96,7 +93,6 @@ fn engine_capture(library: &str, p50: u64, p95: u64, p99: u64, rss: u64) -> Valu
             "benchmark": {
                 "library": library,
                 "cache_bytes": 268_435_456,
-                "workloads": ["pan_trace_l0"],
             },
         },
         "runs": (0..5).map(|repeat| json!({
@@ -119,6 +115,32 @@ fn engine_capture(library: &str, p50: u64, p95: u64, p99: u64, rss: u64) -> Valu
     })
 }
 
+fn declared_capture(repeats: u64) -> Value {
+    let mut capture = engine_capture("wsi_rs", 10_000, 20_000, 30_000, 1_000);
+    capture["repeat_count"] = json!(repeats);
+    capture["slide_manifest"] = json!([{
+        "path": "fixture.svs",
+        "alias": "fixture",
+        "format": "aperio",
+        "benchmark_group": "aperio/jpeg",
+    }]);
+    capture["metadata"]["benchmark"]["planned_workloads"] = json!(["pan_trace_l0"]);
+    capture["metadata"]["benchmark"]["client_worker_matrix"] = json!([1]);
+    let mut run = capture["runs"][0].clone();
+    run["alias"] = json!("fixture");
+    run["format"] = json!("aperio");
+    run["benchmark_group"] = json!("aperio/jpeg");
+    run["worker_count"] = json!(1);
+    capture["runs"] = (0..repeats)
+        .map(|repeat| {
+            let mut run = run.clone();
+            run["repeat_index"] = json!(repeat);
+            run
+        })
+        .collect();
+    capture
+}
+
 #[test]
 fn compare_flags_regression_when_three_of_five_runs_exceed_guard() {
     let before = capture_json(&[
@@ -139,13 +161,13 @@ fn compare_flags_regression_when_three_of_five_runs_exceed_guard() {
     let regressions = compare_captures(&before, &after).expect("compare captures");
 
     assert!(regressions.iter().any(|regression| {
-        regression.workload == "single_tile_l0"
-            && regression.metric == "p50_us"
+        regression.cell.workload == "single_tile_l0"
+            && regression.cell.metric == "p50_us"
             && regression.regressed_runs == 3
     }));
     assert!(regressions.iter().any(|regression| {
-        regression.workload == "single_tile_l0"
-            && regression.metric == "p95_us"
+        regression.cell.workload == "single_tile_l0"
+            && regression.cell.metric == "p95_us"
             && regression.regressed_runs == 3
     }));
 }
@@ -159,7 +181,7 @@ fn two_wsi_rs_captures_use_the_five_percent_regression_gate() {
     let regressions = compare_captures(&before, &after).expect("same-engine comparison");
 
     assert!(regressions.iter().any(|regression| {
-        regression.workload == "pan_trace_l0" && regression.metric == "p50_us"
+        regression.cell.workload == "pan_trace_l0" && regression.cell.metric == "p50_us"
     }));
 }
 
@@ -183,30 +205,17 @@ fn corrected_pixels_do_not_hide_regressions_for_unchanged_workloads() {
     assert!(!regressions.is_empty());
     assert!(regressions
         .iter()
-        .all(|regression| regression.workload == "pan_trace_l2"));
+        .all(|regression| regression.cell.workload == "pan_trace_l2"));
     assert!(comparable
         .iter()
-        .all(|summary| summary.workload != PROCESS_METRICS_WORKLOAD));
+        .all(|summary| summary.cell.workload != PROCESS_METRICS_WORKLOAD));
 }
 
 #[test]
 fn same_engine_input_validation_rejects_mismatched_output_cells() {
     let capture = |checksum: &str| {
-        let mut capture = engine_capture("wsi_rs", 10_000, 20_000, 30_000, 1_000);
-        capture["repeat_count"] = json!(5);
-        capture["slide_manifest"] = json!([{
-            "path": "fixture.svs",
-            "alias": "fixture",
-            "format": "aperio",
-            "benchmark_group": "aperio/jpeg",
-        }]);
-        capture["metadata"]["benchmark"]["planned_workloads"] = json!(["pan_trace_l0"]);
-        capture["metadata"]["benchmark"]["client_worker_matrix"] = json!([1]);
+        let mut capture = declared_capture(5);
         for run in capture["runs"].as_array_mut().expect("runs") {
-            run["alias"] = json!("fixture");
-            run["format"] = json!("aperio");
-            run["benchmark_group"] = json!("aperio/jpeg");
-            run["worker_count"] = json!(1);
             run["workloads"][0]["checksum_sha256"] = json!(checksum);
         }
         capture
@@ -220,33 +229,33 @@ fn same_engine_input_validation_rejects_mismatched_output_cells() {
 
 #[test]
 fn same_engine_input_validation_rejects_cross_host_results() {
-    let capture = || {
-        let mut capture = engine_capture("wsi_rs", 10_000, 20_000, 30_000, 1_000);
-        capture["repeat_count"] = json!(5);
-        capture["slide_manifest"] = json!([{
-            "path": "fixture.svs",
-            "alias": "fixture",
-            "format": "aperio",
-            "benchmark_group": "aperio/jpeg",
-        }]);
-        capture["metadata"]["benchmark"]["planned_workloads"] = json!(["pan_trace_l0"]);
-        capture["metadata"]["benchmark"]["client_worker_matrix"] = json!([1]);
-        for run in capture["runs"].as_array_mut().expect("runs") {
-            run["alias"] = json!("fixture");
-            run["format"] = json!("aperio");
-            run["benchmark_group"] = json!("aperio/jpeg");
-            run["worker_count"] = json!(1);
-        }
-        capture
-    };
-    let before = capture();
-    let mut after = capture();
+    let before = declared_capture(5);
+    let mut after = declared_capture(5);
     after["metadata"]["host"]["cpu"] = json!("different-cpu");
 
     let error = validate_same_engine_inputs(&before, &after)
         .expect_err("same-engine baselines from different hosts must not be compared");
 
     assert!(error.contains("host metadata"), "{error}");
+}
+
+#[test]
+fn same_engine_input_validation_requires_exactly_five_complete_repeats() {
+    validate_same_engine_inputs(&declared_capture(5), &declared_capture(5)).expect("five repeats");
+    for repeats in [4, 6] {
+        for (before, after, label) in [(repeats, 5, "baseline"), (5, repeats, "candidate")] {
+            let error =
+                validate_same_engine_inputs(&declared_capture(before), &declared_capture(after))
+                    .expect_err("only five repeats may be gated");
+
+            assert!(
+                error.contains(&format!(
+                    "{label} requires exactly 5 repeats, found {repeats}"
+                )),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -329,7 +338,7 @@ fn same_engine_gate_does_not_waive_small_cells_with_large_ratios() {
     let regressions = compare_captures(&before, &after).expect("compare captures");
 
     assert!(regressions.iter().any(|regression| {
-        regression.workload == "single_tile_l0" && regression.metric == "p50_us"
+        regression.cell.workload == "single_tile_l0" && regression.cell.metric == "p50_us"
     }));
 }
 
@@ -360,60 +369,15 @@ fn compare_checks_p99_mean_and_peak_rss_regressions() {
     let regressions = compare_captures(&before, &after).expect("compare captures");
 
     assert!(regressions.iter().any(|regression| {
-        regression.workload == "single_tile_l0"
-            && regression.metric == "p99_us"
+        regression.cell.workload == "single_tile_l0"
+            && regression.cell.metric == "p99_us"
             && regression.regressed_runs == 3
     }));
     assert!(regressions.iter().any(|regression| {
-        regression.workload == PROCESS_METRICS_WORKLOAD
-            && regression.metric == "peak_rss_bytes"
+        regression.cell.workload == PROCESS_METRICS_WORKLOAD
+            && regression.cell.metric == "peak_rss_bytes"
             && regression.regressed_runs == 3
     }));
-}
-
-#[test]
-fn compare_skips_peak_rss_when_workload_sets_differ() {
-    let before = json!({
-        "metadata": {
-            "benchmark": {
-                "workloads": ["single_tile_l0"]
-            }
-        },
-        "runs": (0..5).map(|repeat| json!({
-            "slide_path": "fixture.svs",
-            "repeat_index": repeat,
-            "peak_rss_bytes": 1_000,
-            "workloads": [{
-                "name": "single_tile_l0",
-                "p50_us": 1_000,
-            }]
-        })).collect::<Vec<_>>()
-    });
-    let after = json!({
-        "metadata": {
-            "benchmark": {
-                "workloads": ["raw_tile_l0", "single_tile_l0"]
-            }
-        },
-        "runs": (0..5).map(|repeat| json!({
-            "slide_path": "fixture.svs",
-            "repeat_index": repeat,
-            "peak_rss_bytes": 2_000,
-            "workloads": [{
-                "name": "single_tile_l0",
-                "p50_us": 1_000,
-            }, {
-                "name": "raw_tile_l0",
-                "p50_us": 1_000,
-            }]
-        })).collect::<Vec<_>>()
-    });
-
-    let regressions = compare_captures(&before, &after).expect("compare captures");
-
-    assert!(!regressions
-        .iter()
-        .any(|regression| regression.workload == PROCESS_METRICS_WORKLOAD));
 }
 
 #[test]
@@ -452,10 +416,10 @@ fn compare_reports_but_does_not_gate_cache_diagnostics() {
     let regressions = compare_captures(&capture(2), &capture(4)).expect("compare captures");
 
     assert!(!regressions.iter().any(|regression| {
-        regression.workload == "region_2k" && regression.metric == "shared_cache_misses"
+        regression.cell.workload == "region_2k" && regression.cell.metric == "shared_cache_misses"
     }));
     assert!(!regressions.iter().any(|regression| {
-        regression.workload == "region_2k" && regression.metric == "shared_cache_hits"
+        regression.cell.workload == "region_2k" && regression.cell.metric == "shared_cache_hits"
     }));
 }
 
@@ -488,7 +452,7 @@ fn previous_release_gate_requires_three_throughput_regressions_in_five_repeats()
         .expect("confirmed throughput regression")
         .iter()
         .any(
-            |regression| regression.metric == "throughput_bytes_per_second"
+            |regression| regression.cell.metric == "throughput_bytes_per_second"
                 && regression.regressed_runs == 3
         ));
 }

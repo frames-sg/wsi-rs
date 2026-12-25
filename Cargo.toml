@@ -1,6 +1,6 @@
 [package]
 name = "wsi-rs"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "wsi-rs whole-slide image reader"
@@ -20,8 +20,6 @@ exclude = [
     ".github/**",
     "typos.toml",
 ]
-# Disable cargo's auto-discovery of binaries from src/bin/*.rs so only
-# intentionally listed command binaries are built.
 autobins = false
 
 [features]
@@ -29,15 +27,11 @@ default = []
 # Exposes parser entry points used only by the separate cargo-fuzz package.
 fuzzing = []
 # Exposes read-only process counters used by the OpenSlide performance shim.
-# This is intentionally off for ordinary library builds.
 route-telemetry = []
 # Enables OpenSlide compatibility-oracle parity tests via libloading.
-# Off by default; CI matrix runs with and without.
 parity-openslide = []
-# Enables Metal-backed parity comparisons (j2k CPU vs Metal).
-# Off by default; macOS only; CI matrix runs with and without.
+# Enables macOS Metal parity comparisons (j2k CPU vs Metal).
 parity-metal = ["metal"]
-# Enables Metal-backed device payloads.
 metal = [
     "dep:objc2",
     "dep:objc2-metal",
@@ -63,16 +57,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 tempfile = "3"
-j2k-jpeg = "0.15.0"
-j2k-jpegls = "0.15.0"
-j2k-core = "0.15.0"
-j2k-tilecodec = "0.15.0"
+j2k-jpeg = "0.15.1"
+j2k-jpegls = "0.15.1"
+j2k-core = "0.15.1"
+j2k-tilecodec = "0.15.1"
 zstd = "0.14.3"
-j2k = "0.15.0"
-jxr = "0.5.3"
-j2k-metal = { version = "0.15.0", optional = true }
-j2k-metal-support = { version = "0.15.0", optional = true }
-j2k-cuda = { version = "0.15.0", optional = true, default-features = false }
+j2k = "0.15.1"
+jxr = "0.6.0"
+j2k-metal = { version = "0.15.1", optional = true }
+j2k-metal-support = { version = "0.15.1", optional = true }
+j2k-cuda = { version = "0.15.1", optional = true, default-features = false }
 objc2 = { version = "=0.6.4", optional = true, default-features = false, features = ["std"] }
 objc2-metal = { version = "=0.3.2", optional = true, default-features = false, features = [
     "std",
@@ -98,7 +92,7 @@ cfb = "0.14.0"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
 # sha2 0.10 gates its ARM SHA-256 backend behind asm. Runtime CPU detection
-# retains the software fallback; other targets keep their existing backend.
+# retains the software fallback.
 sha2 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]
@@ -111,7 +105,7 @@ jpeg-decoder = { version = "0.3.2", features = ["platform_independent"] }
 jpeg-encoder = "0.6"
 tempfile = { workspace = true }
 toml = "0.8"
-j2k-native = "0.15.0"
+j2k-native = "0.15.1"
 syn = { version = "2", features = ["full", "visit"] }
 wsi-rs-test-support = { path = "test-support" }
 

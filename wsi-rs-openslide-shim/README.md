@@ -2,9 +2,8 @@
 
 > A drop-in replacement for the OpenSlide C library, backed by wsi-rs
 
-Many pathology tools read slides through [OpenSlide](https://openslide.org/)'s C library
-(`libopenslide`). This crate builds a shared library that exports the same C functions under the
-same file names, so a program linked against OpenSlide reads slides through
+The shim exports [OpenSlide](https://openslide.org/)'s C functions under the same library names.
+Programs linked against `libopenslide` can read slides through
 [wsi-rs](https://github.com/frames-sg/wsi-rs) without code changes.
 
 ## Build
@@ -39,10 +38,10 @@ wsi-rs-openslide-install install --shim <path-to-built-library> [--prefix <folde
 wsi-rs-openslide-install restore [--prefix <folder>]
 ```
 
-- `install` renames the OpenSlide libraries in `<prefix>/lib` that have the names in the table above
-  to backups, copies the shim in under those names, checks that the result loads, and records what
-  it did in `lib/.wsi-rs-openslide-shim-install.tsv`. If any step fails, it puts the original files
-  back.
+- `install` rejects symlinks for the shim and its destinations. It backs up existing
+  libraries in `<prefix>/lib` with the names above, installs the shim, checks that it
+  loads and records the changes in `lib/.wsi-rs-openslide-shim-install.tsv`. On failure it
+  restores the originals.
 - `restore` puts the backed-up libraries back.
 
 The default prefix is `/opt/homebrew` on macOS and `/usr/local` on Linux. Pass `--prefix` on
@@ -65,8 +64,3 @@ A cache created with `openslide_cache_create` stays valid while any slide uses i
 
 `openslide_get_version()` returns `OpenSlide 4.0.1+wsi-rs-<shim version>`: the OpenSlide version the
 shim matches, then the shim's own version.
-
----
-
-Part of [wsi-rs](https://github.com/frames-sg/wsi-rs). See the
-[Rust API documentation](https://docs.rs/wsi-rs).

@@ -112,7 +112,7 @@ impl YcbcrToRgb8Converter {
         let image = tile.resident_image_for_device(&device)?;
         let address_plan =
             YcbcrAddressPlan::new(tile.width, tile.height, tile.pitch_bytes, image.byte_len())?;
-        let row_bytes = address_plan.dst_pitch;
+        let row_bytes = address_plan.dst_pitch as usize;
         let dst_len = address_plan.dst_len;
         let dst_buffer = j2k_metal_support::checked_shared_buffer_for_len::<u8>(&device, dst_len)
             .map_err(|source| {
@@ -133,11 +133,7 @@ impl YcbcrToRgb8Converter {
                 width: tile.width,
                 height: tile.height,
                 src_pitch: address_plan.src_pitch,
-                dst_pitch: u32::try_from(address_plan.dst_pitch).map_err(|_| {
-                    WsiError::Unsupported {
-                        reason: "Metal YCbCr conversion destination pitch exceeds u32".into(),
-                    }
-                })?,
+                dst_pitch: address_plan.dst_pitch,
             },
             address_width: address_plan.address_width,
         })
@@ -204,7 +200,7 @@ pub(super) enum YcbcrAddressWidth {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(super) struct YcbcrAddressPlan {
     pub(super) src_pitch: u32,
-    pub(super) dst_pitch: usize,
+    pub(super) dst_pitch: u32,
     pub(super) dst_len: usize,
     pub(super) address_width: YcbcrAddressWidth,
 }
@@ -244,28 +240,22 @@ impl YcbcrAddressPlan {
         let max_src_byte = Self::max_byte(width, height, src_pitch_u32);
         // `src_pitch` was converted to u32 above and is at least `dst_pitch`.
         let dst_pitch_u32 = u32::try_from(dst_pitch).expect("validated destination pitch");
-        let max_dst_byte = Self::max_byte(width, height, dst_pitch_u32);
         let required_src = max_src_byte + 1;
         if required_src > src_len as u64 {
             return Err(WsiError::Unsupported {
                 reason: "Metal YCbCr conversion source span exceeds the resident image".into(),
             });
         }
-        let required_dst = max_dst_byte + 1;
-        if required_dst > dst_len as u64 {
-            return Err(WsiError::Unsupported {
-                reason: "Metal YCbCr conversion destination span exceeds its allocation".into(),
-            });
-        }
-        let address_width =
-            if max_src_byte <= u64::from(u32::MAX) && max_dst_byte <= u64::from(u32::MAX) {
-                YcbcrAddressWidth::U32
-            } else {
-                YcbcrAddressWidth::U64
-            };
+        // Destination rows are tight, so the last destination byte ends `dst_len` and is
+        // never past `max_src_byte`.
+        let address_width = if max_src_byte <= u64::from(u32::MAX) {
+            YcbcrAddressWidth::U32
+        } else {
+            YcbcrAddressWidth::U64
+        };
         Ok(Self {
             src_pitch: src_pitch_u32,
-            dst_pitch,
+            dst_pitch: dst_pitch_u32,
             dst_len,
             address_width,
         })

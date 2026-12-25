@@ -39,8 +39,7 @@ fn compressed_tiff_rejects_short_decoded_payloads() {
 
 #[test]
 fn packbits_tiles_decode_to_their_samples() {
-    // A 4x2 RGB tile: a replicate run for the first row's 12 equal samples,
-    // a literal run for the second row, and a no-op header between them.
+    // Replicate run for row 0, no-op header, then literal run for row 1.
     let mut tile = vec![(-11_i8) as u8, 200, (-128_i8) as u8, 11];
     let second_row: Vec<u8> = (0..12).map(|value| value * 20).collect();
     tile.extend_from_slice(&second_row);
@@ -171,8 +170,6 @@ fn grayscale_jpeg_photometric_follows_tiff_min_is_white() {
     assert_eq!(gray(0), EncodedTilePhotometricInterpretation::Monochrome1);
     assert_eq!(gray(1), EncodedTilePhotometricInterpretation::Monochrome2);
 }
-
-// ── FullDecodeCache tests ─────────────────────────────────────
 
 #[test]
 fn raw_compressed_tile_returns_standalone_tiled_jpeg_byte_identical() {
@@ -352,8 +349,6 @@ fn raw_compressed_tile_returns_standalone_ndpi_restart_jpeg() {
         None,
         raw.width(),
         raw.height(),
-        None,
-        None,
         J2kColorTransform::Auto,
     )
     .expect("decode raw NDPI JPEG tile");
@@ -372,8 +367,6 @@ fn raw_compressed_tile_crops_ndpi_levels_whose_restart_segments_cross_rows() {
             "unexpected error: {err}"
         );
 
-        // The restart interval cannot stand for the tile, so the raw tile is
-        // cropped losslessly out of the level JPEG its location reports.
         let raw = reader.read_raw_compressed_tile(&req).unwrap();
         assert_eq!(raw.compression(), Compression::Jpeg);
         assert_eq!((raw.width(), raw.height()), (width, 16));

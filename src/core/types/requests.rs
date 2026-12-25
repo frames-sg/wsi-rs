@@ -2,8 +2,6 @@ use std::{error::Error, fmt};
 
 use super::*;
 
-// ── Request types ──────────────────────────────────────────────────
-
 /// Selects a z/c/t plane. Default is (0,0,0) for plain 2D reads.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Default)]
 #[non_exhaustive]
@@ -75,7 +73,6 @@ impl RegionRequest {
         self
     }
 
-    /// The source tile at (`col`, `row`) of this request's level and plane.
     pub(crate) fn tile_at(&self, col: i64, row: i64) -> TileRequest {
         TileRequest {
             scene: self.scene,
@@ -308,8 +305,7 @@ impl TileViewRequest {
         self
     }
 
-    /// The source tile at this request's column and row, ignoring the
-    /// display tile size.
+    /// Ignores the display tile size.
     pub(crate) fn source_tile(&self) -> TileRequest {
         TileRequest {
             scene: self.scene,

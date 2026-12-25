@@ -6,9 +6,10 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-orange.svg)](https://github.com/frames-sg/wsi-rs#license)
 
 `wsi_rs.Slide` opens any slide [wsi-rs](https://github.com/frames-sg/wsi-rs) reads and returns its
-metadata, tile grid and encoded tile bytes. It does not decode pixels: pass the bytes to the
-[`j2k`](https://github.com/frames-sg/j2k) extension for JPEG and JPEG 2000 tensors, or to any
-decoder for the tile's codec. The wheel has no NumPy or PyTorch dependency.
+metadata, tile grid and encoded tile bytes. Some [bare payloads](#tile-locations) come back as
+decoded samples. For JPEG and JPEG 2000 tensors, pass the encoded bytes to the
+[`j2k`](https://github.com/frames-sg/j2k) extension, or use any decoder for the tile's codec.
+The wheel has no NumPy or PyTorch dependency.
 
 ```sh
 python -m pip install wsi-rs
@@ -68,52 +69,61 @@ the image when the stored image is larger than the tile:
   default), which is returned as the whole stored JPEG. `jpegtran -crop`, or decoding and slicing,
   extracts it.
 
-When several results are windows of one immutable encoded image, such as raw JPEG 2000 virtual
-tiles, one batch reuses the same Python `bytes` object for their `data`, and each result carries its
-own `tile_region`. Batch byte limits still count every requested result, including duplicates, so
-this does not increase the amount of input one call admits.
+Results that window the same immutable image, such as raw JPEG 2000 virtual tiles, share one Python
+`bytes` object. Each has its own `tile_region`. Batch limits count every request, including duplicates.
 
-A failed read raises an exception naming the failing input; a batch never returns a partial list, a
-black tile or decoded pixels in place of an error. The reader's resource limits apply, and one call
-returns at most 256 MiB of encoded data, so request fewer tiles if a batch exceeds it. Payloads stay
-valid after the slide object is deleted.
+A failed read names its input and returns no partial list, black substitute or
+decoded pixels. One call returns at most 256 MiB of encoded data; request
+fewer tiles if it exceeds the reader's limits. Payloads outlive the slide.
 
 ## Tile Locations
 
-`tile_location(col, row, *, level=0, scene=0, series=0, plane=(0, 0, 0))` reports where a tile's
-encoded bytes are stored, from the file's index, without decoding the tile. A few formats read a
-handful of marker bytes to place a range exactly.
-`level_tile_locations(*, level=0, scene=0, series=0, plane=(0, 0, 0))` does this for a whole level
-and returns `tile_width`, `tile_height`, `tiles_across`, `tiles_down` and `tiles`, a tuple of
-`(col, row, location)` in row-major order. It is bounded by the reader's tile-index limit, and one
-unreadable location fails the call with an error naming the tile. Formats without location support
-raise `ValueError`.
+| Call | Result |
+| --- | --- |
+| `tile_location(col, row, *, level=0, scene=0, series=0, plane=(0, 0, 0))` | One tile's indexed byte location. |
+| `level_tile_locations(*, level=0, scene=0, series=0, plane=(0, 0, 0))` | `tile_width`, `tile_height`, `tiles_across`, `tiles_down` and row-major `(col, row, location)` entries for a level. |
+
+Location queries do not decode pixels. A few formats read marker bytes to
+place a range exactly. The level query is bounded by the tile-index limit; an
+unreadable entry fails the call and names its tile. Formats without location
+support raise `ValueError`.
 
 A `TileLocation` has a `kind`:
 
-- `stored`: `tile_size` is the tile clipped at the level edge, and `units` lists the encoded images
-  it is made from. Most formats use one unit per tile; a tile of a strip-based TIFF lists every
-  strip it covers.
-- `absent`: the file stores no pixels for the tile, such as a sparse or empty TIFF tile, a missing
-  DICOM frame or VSI background. Readers paint background; Zarr omits the chunk and uses
-  `fill_value`.
-- `not_addressable`: no byte range holds the tile's pixels. `reason` is `synthetic_level` (with
-  `base_level` and `factor`), `resampled`, `codestream_window` (a window of one large JPEG 2000
-  codestream) or `not_stored`.
+- `stored`: `tile_size` is clipped at the level edge. `units` lists its
+  encoded images. Most tiles have one unit; strip-based TIFF tiles list every
+  covered strip.
+- `absent`: the file stores no pixels, as with sparse TIFF, a missing DICOM
+  frame or VSI background. Readers paint background; Zarr uses `fill_value`.
+- `not_addressable`: no byte range holds the pixels. `reason` is
+  `synthetic_level` (with `base_level` and `factor`), `resampled`,
+  `codestream_window` (a window of one large JPEG 2000 codestream) or
+  `not_stored`.
 
 An `EncodedUnit` has:
 
-- `path`: the slide file as the reader opened it.
-- `segments`: `(offset, length)` byte ranges in stream order.
-- `framing`, `prefix` and `suffix`: how the segments form a stream (table below).
-- `stored_size`: the encoded image size, including edge padding.
-- `source_region`: the part of the stored image the tile uses. `tile_region`: where that part lands
-  in the tile.
-- `codec`: a dictionary with `compression` (the names `CompressedTile.codec` uses),
-  `bits_per_sample`, `significant_bits`, `samples_per_pixel`, `photometric_interpretation`,
-  `planar_configuration` (`chunky` or `planar`), `channel_order` (`rgb`, or `bgr` for CZI),
-  `predictor` (`none`, `horizontal` or `floating_point`), `byte_order` (`little`, `big` or `None`),
-  `chroma_subsampling` and `jpeg_tables` (bytes or `None`).
+- `path`: the opened slide file.
+- `segments`: `(offset, length)` ranges in stream order.
+- `framing`, `prefix`, `suffix`: how those ranges form a stream (table
+  below).
+- `stored_size`: encoded dimensions, including edge padding.
+- `source_region`: the stored-image rectangle used by the tile.
+- `tile_region`: where `source_region` lands in the tile.
+- `codec`: storage and sample metadata.
+
+The `codec` dictionary contains:
+
+| Key | Value |
+| --- | --- |
+| `compression` | The name used by `CompressedTile.codec`. |
+| `bits_per_sample`, `significant_bits`, `samples_per_pixel` | Sample layout. |
+| `photometric_interpretation` | Encoded color interpretation. |
+| `planar_configuration` | `chunky` or `planar`. |
+| `channel_order` | `rgb`, or `bgr` for CZI. |
+| `predictor` | `none`, `horizontal` or `floating_point`. |
+| `byte_order` | `little`, `big` or `None`. |
+| `chroma_subsampling` | Encoded chroma sampling. |
+| `jpeg_tables` | JPEG table bytes or `None`. |
 
 | `framing`      | The bytes at `segments` are                                                                                                                                                            |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -128,9 +138,9 @@ bare payloads a `CompressedTile` cannot describe (a predictor, separate sample p
 byte order, B, G, R order or masked high bits), which `read_tiles_compressed` returns as decoded
 `none` samples. Subsampled YCbCr payloads have locations but no compressed read.
 
-`to_dict()` on a level, location or unit returns plain ints, strings, bytes, lists and dictionaries;
-only the bytes need encoding before `json.dumps`. Values added by a newer reader are reported as
-`unknown`.
+`to_dict()` on a level, location or unit returns plain ints, strings, bytes, `None`, lists and
+dictionaries. Only bytes need encoding before `json.dumps`. Values added by a newer reader are
+reported as `unknown`.
 
 ## Kerchunk References
 
@@ -198,8 +208,3 @@ python -m unittest discover -s wsi-rs-python/tests -v
 With a local `j2k` wheel and NumPy installed, the tests also decode tiles through `j2k`, and with a
 Metal build and PyTorch MPS, they decode a DICOM JPEG 2000 tile into an MPS tensor. Set
 `WSI_REQUIRE_J2K=1` to fail instead of skipping when `j2k` is missing.
-
----
-
-Part of [wsi-rs](https://github.com/frames-sg/wsi-rs). See the
-[Rust API documentation](https://docs.rs/wsi-rs).

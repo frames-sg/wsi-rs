@@ -1,5 +1,3 @@
-//! Checked materialization of tightly packed device readback bytes.
-
 use crate::core::limits::{ensure_within, reserved_vec};
 use crate::{error::WsiError, CpuTile, CpuTileData, CpuTileLayout, PixelFormat};
 
@@ -13,8 +11,7 @@ pub(super) fn enforce_download_limit(
     ensure_within(resource, requested, MAX_DEVICE_DOWNLOAD_BYTES).map(drop)
 }
 
-/// An empty buffer with room for `byte_len` readback bytes. An allocation
-/// that fails is reported against the download limit, naming `resource`.
+/// Reports allocation failure as exceeding the download limit.
 pub(super) fn try_reserve_download(
     byte_len: usize,
     resource: &'static str,
@@ -27,7 +24,6 @@ pub(super) fn try_reserve_download(
     )
 }
 
-/// Rejects a device surface whose row pitch cannot hold one logical row.
 pub(super) fn check_row_pitch(
     pitch_bytes: usize,
     row_bytes: usize,
@@ -103,6 +99,7 @@ pub(super) fn downloaded_bytes_to_cpu_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ColorSpace, SampleType};
 
     #[test]
     fn byte_readback_retains_interleaved_pixels_and_checks_total_extent() {
@@ -113,7 +110,38 @@ mod tests {
             panic!("RGB8 readback must retain byte storage");
         };
         assert_eq!(&*actual, &bytes);
-        assert!(tight_download_layout(u32::MAX, u32::MAX, PixelFormat::Rgba16, "Metal").is_err());
+        let error = tight_download_layout(u32::MAX, u32::MAX, PixelFormat::Rgba16, "Metal")
+            .expect_err("an overflowing readback must fail before allocation");
+        assert!(error.to_string().contains("overflow"), "{error}");
+    }
+
+    #[test]
+    fn downloaded_bytes_convert_all_public_pixel_families() {
+        for (format, channels, color_space) in [
+            (PixelFormat::Gray8, 1, ColorSpace::Grayscale),
+            (PixelFormat::Rgb8, 3, ColorSpace::Rgb),
+            (PixelFormat::Rgba8, 4, ColorSpace::Rgba),
+            (PixelFormat::Gray16, 1, ColorSpace::Grayscale),
+            (PixelFormat::Rgb16, 3, ColorSpace::Rgb),
+            (PixelFormat::Rgba16, 4, ColorSpace::Rgba),
+        ] {
+            let (_, byte_len) = tight_download_layout(2, 1, format, "CUDA").expect("valid layout");
+            let bytes = (0..byte_len).map(|value| value as u8).collect();
+            let tile = downloaded_bytes_to_cpu_tile(2, 1, format, bytes, "CUDA")
+                .expect("downloaded bytes form a valid CpuTile");
+            assert_eq!(tile.channels, channels);
+            assert_eq!(tile.color_space, color_space);
+            assert_eq!(tile.layout, CpuTileLayout::Interleaved);
+            match (format.sample_type(), &tile.data) {
+                (SampleType::Uint8, CpuTileData::U8(samples)) => {
+                    assert_eq!(samples.len(), 2 * channels as usize);
+                }
+                (SampleType::Uint16, CpuTileData::U16(samples)) => {
+                    assert_eq!(samples.len(), 2 * channels as usize);
+                }
+                other => panic!("unexpected CPU tile storage: {other:?}"),
+            }
+        }
     }
 
     #[test]

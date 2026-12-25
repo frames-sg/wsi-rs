@@ -2,20 +2,8 @@ use std::sync::Arc;
 
 use crate::core::cache::{CacheKey, TileCache, TileClaim};
 use crate::core::registry::SlideReader;
-use crate::core::types::{
-    CpuTile, Dataset, Level, RegionRequest, Scene, Series, TileHit, TileRequest,
-};
+use crate::core::types::{CpuTile, RegionRequest, TileHit, TileRequest};
 use crate::error::WsiError;
-
-pub(super) fn validate_region_request<'a>(
-    dataset: &'a Dataset,
-    req: &RegionRequest,
-) -> Result<(&'a Scene, &'a Series, &'a Level), WsiError> {
-    let (scene, series, level) = dataset.level(req.scene, req.series, req.level)?;
-    series.axes.validate_plane(req.plane.get())?;
-
-    Ok((scene, series, level))
-}
 
 pub(super) struct RegionTileResolver<'a, T: SlideReader + ?Sized> {
     source: &'a T,
@@ -54,7 +42,6 @@ impl<'a, T: SlideReader + ?Sized> RegionTileResolver<'a, T> {
         )
     }
 
-    /// Resolves `hits` in order: one tile on its own, several as a batch.
     pub(super) fn resolve(&self, hits: &[TileHit]) -> Result<Vec<Arc<CpuTile>>, WsiError> {
         match hits {
             [hit] => Ok(vec![self.resolve_one(hit.col, hit.row)?]),

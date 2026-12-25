@@ -7,13 +7,11 @@ use crate::decode::jpeg::frame::{jpeg_sof_dimensions, jpeg_sof_segment, JpegFram
 
 const EOI: [u8; 2] = [0xFF, 0xD9];
 
-/// What every tile of one NDPI level plane shares.
 pub(super) struct NdpiParams {
     /// Framing of restart-interval tiles; `None` when the intervals do not
     /// align to image rows or the header cannot be resized to one tile.
     restart: Option<NdpiRestartFraming>,
-    /// The level's whole JPEG as one unit; `Ok(None)` when no standard
-    /// stream can be framed for it.
+    /// `Ok(None)` when no standard JPEG stream can be framed for the level.
     strip: Result<Option<NdpiStripUnit>, String>,
 }
 
@@ -76,14 +74,11 @@ impl TiffPixelReader {
         };
         let restart = match source {
             TileSource::NdpiJpeg {
-                mcu_starts_tag,
-                restart_interval,
-                ..
+                restart_interval, ..
             } if ndpi_restart_segments_align_to_rows(level_w, vtw, *restart_interval) => self
                 .ndpi_restart_framing(
                     *ifd_id,
                     jpeg_header,
-                    *mcu_starts_tag,
                     *strip_offset,
                     *strip_byte_count,
                     (vtw, vth),
@@ -102,15 +97,12 @@ impl TiffPixelReader {
         })
     }
 
-    /// The restart framing of a level, or `None` when the level header cannot
-    /// be resized to one virtual tile. Reads the two bytes around the second
-    /// interval's start and the strip's last two bytes, once per level, to
-    /// learn which side of each RST marker the MCU-starts table points at.
+    /// Probes the second interval's start for the side of each RST marker the
+    /// MCU-starts table points at, and the strip's last two bytes for EOI.
     fn ndpi_restart_framing(
         &self,
         ifd_id: IfdId,
         jpeg_header: &[u8],
-        mcu_starts_tag: u16,
         strip_offset: u64,
         strip_byte_count: u64,
         (vtw, vth): (u32, u32),
@@ -125,8 +117,7 @@ impl TiffPixelReader {
         };
         let photometric = self.tiff_jpeg_raw_photometric(ifd_id, &prefix, &info)?;
 
-        let starts =
-            self.ndpi_mcu_starts(ifd_id, mcu_starts_tag, strip_offset, strip_byte_count)?;
+        let starts = self.ndpi_mcu_starts(ifd_id, strip_offset, strip_byte_count)?;
         let read = |offset: u64, len: u64| {
             strip_offset
                 .checked_add(offset)
@@ -138,8 +129,8 @@ impl TiffPixelReader {
                 })
         };
         let is_restart = |bytes: &[u8]| bytes[0] == 0xFF && (0xD0..=0xD7).contains(&bytes[1]);
-        let (leading_marker, trailing_marker) = match starts.as_slice().get(1) {
-            Some(&second) if second >= 2 && second.saturating_add(2) <= strip_byte_count => {
+        let (leading_marker, trailing_marker) = match starts.get(1) {
+            Some(second) if second >= 2 && second.saturating_add(2) <= strip_byte_count => {
                 let around = read(second - 2, 4)?;
                 let at_marker = is_restart(&around[2..]);
                 (at_marker, !at_marker && is_restart(&around[..2]))
@@ -159,8 +150,7 @@ impl TiffPixelReader {
         }))
     }
 
-    /// Where `req` lies in its level's single JPEG, for tiles no restart
-    /// interval serves; `None` when a restart interval does.
+    /// Returns `None` when a restart interval serves the tile.
     pub(in super::super) fn ndpi_level_jpeg_location(
         &self,
         req: &TileRequest,
@@ -170,8 +160,7 @@ impl TiffPixelReader {
         Ok((!restart).then_some(location))
     }
 
-    /// The tile's location, and whether a restart interval serves it rather
-    /// than the level's whole JPEG.
+    /// The flag is true when a restart interval serves the tile.
     pub(super) fn ndpi_tile_location_kind(
         &self,
         req: &TileRequest,
@@ -181,28 +170,17 @@ impl TiffPixelReader {
         let SourceParams::Ndpi(params) = params.as_ref() else {
             return Err(WsiError::tile_read(req, "NDPI source has tile parameters"));
         };
-        let (level_w, level_h, vtw, vth) = self.ndpi_whole_level_geometry(
-            req.scene,
-            req.series,
-            req.level,
-            req.col,
-            req.row,
-            "NDPI tile locations expect a WholeLevel tile layout",
-        )?;
-        let (col, row) = checked_grid_tile(
-            req,
-            level_w.div_ceil(u64::from(vtw)),
-            level_h.div_ceil(u64::from(vth)),
-        )?;
-        let (x, y) = (col * u64::from(vtw), row * u64::from(vth));
-        let width = (level_w - x).min(u64::from(vtw)) as u32;
-        let height = (level_h - y).min(u64::from(vth)) as u32;
+        let RegularTile {
+            x,
+            y,
+            width,
+            height,
+        } = self.ndpi_virtual_tile(req, "NDPI tile locations expect a WholeLevel tile layout")?;
         let tile_region = PixelRect::new(0, 0, width, height);
 
         if let (
             TileSource::NdpiJpeg {
                 ifd_id,
-                mcu_starts_tag,
                 tiles_across,
                 tiles_down,
                 strip_offset,
@@ -212,7 +190,8 @@ impl TiffPixelReader {
             Some(restart),
         ) = (source, &params.restart)
         {
-            checked_grid_tile(req, u64::from(*tiles_across), u64::from(*tiles_down))?;
+            let (col, row) =
+                checked_grid_tile(req, u64::from(*tiles_across), u64::from(*tiles_down))?;
             let strip_key = NdpiStripKey {
                 ifd_id: *ifd_id,
                 col: col as u32,
@@ -222,7 +201,6 @@ impl TiffPixelReader {
             // An interval the table cannot locate is served by the whole JPEG.
             if let Ok((start, end)) = self.ndpi_restart_segment(
                 *ifd_id,
-                *mcu_starts_tag,
                 *tiles_across,
                 *strip_offset,
                 *strip_byte_count,
@@ -307,12 +285,10 @@ impl TiffPixelReader {
 }
 
 impl TiffPixelReader {
-    /// The level's whole JPEG strip as one unit. A strip whose SOF states its
-    /// size is a standalone JPEG. A zero SOF size (levels past the JPEG size
-    /// limit) gets a header stating the level size, restart interval kept, in
-    /// front of the strip's entropy data; `Ok(None)` when the level size does
-    /// not fit a JPEG header either. Its color is read from the whole header
-    /// (Adobe APP14, SOF component ids and sampling) as the decoder reads it.
+    /// Levels past the JPEG size limit have a zero SOF size. They get a header stating
+    /// the level size, restart interval kept, before the strip's entropy data.
+    /// Returns `Ok(None)` when the level size does not fit a JPEG header either.
+    /// Color comes from the whole header, as the decoder reads it.
     fn ndpi_strip_unit(
         &self,
         ifd_id: IfdId,

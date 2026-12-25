@@ -1,21 +1,5 @@
 use super::super::*;
 
-#[test]
-fn clamp_ndpi_strip_crop_limits_edge_requests_to_strip_bounds() {
-    assert_eq!(
-        TiffPixelReader::clamp_ndpi_strip_crop(112, 0, 136, 240, 104, 240),
-        None
-    );
-    assert_eq!(
-        TiffPixelReader::clamp_ndpi_strip_crop(0, 0, 136, 240, 104, 240),
-        Some((104, 240))
-    );
-    assert_eq!(
-        TiffPixelReader::clamp_ndpi_strip_crop(112, 16, 136, 240, 248, 240),
-        Some((136, 224))
-    );
-}
-
 fn make_ndpi_strip(width: u32, height: u32, rgb: [u8; 3]) -> Arc<CpuTile> {
     let mut data = vec![0u8; width as usize * height as usize * 3];
     for pixel in data.as_chunks_mut::<3>().0 {
@@ -34,6 +18,12 @@ fn make_ndpi_strip(width: u32, height: u32, rgb: [u8; 3]) -> Arc<CpuTile> {
 #[test]
 fn ndpi_display_tile_only_populates_requested_strip_keys() {
     let (reader, ifd_id) = build_test_ndpi_reader_for_strip_cache(680, 72, 5);
+
+    let empty = reader
+        .read_display_tile(&TileViewRequest::new(0, 0, 1, 0, 0, 0, 32))
+        .unwrap();
+    assert_eq!(empty.width, 0);
+    assert_eq!(reader.ndpi_strip_cache.current_bytes(), 0);
 
     let tile = reader
         .read_display_tile(&TileViewRequest {
@@ -163,6 +153,91 @@ fn ndpi_display_tile_composites_from_strip_cache_across_rows_and_columns() {
 }
 
 #[test]
+fn ndpi_display_tile_clips_before_narrowing_in_a_level_wider_than_u32() {
+    let (mut reader, ifd_id) = build_test_ndpi_reader_for_strip_cache(256, 48, 2);
+    reader.layout.dataset.scenes[0].series[0].levels[1]
+        .dimensions
+        .0 = (1 << 32) + 1;
+    for (col, red) in [(0, 10), (1, 20)] {
+        reader.ndpi_strip_cache.put(
+            NdpiStripKey {
+                ifd_id,
+                col,
+                native_row: 0,
+                scale_denom: 1,
+            },
+            make_ndpi_strip(128, 16, [red, 0, 0]),
+        );
+    }
+
+    let tile = reader
+        .read_display_tile(&TileViewRequest::new(0, 0, 1, 0, 0, 200, 16))
+        .unwrap();
+    assert_eq!((tile.width, tile.height), (200, 16));
+    let rgb = tile.data.as_u8().unwrap();
+    assert_eq!(&rgb[..3], &[10, 0, 0]);
+    assert_eq!(&rgb[199 * 3..200 * 3], &[20, 0, 0]);
+
+    // Truncating this origin to `u32` would return the first strip.
+    let error = reader
+        .read_display_tile(&TileViewRequest::new(0, 0, 1, 1 << 25, 0, 128, 16))
+        .unwrap_err();
+    assert!(error.to_string().contains("exceeds u32"), "{error}");
+}
+
+#[test]
+fn ndpi_display_tile_rejects_origins_outside_the_level() {
+    let (reader, _) = build_test_ndpi_reader_for_strip_cache(256, 48, 2);
+    for (col, row) in [
+        (-1, 0),
+        (0, -1),
+        (2, 0),
+        (0, 3),
+        (i64::MIN, 0),
+        (i64::MAX, 0),
+        (0, i64::MIN),
+        (0, i64::MAX),
+    ] {
+        let error = reader
+            .read_display_tile(&TileViewRequest::new(0, 0, 1, col, row, 128, 16))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("origin out of bounds"),
+            "({col}, {row}): {error}"
+        );
+    }
+}
+
+#[test]
+fn ndpi_display_tile_respects_the_configured_decoded_output_limit() {
+    const TILE_BYTES: u64 = 128 * 16 * 3;
+    let mut reader = super::fixtures::build_test_ndpi_restart_reader(false);
+    // The same bytes the fixture reads, reopened below under each limit.
+    let (file, _, _) = build_ndpi_scan_data_tiff_from_blobs(
+        128,
+        16,
+        &super::fixtures::TEST_NDPI_RESTART_COLORS,
+        false,
+    );
+    let mut read_with_limit = |limit| {
+        let limits = crate::SlideLimits::default()
+            .with_decoded_output_bytes(limit)
+            .unwrap();
+        let budget = crate::core::registry::OpenBudget::new(limits);
+        reader.container = Arc::new(TiffContainer::open_with_budget(file.path(), budget).unwrap());
+        reader.read_display_tile(&TileViewRequest::new(0, 0, 0, 0, 0, 128, 16))
+    };
+
+    let error = read_with_limit(TILE_BYTES - 1).unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds 6143 byte safety limit"),
+        "{error}"
+    );
+    let tile = read_with_limit(TILE_BYTES).unwrap();
+    assert_eq!((tile.width, tile.height), (128, 16));
+}
+
+#[test]
 fn ndpi_display_tile_composites_across_multiple_strip_rows_and_columns() {
     let (reader, ifd_id) = build_test_ndpi_reader_for_strip_cache(320, 600, 3);
     {
@@ -277,8 +352,6 @@ fn cancelled_ndpi_batch_does_not_start_source_decodes() {
 fn uncached_ndpi_regions_decode_their_strips_on_one_worker() {
     use crate::core::execution_telemetry::{test_count, Event};
     let request = RegionRequest::new(0, 0, 0, (-7, -2), (77, 19));
-    // Compose a cold region inside a pool, as the process pool would, and
-    // count the strips decoded on the composing thread itself.
     let read_in_pool = |threads| {
         let reader = super::fixtures::build_test_ndpi_restart_reader(false);
         let pool = rayon::ThreadPoolBuilder::new()
@@ -301,7 +374,6 @@ fn uncached_ndpi_regions_decode_their_strips_on_one_worker() {
             (decoded() - before, tile)
         })
     };
-    // A one-thread pool necessarily decodes every strip on that thread.
     let (all_strips, expected) = read_in_pool(1);
     let (on_composer, actual) = read_in_pool(4);
     assert!(all_strips > 1, "the region spans several strips");
@@ -311,7 +383,6 @@ fn uncached_ndpi_regions_decode_their_strips_on_one_worker() {
     );
     assert_eq!(actual.as_u8(), expected.as_u8());
 
-    // From an ordinary thread, the cold region makes one pool handoff.
     let reader = super::fixtures::build_test_ndpi_restart_reader(false);
     let cache = crate::TileCache::new(1024 * 1024);
     let mut context = crate::core::registry::SlideReadContext::new(Some(&cache), 8192);

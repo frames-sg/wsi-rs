@@ -1,4 +1,3 @@
-use crate::core::registry::composition::resolution::validate_region_request;
 use crate::core::types::{Dataset, RegionRequest, Series, TileHit};
 use crate::error::WsiError;
 
@@ -11,15 +10,16 @@ pub(in crate::core::registry) struct RegionReadPlan<'a> {
 }
 
 impl<'a> RegionReadPlan<'a> {
-    /// Plans `request` from its whole-pixel origin, or from `origin_px` when
-    /// given: a fractional origin, whose read keeps tile coverage as alpha.
+    /// `origin_px` overrides the request's whole-pixel origin with a fractional
+    /// one and keeps tile coverage as alpha.
     pub(in crate::core::registry) fn new(
         dataset: &'a Dataset,
         request: &RegionRequest,
         origin_px: Option<(f64, f64)>,
         max_region_pixels: u64,
     ) -> Result<Self, WsiError> {
-        let (_, series, level) = validate_region_request(dataset, request)?;
+        let (series, level) =
+            dataset.level_at_plane(request.scene, request.series, request.level, request.plane)?;
         let (output_width, output_height) = request.size_px;
         check_region_pixel_limit(output_width, output_height, max_region_pixels)?;
         let layout = &level.tile_layout;

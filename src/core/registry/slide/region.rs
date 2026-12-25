@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::batch::cpu_worker_count;
 use crate::core::limits::{OptionalWork, ReadExecutionContext};
 use crate::core::registry::composition::RegionReadPlan;
 
@@ -40,9 +41,8 @@ impl Slide {
 }
 
 impl PlannedRegionRead<'_> {
-    /// Batch boundaries, plus any optional staging that lets streamed batches
-    /// decode several tiles at once. Hold the returned work until composition
-    /// completes.
+    /// Hold the returned optional work until composition completes because it
+    /// reserves staging for parallel tile decoding.
     pub(super) fn batch_ends<'e>(
         &mut self,
         slide: &Slide,
@@ -51,18 +51,16 @@ impl PlannedRegionRead<'_> {
         cache: &TileCache,
         execution: &'e ReadExecutionContext<'_>,
     ) -> Result<(Vec<usize>, Option<OptionalWork<'e>>), WsiError> {
-        // A handled format fast path needs only its own encoded bound. Query
-        // generic tile inputs only when generic composition will execute them.
+        // Tile bounds are queried here because a handled fast path never needs them.
         let tiles: Vec<_> = self
             .plan
             .hits
             .iter()
             .map(|hit| req.tile_at(hit.col, hit.row))
             .collect();
-        // A reader may know stored tile sizes only once an index is loaded.
-        // Without it each tile reserves the whole encoded unit, and the first
-        // region read of a level streams its tiles one at a time. Tiles the
-        // cache already holds are not read, so they need no index.
+        // Some readers know stored tile sizes only after loading an index. Without it,
+        // each tile reserves a whole encoded unit and tiles stream one at a time.
+        // Fully cached regions need no index.
         if !composition::region_plan_is_cached(cache, slide.dataset().id, req, &self.plan) {
             slide
                 .source
@@ -74,10 +72,8 @@ impl PlannedRegionRead<'_> {
         let sizes = &self.sizes;
         let encoded = self.encoded;
         let largest = sizes.iter().map(|&(decoded, _)| decoded).max().unwrap_or(0);
-        // Wider streamed batches raised measured RSS by 15–22%. Keep decoded
-        // and codec staging below half the output allowance and 1 MiB. Small
-        // concurrent regions otherwise still exceeded the RSS ceiling. A larger
-        // individual source and complete batches retain their existing paths.
+        // Limit staging for concurrent reads of small regions, but always
+        // allow one source tile. Complete batches use the full budgets below.
         let staging = (output_bytes / 2).min(1024 * 1024).max(largest);
         let (all_decoded, all_encoded) = sizes.iter().fold(
             (0_u64, 0_u64),
@@ -88,9 +84,9 @@ impl PlannedRegionRead<'_> {
                 )
             },
         );
-        // Before composition starts, both output-sized allowances are available
-        // for a complete tile batch. Preserve this existing dense path even with
-        // one worker: the codec limits concurrency, not the result cardinality.
+        // A complete batch can use both output-sized allowances because composition
+        // has not started. Keep it even with one worker, since the codec limits
+        // concurrency rather than batch size.
         if all_decoded <= output_bytes && all_encoded <= encoded {
             let ends = if sizes.is_empty() {
                 Vec::new()
@@ -99,9 +95,8 @@ impl PlannedRegionRead<'_> {
             };
             return Ok((ends, None));
         }
-        // A tile larger than the staging allowance otherwise streams alone and
-        // decodes serially. Idle cores may decode several such tiles at once
-        // when optional memory covers their decoded and codec staging.
+        // A tile larger than the staging allowance otherwise streams alone. Optional
+        // memory for decoded and codec staging lets idle cores decode several at once.
         let width = (1 + crate::core::batch::idle_cores()).min(sizes.len());
         // Each batched tile needs its decoded bytes twice: output and codec work.
         let extra = largest
@@ -125,17 +120,14 @@ impl PlannedRegionRead<'_> {
             while end < sizes.len() {
                 let next_decoded = decoded.saturating_add(sizes[end].0);
                 let next_inputs = inputs.saturating_add(sizes[end].1);
-                // Streaming already retains the composed output. Both decoded
-                // tiles and codec work must fit its remaining staging allowance;
-                // unused encoded capacity never expands decoded concurrency.
+                // The composed output already uses one allowance, so decoded tiles and codec
+                // work share staging. Unused encoded capacity must not widen batches.
                 if next_decoded.saturating_mul(2) > staging || next_inputs > encoded {
                     break;
                 }
                 // Singleton staging needs no worker count. Querying it starts
                 // the codec pool, even for cached reads of ordinary JPEG tiles.
-                if end - start
-                    >= *workers.get_or_insert_with(|| slide.decode_runtime.cpu_worker_count())
-                {
+                if end - start >= *workers.get_or_insert_with(cpu_worker_count) {
                     break;
                 }
                 decoded = next_decoded;

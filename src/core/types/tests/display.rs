@@ -193,8 +193,8 @@ fn to_rgba_windowed_u16() {
     };
     let window = DisplayWindow::new(0.0, 1000.0).unwrap();
     let img = buf.to_rgba_windowed(&window).unwrap();
-    assert_eq!(img.get_pixel(0, 0).0[0], 0); // 0 maps to 0
-    assert_eq!(img.get_pixel(1, 0).0[0], 255); // 1000 maps to 255
+    assert_eq!(img.get_pixel(0, 0).0[0], 0);
+    assert_eq!(img.get_pixel(1, 0).0[0], 255);
 }
 
 #[test]
@@ -237,26 +237,6 @@ fn display_window_new_rejects_invalid_bounds() {
 }
 
 #[test]
-fn display_window_new_rejects_zero_range_before_conversion() {
-    let err = DisplayWindow::new(50.0, 50.0).unwrap_err();
-    assert!(matches!(err, WsiError::DisplayConversion(_)));
-}
-
-#[test]
-fn to_rgb_from_rgb_u8() {
-    let buf = CpuTile {
-        width: 1,
-        height: 1,
-        channels: 3,
-        color_space: ColorSpace::Rgb,
-        layout: CpuTileLayout::Interleaved,
-        data: CpuTileData::u8(vec![100, 150, 200]),
-    };
-    let img = buf.to_rgb().unwrap();
-    assert_eq!(img.get_pixel(0, 0).0, [100, 150, 200]);
-}
-
-#[test]
 fn into_rgb_reuses_interleaved_rgb_storage() {
     let raw = vec![100, 150, 200];
     let ptr = raw.as_ptr();
@@ -291,6 +271,37 @@ fn into_rgba_reuses_interleaved_rgba_storage() {
 }
 
 #[test]
+fn owned_conversions_copy_shared_storage() {
+    let shared = Arc::new(vec![100, 150, 200]);
+    let buf = CpuTile {
+        width: 1,
+        height: 1,
+        channels: 3,
+        color_space: ColorSpace::Rgb,
+        layout: CpuTileLayout::Interleaved,
+        data: CpuTileData::U8(Arc::clone(&shared)),
+    };
+    let mut img = buf.into_rgb().unwrap();
+    assert_eq!(img.as_raw(), &[100, 150, 200]);
+    img.get_pixel_mut(0, 0).0 = [0; 3];
+    assert_eq!(shared.as_slice(), &[100, 150, 200]);
+
+    let shared = Arc::new(vec![100, 150, 200, 255]);
+    let buf = CpuTile {
+        width: 1,
+        height: 1,
+        channels: 4,
+        color_space: ColorSpace::Rgba,
+        layout: CpuTileLayout::Interleaved,
+        data: CpuTileData::U8(Arc::clone(&shared)),
+    };
+    let mut img = buf.into_rgba().unwrap();
+    assert_eq!(img.as_raw(), &[100, 150, 200, 255]);
+    img.get_pixel_mut(0, 0).0 = [0; 4];
+    assert_eq!(shared.as_slice(), &[100, 150, 200, 255]);
+}
+
+#[test]
 fn to_rgba_reads_interleaved_and_planar_rgba_layouts_identically() {
     let interleaved = CpuTile {
         width: 2,
@@ -317,8 +328,6 @@ fn to_rgba_reads_interleaved_and_planar_rgba_layouts_identically() {
         assert_eq!(buf.to_rgb().unwrap().as_raw(), &[10, 20, 30, 40, 50, 60]);
     }
 }
-
-// --- CpuTile::new() ---
 
 #[test]
 fn to_rgb_direct_path_rgb8() {
@@ -463,13 +472,11 @@ fn windowed_conversion_names_unsupported_channel_layouts() {
     );
 }
 
-// --- Arc Palette ---
-
 #[test]
 fn palette_clone_is_cheap() {
     let lut = Arc::new(vec![[255, 0, 0]; 256]);
     let cs = ColorSpace::Palette(lut.clone());
     let cs2 = cs.clone();
     drop(cs2);
-    assert_eq!(Arc::strong_count(&lut), 2); // original + cs
+    assert_eq!(Arc::strong_count(&lut), 2);
 }

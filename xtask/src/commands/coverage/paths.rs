@@ -1,11 +1,7 @@
-#[cfg(test)]
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::commands::process::git_in;
 
-/// The repository containing the current directory, which coverage gates
-/// inspect.
 pub(super) fn git_repo_root() -> Result<PathBuf, String> {
     Ok(PathBuf::from(
         git_in(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim(),
@@ -35,7 +31,7 @@ pub(super) fn is_production_coverage_path(path: &Path) -> bool {
             .any(|root| path_matches_root(path, root))
 }
 
-pub(super) fn is_workspace_coverage_path(path: &Path) -> bool {
+fn is_workspace_coverage_path(path: &Path) -> bool {
     const WORKSPACE_SOURCE_ROOTS: &[&str] = &[
         "src",
         "wsi-rs-openslide-shim/src",
@@ -43,13 +39,6 @@ pub(super) fn is_workspace_coverage_path(path: &Path) -> bool {
         "perf-runner/src",
     ];
 
-    is_coverage_candidate(path)
-        && WORKSPACE_SOURCE_ROOTS
-            .iter()
-            .any(|root| path.starts_with(root))
-}
-
-pub(super) fn is_coverage_candidate(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "rs")
         && path
             .file_name()
@@ -57,16 +46,7 @@ pub(super) fn is_coverage_candidate(path: &Path) -> bool {
         && !path
             .components()
             .any(|component| component.as_os_str() == "tests")
-        && !path.starts_with("tests")
-        && !path.starts_with("benches")
-        && !path.starts_with("fuzz")
-}
-
-#[cfg(test)]
-pub(super) fn collect_git_paths(
-    paths: &mut BTreeSet<PathBuf>,
-    args: &[&str],
-) -> Result<(), String> {
-    paths.extend(git_in(Path::new("."), args)?.lines().map(PathBuf::from));
-    Ok(())
+        && WORKSPACE_SOURCE_ROOTS
+            .iter()
+            .any(|root| path.starts_with(root))
 }

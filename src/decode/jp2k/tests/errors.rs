@@ -55,8 +55,6 @@ fn rgb_output_at_the_decoded_size_is_the_decoded_buffer_even_when_empty() {
         "JPEG2000 decode error: unexpected decoded JP2K buffer length: expected 6, found 5"
     );
 
-    // An empty RGB image comes back as decoded. A color conversion or a crop
-    // to nothing is refused.
     let empty = sample_buffer_from_rgb8_bytes(Vec::new(), 0, 4, 0, 4, Jp2kColorSpace::Rgb)
         .expect("empty RGB tile");
     assert_eq!((empty.width(), empty.height()), (0, 4));

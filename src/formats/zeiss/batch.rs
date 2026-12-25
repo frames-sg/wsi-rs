@@ -1,4 +1,7 @@
 //! Operation-local CZI source blocks shared by ordered logical tile outputs.
+use super::locations::placement_in_tile;
+use super::metadata::level_ratio;
+use super::slide::checked_subblock;
 use super::*;
 use rayon::prelude::*;
 
@@ -20,15 +23,15 @@ impl ZeissReader {
         let logical_bytes = reqs
             .iter()
             .filter_map(|req| self.batch_tile_geometry(req))
-            .fold(0_u64, |sum, (_, _, width, height, _)| {
+            .fold(0_u64, |sum, (bounds, _)| {
                 sum.saturating_add(
-                    u64::from(width)
-                        .saturating_mul(u64::from(height))
+                    u64::from(bounds.width)
+                        .saturating_mul(u64::from(bounds.height))
                         .saturating_mul(4),
                 )
             });
-        // Stay inside the enclosing reader's existing encoded-unit + two
-        // output-buffer reservation, in addition to all configured ceilings.
+        // Stay within the configured limits and the enclosing reader's reservation of
+        // one encoded unit plus two output buffers.
         let target = crate::formats::geometry::batch_decode_target(limits, logical_bytes);
         let workers = crate::core::batch::cpu_worker_count();
         let mut output = Vec::with_capacity(reqs.len());
@@ -41,7 +44,7 @@ impl ZeissReader {
             let mut live_bytes = 0_u64;
             let mut largest_source = 0_u64;
             for req in &reqs[start..] {
-                let Some((x, y, width, height, ratio)) = self.batch_tile_geometry(req) else {
+                let Some((bounds, ratio)) = self.batch_tile_geometry(req) else {
                     break;
                 };
                 let tile = self
@@ -55,14 +58,14 @@ impl ZeissReader {
                     cached.push(Some(tile));
                     continue;
                 }
-                let Some(infos) = self.batch_source_infos(req, (x, y, width, height), ratio)?
-                else {
+                let Some(infos) = self.batch_source_infos(req, &bounds, ratio)? else {
                     break;
                 };
                 let mut additions: Vec<DirectorySubBlockInfo> = Vec::new();
                 let mut next_live = live_bytes;
                 let mut next_largest = largest_source;
-                let mut next_work = work.saturating_add(u64::from(width) * u64::from(height) * 3);
+                let mut next_work =
+                    work.saturating_add(u64::from(bounds.width) * u64::from(bounds.height) * 3);
                 for info in infos {
                     if sources.contains_key(&info.file_position)
                         || additions
@@ -88,9 +91,8 @@ impl ZeissReader {
                     next_work = next_work.saturating_add(encoded).saturating_add(codec_work);
                     additions.push(info);
                 }
-                // Preserve the existing decoded staging scale. A large source
-                // streams alone; spare encoded allowance does not expand the
-                // number of decoded blocks retained at the same time.
+                // Retained source bytes are bounded by the logical batch size, not by spare
+                // encoded allowance. A source larger than the batch is staged alone.
                 if next_work > target
                     || sources.len() + additions.len() > workers
                     || next_live > logical_bytes.max(next_largest)
@@ -123,7 +125,8 @@ impl ZeissReader {
                     })
                     .sum()
             });
-            let claims: Vec<_> = order
+            // Raw subblocks bypass the cache, so they have no claim and always need a read.
+            let (owned, settled): (Vec<_>, Vec<_>) = order
                 .iter()
                 .enumerate()
                 .map(|(index, key)| {
@@ -132,11 +135,7 @@ impl ZeissReader {
                         .then(|| self.slide.claim_subblock(info));
                     (index, *key, claim)
                 })
-                .collect();
-            let (waiting, owned): (Vec<_>, Vec<_>) =
-                claims.into_iter().partition(|(_, _, claim)| {
-                    matches!(claim, Some(crate::core::cache::TileClaim::Waiter(_)))
-                });
+                .partition(|(.., claim)| claim.as_ref().is_none_or(|claim| claim.needs_decode()));
             let decode = |(index, key, claim)| {
                 let info = &sources[&key];
                 let result = match claim {
@@ -151,21 +150,14 @@ impl ZeissReader {
                 };
                 (index, key, result)
             };
-            let mut results = if owned
-                .iter()
-                .filter(|(_, _, claim)| {
-                    !matches!(claim, Some(crate::core::cache::TileClaim::Ready(_)))
-                })
-                .count()
-                <= 1
-            {
+            let mut results = if owned.len() <= 1 {
                 owned.into_iter().map(decode).collect::<Vec<_>>()
             } else {
                 crate::core::batch::install_codec_cpu(|| {
                     owned.into_par_iter().map(decode).collect::<Vec<_>>()
                 })
             };
-            results.extend(waiting.into_iter().map(decode));
+            results.extend(settled.into_iter().map(decode));
             results.sort_unstable_by_key(|(index, _, _)| *index);
             let prepared = results
                 .into_iter()
@@ -206,53 +198,41 @@ impl ZeissReader {
             .collect()
     }
 
-    fn batch_tile_geometry(&self, req: &TileRequest) -> Option<(i64, i64, u32, u32, i64)> {
-        let level = self
+    /// `None` for invalid requests, which must not reach the tile cache because
+    /// its key carries no plane. [`Self::read_tile_cpu`] reports their errors.
+    fn batch_tile_geometry(&self, req: &TileRequest) -> Option<(RegularTile, i64)> {
+        let (_, level) = self
             .slide
             .dataset
-            .find_level(req.scene, req.series, req.level)?;
+            .level_at_plane(req.scene, req.series, req.level, req.plane)
+            .ok()?;
         let tile = level.regular_tile(req).ok().flatten()?;
-        Some((
-            i64::try_from(tile.x).ok()?,
-            i64::try_from(tile.y).ok()?,
-            tile.width,
-            tile.height,
-            level.downsample.round().max(1.0) as i64,
-        ))
+        Some((tile, level_ratio(level)))
     }
 
     fn batch_source_infos(
         &self,
         req: &TileRequest,
-        (x, y, width, height): (i64, i64, u32, u32),
+        bounds: &RegularTile,
         ratio: i64,
     ) -> Result<Option<Vec<DirectorySubBlockInfo>>, WsiError> {
         let indices = self
             .slide
-            .canvas_level_tile_subblocks
-            .get(req.level.get() as usize)
-            .and_then(|tiles| tiles.get(&(req.col, req.row)));
+            .tile_candidates(req.level.get(), req.col, req.row);
         let mut infos = Vec::new();
         let czi = self
             .slide
             .czi
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for &index in indices.into_iter().flatten() {
-            let info = czi.subblocks().get(index).ok_or_else(|| {
-                WsiError::DisplayConversion(format!("Zeiss subblock index {index} out of range"))
-            })?;
+        for &index in indices {
+            let info = checked_subblock(&czi, index)?;
             if !info.compression.is_wsi_supported()
                 || !matches!(info.pixel_type, CziPixelType::Bgr24 | CziPixelType::Bgra32)
             {
                 return Ok(None);
             }
-            let (sx, sy) = info.level_origin(self.slide.subblock_origin, ratio);
-            if sx < x + i64::from(width)
-                && sy < y + i64::from(height)
-                && sx + i64::from(info.stored_size.w) > x
-                && sy + i64::from(info.stored_size.h) > y
-            {
+            if placement_in_tile(info, self.slide.subblock_origin, ratio, bounds).is_some() {
                 infos.push(info.clone());
             }
         }

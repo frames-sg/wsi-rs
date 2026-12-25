@@ -1,6 +1,5 @@
-//! Reading the IFD tags most vendor interpreters share, and the tile sources,
-//! pyramid levels and associated images built from them. Which IFDs become
-//! levels and which JPEG tables they decode with stays with each vendor.
+//! Shared IFD readers and builders. Each vendor chooses its level IFDs and JPEG
+//! tables.
 
 use std::collections::HashMap;
 
@@ -10,26 +9,22 @@ use crate::formats::tiff_family::error::{IfdId, TiffParseError};
 
 use super::common::{
     associated_channels, averaged_downsample, compression_from_tag, ensure_supported_compression,
-    regular_tiff_level, stripped_tile_source, TiledIfdDescriptor,
+    regular_tiff_level, TiledIfdDescriptor,
 };
 use super::{TileSource, TileSourceKey};
 
-/// Whether the IFD carries a TileWidth tag, which marks it as tiled.
 pub(super) fn is_tiled(container: &TiffContainer, ifd_id: IfdId) -> bool {
     container
         .ifd_by_id(ifd_id)
         .is_ok_and(|ifd| ifd.tags.contains_key(&tags::TILE_WIDTH))
 }
 
-/// `(ImageWidth, ImageLength)` of an IFD, or `None` when either is missing,
-/// unreadable or zero.
 pub(super) fn nonzero_dimensions(container: &TiffContainer, ifd_id: IfdId) -> Option<(u64, u64)> {
     let width = container.get_u64(ifd_id, tags::IMAGE_WIDTH).ok()?;
     let height = container.get_u64(ifd_id, tags::IMAGE_LENGTH).ok()?;
     (width > 0 && height > 0).then_some((width, height))
 }
 
-/// Image dimensions clamped to the `u32` range of associated images.
 pub(super) fn saturating_dimensions((width, height): (u64, u64)) -> (u32, u32) {
     (
         u32::try_from(width).unwrap_or(u32::MAX),
@@ -37,12 +32,10 @@ pub(super) fn saturating_dimensions((width, height): (u64, u64)) -> (u32, u32) {
     )
 }
 
-/// Compression of an IFD, uncompressed when the tag is missing or unreadable.
 pub(super) fn compression_or_none(container: &TiffContainer, ifd_id: IfdId) -> Compression {
     compression_from_tag(container.get_u32(ifd_id, tags::COMPRESSION).unwrap_or(1))
 }
 
-/// Compression of an IFD that must declare one the TIFF pixel reader decodes.
 pub(super) fn supported_compression(
     vendor: &str,
     container: &TiffContainer,
@@ -61,8 +54,6 @@ pub(super) fn jpeg_tables(container: &TiffContainer, ifd_id: IfdId) -> Option<Ve
         .map(<[u8]>::to_vec)
 }
 
-/// StripOffsets and StripByteCounts of an IFD, each empty when missing or
-/// unreadable.
 pub(super) fn strip_tables(container: &TiffContainer, ifd_id: IfdId) -> (Vec<u64>, Vec<u64>) {
     let table = |tag| {
         container
@@ -73,7 +64,22 @@ pub(super) fn strip_tables(container: &TiffContainer, ifd_id: IfdId) -> (Vec<u64
     (table(tags::STRIP_OFFSETS), table(tags::STRIP_BYTE_COUNTS))
 }
 
-/// A tiled IFD as a tile source that decodes with the IFD's own JPEG tables.
+pub(super) fn tiled_ifd_descriptor(
+    container: &TiffContainer,
+    ifd_id: IfdId,
+    compression: Compression,
+) -> Result<TiledIfdDescriptor, TiffParseError> {
+    Ok(TiledIfdDescriptor {
+        ifd_id,
+        width: container.get_u64(ifd_id, tags::IMAGE_WIDTH)?,
+        height: container.get_u64(ifd_id, tags::IMAGE_LENGTH)?,
+        tile_width: container.get_u32(ifd_id, tags::TILE_WIDTH)?,
+        tile_height: container.get_u32(ifd_id, tags::TILE_LENGTH)?,
+        compression,
+        jpeg_tables: jpeg_tables(container, ifd_id),
+    })
+}
+
 pub(super) fn tiled_source(
     container: &TiffContainer,
     ifd_id: IfdId,
@@ -86,15 +92,38 @@ pub(super) fn tiled_source(
     }
 }
 
-/// A stripped IFD as a tile source. Unlike [`stripped_tile_source`], missing
-/// or unreadable strip tables are recorded as empty instead of failing the
-/// open.
+fn stripped_tile_source(
+    container: &TiffContainer,
+    ifd_id: IfdId,
+    compression: Compression,
+) -> Result<TileSource, TiffParseError> {
+    Ok(TileSource::Stripped {
+        ifd_id,
+        jpeg_tables: jpeg_tables(container, ifd_id),
+        compression,
+        strip_offsets: container
+            .get_u64_array(ifd_id, tags::STRIP_OFFSETS)?
+            .to_vec(),
+        strip_byte_counts: container
+            .get_u64_array(ifd_id, tags::STRIP_BYTE_COUNTS)?
+            .to_vec(),
+    })
+}
+
+/// Unlike [`stripped_tile_source`], records missing or unreadable strip tables as
+/// empty instead of failing the open. JPEG images without their own JPEGTables use
+/// `fallback_tables`, and other codecs keep none.
 pub(super) fn lenient_stripped_source(
     container: &TiffContainer,
     ifd_id: IfdId,
     compression: Compression,
-    jpeg_tables: Option<Vec<u8>>,
+    fallback_tables: Option<&[u8]>,
 ) -> TileSource {
+    let jpeg_tables = if compression == Compression::Jpeg {
+        jpeg_tables(container, ifd_id).or_else(|| fallback_tables.map(<[u8]>::to_vec))
+    } else {
+        None
+    };
     let (strip_offsets, strip_byte_counts) = strip_tables(container, ifd_id);
     TileSource::Stripped {
         ifd_id,
@@ -105,9 +134,21 @@ pub(super) fn lenient_stripped_source(
     }
 }
 
-/// Levels and plane-0 tile sources of a pyramid of regularly tiled IFDs,
-/// ordered full resolution first. A level's downsample is its averaged size
-/// ratio to the first; `jpeg_tables` picks the tables its tiles decode with.
+/// `tiled` is the caller's own tile tag check, which differs between vendors.
+pub(super) fn associated_source(
+    container: &TiffContainer,
+    ifd_id: IfdId,
+    compression: Compression,
+    tiled: bool,
+) -> TileSource {
+    if tiled {
+        tiled_source(container, ifd_id, compression)
+    } else {
+        lenient_stripped_source(container, ifd_id, compression, None)
+    }
+}
+
+/// Expects `tiled` ordered with full resolution first.
 pub(super) fn regular_pyramid(
     vendor: &str,
     tiled: &[TiledIfdDescriptor],
@@ -141,10 +182,8 @@ pub(super) fn regular_pyramid(
     Ok((levels, tile_sources))
 }
 
-/// Registers stripped IFD `ifd_id` as the 8-bit associated image `name`,
-/// for vendors that validate associated images up front: a missing size,
-/// compression or strip table, a side beyond `u32` and an unsupported
-/// compression are errors. An image with a zero side is skipped.
+/// For vendors that validate associated images up front, so missing or unsupported
+/// tags are errors. Images with a zero side are skipped.
 pub(super) fn insert_stripped_associated(
     vendor: &str,
     container: &TiffContainer,

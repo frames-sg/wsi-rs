@@ -20,22 +20,27 @@ use crate::core::hash::{dataset_id_from_quickhash, Quickhash1};
 use crate::core::limits::read_to_end_bounded;
 use crate::core::registry::{
     BackendOpenConfig, ConfiguredDatasetReader, ConfiguredFormatProbe, ConfiguredProbeCache,
-    ConservativeManagedReader, DatasetReader, FormatProbe, ManagedSlideReader, OpenBudget,
-    ProbeConfidence, ProbeResult, SlideReader,
+    ConservativeManagedReader, FormatProbe, ManagedSlideReader, OpenBudget, ProbeConfidence,
+    ProbeResult, SlideReader,
 };
 use crate::core::types::*;
-use crate::decode::jpeg::{jpeg_dimensions, JpegTileGeometry};
+use crate::decode::jpeg::jpeg_dimensions;
 use crate::error::WsiError;
 use crate::formats::caches::AssociatedImageCache;
 use crate::formats::companion_path::resolve_companion_file;
 use crate::properties::Properties;
+#[cfg(test)]
+use j2k_jpeg::Decoder as J2kJpegDecoder;
 use j2k_jpeg::{
-    DecodeRequest as J2kJpegDecodeRequest, Decoder as J2kJpegDecoder, Downscale as J2kDownscale,
+    DecodeRequest as J2kJpegDecodeRequest, Downscale as J2kDownscale,
     PixelFormat as J2kPixelFormat, Rect as J2kRect,
 };
 
-pub(in crate::formats) use ini::key_file_properties;
-use ini::{parse_vms_ini_with_budget, GROUP_VMS, KEY_NUM_JPEG_COLS, KEY_NUM_JPEG_ROWS};
+pub(in crate::formats) use ini::{
+    key_file_properties, parse_image_key, parse_key_file, ImageCoordinates, ImageKeyError,
+    KEY_IMAGE_FILE, KEY_MACRO_IMAGE, KEY_MAP_FILE,
+};
+use ini::{GROUP_VMS, KEY_FILE_TOO_LARGE, KEY_NUM_JPEG_COLS, KEY_NUM_JPEG_ROWS};
 use model::VmsSlide;
 use slide::VmsReader;
 
@@ -48,12 +53,6 @@ impl HamamatsuVmsBackend {
         Self {
             probe_cache: ConfiguredProbeCache::new(),
         }
-    }
-}
-
-impl Default for HamamatsuVmsBackend {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -70,7 +69,7 @@ impl ConfiguredFormatProbe for HamamatsuVmsBackend {
         config: BackendOpenConfig,
     ) -> Result<ProbeResult, WsiError> {
         let probe_budget = OpenBudget::new(config.limits);
-        let ini = match parse_vms_ini_with_budget(path, probe_budget.as_ref()) {
+        let ini = match parse_key_file(path, KEY_FILE_TOO_LARGE, probe_budget.as_ref()) {
             Ok(ini) => ini,
             Err(_) => {
                 return Ok(ProbeResult::not_detected(""));
@@ -100,13 +99,6 @@ impl ConfiguredFormatProbe for HamamatsuVmsBackend {
             "hamamatsu",
             ProbeConfidence::Definite,
         ))
-    }
-}
-
-impl DatasetReader for HamamatsuVmsBackend {
-    fn open(&self, path: &Path) -> Result<Box<dyn SlideReader>, WsiError> {
-        let reader = self.open_with_config(path, BackendOpenConfig::deterministic())?;
-        Ok(reader)
     }
 }
 

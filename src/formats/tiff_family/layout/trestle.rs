@@ -9,7 +9,7 @@ use crate::formats::tiff_family::error::TiffParseError;
 use crate::properties::Properties;
 
 use super::common::{averaged_downsample, checked_tile_grid, SingleSceneTiffLayout};
-use super::ifd::{compression_or_none, is_tiled, tiled_source};
+use super::ifd::{compression_or_none, is_tiled, tiled_ifd_descriptor};
 use super::metadata::key_value_entries;
 use super::{DatasetLayout, TiffLayoutInterpreter, TileSource, TileSourceKey};
 
@@ -65,11 +65,10 @@ impl TiffLayoutInterpreter for TrestleInterpreter {
         let mut base_dims: Option<(u64, u64)> = None;
 
         for (level_idx, &ifd_id) in top_ifds.iter().enumerate() {
-            let width = container.get_u64(ifd_id, tags::IMAGE_WIDTH)?;
-            let height = container.get_u64(ifd_id, tags::IMAGE_LENGTH)?;
-            let tile_width = container.get_u32(ifd_id, tags::TILE_WIDTH)?;
-            let tile_height = container.get_u32(ifd_id, tags::TILE_LENGTH)?;
             let compression = compression_or_none(container, ifd_id);
+            let ifd = tiled_ifd_descriptor(container, ifd_id, compression)?;
+            let (width, height) = (ifd.width, ifd.height);
+            let (tile_width, tile_height) = (ifd.tile_width, ifd.tile_height);
             let (tiles_across, tiles_down, tile_count) =
                 checked_tile_grid("Trestle", width, height, tile_width, tile_height)?;
 
@@ -128,7 +127,11 @@ impl TiffLayoutInterpreter for TrestleInterpreter {
 
             tile_sources.insert(
                 TileSourceKey::plane0(level_idx as u32),
-                tiled_source(container, ifd_id, compression),
+                TileSource::TiledIfd {
+                    ifd_id,
+                    jpeg_tables: ifd.jpeg_tables,
+                    compression,
+                },
             );
         }
 

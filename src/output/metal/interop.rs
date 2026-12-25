@@ -138,8 +138,8 @@ pub(super) fn submit_ycbcr_images(
         .map_err(|source| support_error("metal-ycbcr", source))
 }
 
-/// Reads one resident image back as a batch of one: shared storage is copied
-/// directly and private storage through a blit on the tile's cached queue.
+/// Copies shared storage directly and private storage through a blit on the tile's
+/// cached queue.
 pub(super) fn download_resident_rows(
     image: &ResidentMetalImage,
     row_bytes: usize,

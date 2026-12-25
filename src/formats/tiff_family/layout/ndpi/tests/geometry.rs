@@ -86,8 +86,7 @@ fn lenient_probe_rejects_scan_before_frame_geometry() {
         .contains("NDPI JPEG header missing SOF marker"));
 }
 
-/// The synthetic header with a zero frame size, which only the lenient
-/// probe reads, and the offset of its SOF0 marker.
+/// Returns a header only the lenient probe reads and its SOF0 offset.
 fn zero_sof_header() -> (Vec<u8>, usize) {
     let mut header = synthetic_dri_420_jpeg_header();
     let sof = header
@@ -100,8 +99,8 @@ fn zero_sof_header() -> (Vec<u8>, usize) {
 
 #[test]
 fn lenient_probe_reads_a_lone_component_on_the_decoders_mcu_grid() {
-    // A one-component frame declaring 2x2: j2k-jpeg decodes it in 8x8 MCUs,
-    // whatever it declares, and a restart interval counts those MCUs.
+    // j2k-jpeg uses 8x8 MCUs for one-component frames regardless of declared
+    // sampling, and restart intervals count those MCUs.
     let mut header = vec![
         0xFF, 0xD8, // SOI
         0xFF, 0xDD, 0x00, 0x04, 0x00, 0x0A, // DRI = 10 MCUs
@@ -117,8 +116,7 @@ fn lenient_probe_reads_a_lone_component_on_the_decoders_mcu_grid() {
     let inspected = probe_jpeg_geometry_bytes_via_j2k(header.clone()).unwrap();
     assert_eq!((inspected.mcu_w, inspected.mcu_h), (8, 8));
 
-    // With NDPI's zero frame size only the lenient probe reads it, and it
-    // must agree with the decoder.
+    // The lenient probe must match the decoder's MCU grid for zero-size frames.
     header[13..17].fill(0);
     let probe = probe_jpeg_geometry_bytes_lenient(&header).unwrap();
     assert_eq!(probe.dimensions, (0, 0));
@@ -130,8 +128,7 @@ fn lenient_probe_reads_a_lone_component_on_the_decoders_mcu_grid() {
 fn lenient_probe_reads_the_header_through_its_scan_header() {
     let (mut header, _) = zero_sof_header();
     let through_sos = header.len();
-    // Entropy-coded bytes after the scan header are not part of the header,
-    // whatever they look like.
+    // Marker-like bytes after the scan header must be ignored.
     header.extend_from_slice(&[0x12, 0xFF, 0x00, 0xFF, 0xDD, 0x00, 0x04, 0x00, 0x63, 0xFF]);
 
     let probe = probe_jpeg_geometry_bytes_lenient(&header).unwrap();

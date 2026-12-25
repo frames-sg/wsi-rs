@@ -1,11 +1,6 @@
-//! Format-agnostic JPEG marker helpers: color hints, frame inspection,
-//! abbreviated-stream table merging, and in-place header patches.
-//!
-//! j2k-jpeg walks the marker segments ([`j2k_jpeg::iter_segments`]), parses
-//! restart intervals, and assembles abbreviated TIFF tiles with their
-//! `JPEGTables`. What stays here is WSI policy on top of those: which color
-//! markers override a container's tags, which frames raw passthrough hands
-//! on undecoded, and in-place patches of headers this crate owns.
+//! WSI policy over j2k-jpeg's marker walker. It decides which color markers
+//! override container tags, which frames raw passthrough hands on undecoded,
+//! and how abbreviated streams and headers are patched.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -26,16 +21,14 @@ pub(crate) enum JpegBitstreamColorHint {
     Unknown,
 }
 
-/// The marker segments of `data` before its first scan, as j2k-jpeg walks
-/// them: SOI, then every segment up to but excluding the first SOS. The walk
-/// ends early at EOI and where the stream stops or is not well formed.
+/// Segments from SOI up to but excluding the first SOS. The walk ends early at
+/// EOI, truncation, or malformed data.
 pub(crate) fn jpeg_header_segments(data: &[u8]) -> impl Iterator<Item = JpegSegment<'_>> {
     iter_segments(data)
         .map_while(Result::ok)
         .take_while(|segment| segment.marker != 0xDA)
 }
 
-/// The first SOF segment before `data`'s first scan.
 pub(crate) fn jpeg_sof_segment(data: &[u8]) -> Option<JpegSegment<'_>> {
     jpeg_header_segments(data).find(|segment| is_sof_marker(segment.marker))
 }
@@ -44,12 +37,10 @@ pub(crate) fn jpeg_sof_segment(data: &[u8]) -> Option<JpegSegment<'_>> {
 /// j2k-jpeg's walker, which refuses it.
 const MAX_STRAY_HEADER_RUNS: usize = 16;
 
-/// `data` as j2k-jpeg's marker walker reads it up to the first scan: `data`
-/// itself when it is well formed there, otherwise a copy without the bytes
-/// between marker segments that the walker refuses and libjpeg-family
-/// decoders skip. Raw passthrough hands such a stream on as stored, so its
-/// headers must still be readable. Offsets into a copy are not offsets into
-/// `data`.
+/// `data` without the stray header bytes that j2k-jpeg's walker refuses and
+/// libjpeg-family decoders skip, copied only when bytes are removed. Raw
+/// passthrough hands such a stream on as stored, so its headers must stay
+/// readable. Offsets into a copy are not offsets into `data`.
 fn walkable_jpeg(data: &[u8]) -> Cow<'_, [u8]> {
     let mut stream = Cow::Borrowed(data);
     for _ in 0..MAX_STRAY_HEADER_RUNS {
@@ -86,8 +77,7 @@ fn stray_header_bytes(data: &[u8]) -> Option<Range<usize>> {
     None
 }
 
-/// Whether the marker segments of `head`, the leading bytes of a JPEG, reach
-/// a whole SOS header.
+/// Whether the JPEG prefix `head` includes a whole SOS header.
 pub(crate) fn jpeg_header_reaches_scan(head: &[u8]) -> bool {
     iter_segments(&walkable_jpeg(head))
         .map_while(Result::ok)
@@ -109,12 +99,10 @@ pub(crate) fn jpeg_segment_color_hint(data: &[u8]) -> JpegBitstreamColorHint {
     let data = walkable_jpeg(data);
     for segment in jpeg_header_segments(&data) {
         match segment.marker {
-            0xEE if segment.payload.len() >= 12 && segment.payload.starts_with(b"Adobe") => {
-                return match segment.payload[11] {
-                    0 => JpegBitstreamColorHint::Rgb,
-                    1 => JpegBitstreamColorHint::YCbCr,
-                    _ => JpegBitstreamColorHint::Unknown,
-                };
+            0xEE => {
+                if let Some(hint) = jpeg_adobe_color_hint(segment.payload) {
+                    return hint;
+                }
             }
             marker if is_sof_marker(marker) => return jpeg_sof_color_hint(segment.payload),
             _ => {}
@@ -123,9 +111,20 @@ pub(crate) fn jpeg_segment_color_hint(data: &[u8]) -> JpegBitstreamColorHint {
     JpegBitstreamColorHint::Unknown
 }
 
-/// The color a three-component SOF payload signals by its component IDs and
-/// sampling factors. It reads the payload as stored, so a frame j2k-jpeg does
-/// not parse, such as an NDPI header stating a zero size, still gives a hint.
+/// The color transform of an APP14 payload, or `None` when it is not Adobe's.
+pub(crate) fn jpeg_adobe_color_hint(payload: &[u8]) -> Option<JpegBitstreamColorHint> {
+    if payload.len() < 12 || !payload.starts_with(b"Adobe") {
+        return None;
+    }
+    Some(match payload[11] {
+        0 => JpegBitstreamColorHint::Rgb,
+        1 => JpegBitstreamColorHint::YCbCr,
+        _ => JpegBitstreamColorHint::Unknown,
+    })
+}
+
+/// Reads the SOF payload as stored, so a frame j2k-jpeg does not parse, such as
+/// an NDPI header stating a zero size, still gives a hint.
 pub(crate) fn jpeg_sof_color_hint(payload: &[u8]) -> JpegBitstreamColorHint {
     if payload.len() < 6 {
         return JpegBitstreamColorHint::Unknown;
@@ -170,9 +169,8 @@ pub(crate) struct JpegFrameInfo {
     pub(crate) photometric_interpretation: EncodedTilePhotometricInterpretation,
 }
 
-/// `tile_data` as a standalone baseline JPEG and its frame: unchanged when
-/// its first scan's tables are all defined, otherwise with `jpeg_tables` (a
-/// TIFF `JPEGTables` stream) merged in.
+/// Merges tables as [`merge_missing_jpeg_tables`] does, but accepts only
+/// baseline frames and also returns the frame.
 pub(crate) fn standalone_jpeg_frame_owned(
     tile_data: Vec<u8>,
     jpeg_tables: Option<&[u8]>,
@@ -182,11 +180,9 @@ pub(crate) fn standalone_jpeg_frame_owned(
     Ok((merge_jpeg_tables(tile_data, jpeg_tables)?, info))
 }
 
-/// `tile` with the DQT/DHT tables its first scan references but does not
-/// define merged in from `tables` (a TIFF `JPEGTables` stream). For baseline
-/// tiles the bytes equal [`standalone_jpeg_frame_owned`]'s frame; unlike it,
-/// progressive and other Huffman frame types are accepted, for callers that
-/// validate the frame themselves.
+/// Merges the DQT/DHT tables that the first scan of `tile` references but does
+/// not define from `tables`, a TIFF `JPEGTables` stream. Progressive and other
+/// Huffman frame types are accepted, so callers validate the frame themselves.
 pub(crate) fn merge_missing_jpeg_tables(
     tile: Vec<u8>,
     tables: Option<&[u8]>,
@@ -195,27 +191,23 @@ pub(crate) fn merge_missing_jpeg_tables(
     merge_jpeg_tables(tile, tables)
 }
 
-/// The kinds of shared table segments offered to an abbreviated tile, fewest
-/// first: only DQT, only DHT, then both.
+/// Marker kinds offered in order, DQT alone, DHT alone, then both.
 const TABLE_KINDS: [&[u8]; 3] = [&[0xDB], &[0xC4], &[0xDB, 0xC4]];
 
-/// j2k-jpeg's TIFF tile assembly ([`prepare_tiff_jpeg_tile`]) decides whether
-/// a tile's first scan resolves its coding tables and puts shared segments in
-/// front of the tile's own, so tile-local definitions replace shared tables
-/// with the same IDs (T.81). A complete tile is returned as stored, without
-/// a copy.
+/// [`prepare_tiff_jpeg_tile`] puts shared segments in front of the tile's own,
+/// so tile-local definitions replace shared tables with the same IDs (T.81). A
+/// complete tile is returned as stored.
 ///
-/// j2k-jpeg merges every segment of the tables it is given. A tile that
-/// defines one kind of table itself keeps the bytes it has always had by
-/// being offered only the kind it lacks: the first of [`TABLE_KINDS`] that
-/// completes it is merged.
+/// j2k-jpeg merges every segment it is given. Offering only the first of
+/// [`TABLE_KINDS`] that completes the tile keeps output bytes stable for tiles
+/// that define one kind themselves.
 fn merge_jpeg_tables(tile: Vec<u8>, tables: Option<&[u8]>) -> Result<Vec<u8>, WsiError> {
     let unsupported = |reason: String| Err(WsiError::Unsupported { reason });
     let options = JpegTilePrepareOptions::default();
     let stream = walkable_jpeg(&tile);
     match prepare_tiff_jpeg_tile(&stream, None, options) {
-        // Complete. Its tables are too when only its zero frame size, which
-        // j2k-jpeg checks after them, stops the assembly.
+        // j2k-jpeg checks the frame size after the tables, so a zero-size error
+        // also means the tables are complete.
         Ok(_) | Err(JpegError::ExpectedDimensionsRequired { .. }) => {
             drop(stream);
             return Ok(tile);
@@ -272,9 +264,8 @@ pub(crate) fn validate_standalone_jpeg_payload(tile_data: &[u8]) -> Result<(), W
     Ok(())
 }
 
-/// The frame raw passthrough takes from `data`'s headers: every SOF before
-/// the first scan must be baseline SOF0 with a nonzero 8-bit size and one or
-/// three components, and the last one decides.
+/// Every SOF before the first scan must be a baseline SOF0 that
+/// [`jpeg_sof_frame_info`] accepts, and the last one decides.
 pub(crate) fn parse_baseline_jpeg_frame_info(data: &[u8]) -> Result<JpegFrameInfo, WsiError> {
     let data = walkable_jpeg(data);
     let mut info = None;
@@ -294,21 +285,18 @@ pub(crate) fn parse_baseline_jpeg_frame_info(data: &[u8]) -> Result<JpegFrameInf
     })
 }
 
-/// The frame of `data`'s first SOF marker of any coding process, when it
-/// states a nonzero 8-bit size with one or three components.
+/// Uses the first SOF of any coding process, under [`jpeg_sof_frame_info`]'s
+/// limits.
 pub(crate) fn parse_jpeg_frame_info(data: &[u8]) -> Option<JpegFrameInfo> {
     let data = walkable_jpeg(data);
     jpeg_sof_frame_info(jpeg_sof_segment(&data)?.payload).ok()
 }
 
-/// The frame a SOF payload states, when it is a nonzero 8-bit size with one
-/// or three components.
+/// Accepts 8-bit frames of nonzero size with one or three components.
 ///
-/// The payload's fixed fields are read as stored rather than through
-/// [`j2k_jpeg::parse_sof_info`], which describes frames j2k-jpeg decodes and
-/// so refuses ones raw passthrough hands on undecoded: sizes of 65501 to
-/// 65535 pixels, which NDPI levels reach, and coding processes other than
-/// the Huffman ones it implements.
+/// Reads the fixed fields as stored because [`j2k_jpeg::parse_sof_info`] refuses
+/// coding processes j2k-jpeg does not implement, which raw passthrough hands on
+/// undecoded.
 fn jpeg_sof_frame_info(payload: &[u8]) -> Result<JpegFrameInfo, WsiError> {
     let unsupported = |reason: String| Err(WsiError::Unsupported { reason });
     let (Some((width, height)), Some(&components)) = (jpeg_sof_dimensions(payload), payload.get(5))
@@ -348,7 +336,6 @@ fn jpeg_sof_frame_info(payload: &[u8]) -> Result<JpegFrameInfo, WsiError> {
     })
 }
 
-/// The (width, height) a SOF payload states, zero sizes included.
 pub(crate) fn jpeg_sof_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
     let [_, h0, h1, w0, w1, ..] = payload else {
         return None;
@@ -359,12 +346,23 @@ pub(crate) fn jpeg_sof_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
     ))
 }
 
-/// The MCU width and height in pixels of a frame whose components declare the
-/// (H, V) `sampling` factors, as j2k-jpeg decodes it: 8 times the largest
-/// factors, except that a lone component's MCU is one 8x8 block whatever it
-/// declares. A lone component's factors are both the maximum, so it spans the
-/// image, and its scans are non-interleaved (T.81 A.1.1, A.2.2); libjpeg-turbo
-/// reads it the same way. `None` without components or with a zero factor.
+/// The (H, V) sampling factors an SOF payload declares, or `None` when its
+/// component table is truncated. Zero factors are returned as stored.
+pub(crate) fn jpeg_sof_sampling(payload: &[u8]) -> Option<Vec<(u8, u8)>> {
+    let count = usize::from(*payload.get(5)?);
+    let (components, _) = payload.get(6..)?.get(..count * 3)?.as_chunks::<3>();
+    Some(
+        components
+            .iter()
+            .map(|[_, factors, _]| (factors >> 4, factors & 0x0F))
+            .collect(),
+    )
+}
+
+/// MCU size in pixels for (H, V) `sampling` factors. A lone component's MCU is
+/// one 8x8 block whatever it declares, because its scans are non-interleaved
+/// (T.81 A.1.1, A.2.2). j2k-jpeg and libjpeg-turbo agree. `None` without
+/// components or with a zero factor.
 pub(crate) fn jpeg_mcu_dimensions(sampling: &[(u8, u8)]) -> Option<(u32, u32)> {
     if sampling.iter().any(|&(h, v)| h == 0 || v == 0) {
         return None;
@@ -403,9 +401,8 @@ pub(crate) fn strip_trailing_eoi_marker(segment: &[u8]) -> &[u8] {
     }
 }
 
-/// Zero the restart interval `header` defines before its first scan, so a
-/// stream that holds one interval's entropy data decodes without restart
-/// markers. A header without a nonzero DRI is left as it is.
+/// Zero the header's DRI so a stream that holds one interval's entropy data
+/// decodes without restart markers.
 pub(crate) fn disable_jpeg_restart_interval(header: &mut [u8]) {
     let interval = jpeg_header_segments(header)
         .find(|segment| segment.marker == 0xDD)
@@ -416,7 +413,6 @@ pub(crate) fn disable_jpeg_restart_interval(header: &mut [u8]) {
     }
 }
 
-/// Overwrite the size the baseline SOF0 of `data` states, in place.
 pub(crate) fn patch_jpeg_sof0_dimensions(
     data: &mut [u8],
     width: u32,

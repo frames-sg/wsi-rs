@@ -118,6 +118,7 @@ def fetch_entry(entry: dict[str, object], cache_dir: Path, force_extract: bool) 
                     f"{alias}: sha256 mismatch for {target}: "
                     f"expected {expected_sha}, got {actual_sha}"
                 )
+        force_extract = True
         print(f"[get]  {alias}: {target}")
 
     if target.suffix.lower() == ".zip":
@@ -285,6 +286,21 @@ if truthy(os.environ.get("WSI_RS_PARITY_CORPUS_SELF_TEST")):
             zf.writestr("safe/file.txt", b"ok")
         extract_zip("self-test", archive, root / "out", True)
         assert (root / "out/safe/file.txt").read_bytes() == b"ok"
+
+        extracted = root / "replaced.d/file.txt"
+        for content in (b"old", b"new"):
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("file.txt", content)
+            entry = {
+                "alias": "replaced",
+                "url": archive.as_uri(),
+                "sha256": sha256_file(archive),
+            }
+            fetch_entry(entry, root, False)
+            assert extracted.read_bytes() == content
+        extracted.write_bytes(b"reused")
+        fetch_entry(entry, root, False)
+        assert extracted.read_bytes() == b"reused"
 
         with zipfile.ZipFile(archive, "w") as zf:
             zf.writestr("../escape", b"bad")

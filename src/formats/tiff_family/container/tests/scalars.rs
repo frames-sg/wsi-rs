@@ -6,7 +6,7 @@ fn get_u32_from_short() {
         tag: tags::BITS_PER_SAMPLE,
         tiff_type: 3, // SHORT
         count: 1,
-        inline_data: Some(vec![8, 0, 0, 0]), // 8 LE
+        inline_data: Some(vec![8, 0, 0, 0]),
         out_of_line_data: None,
     }];
     let data = make_classic_tiff_single(Endian::Little, &entries);
@@ -22,7 +22,7 @@ fn get_u32_from_long() {
         tag: tags::IMAGE_WIDTH,
         tiff_type: 4, // LONG
         count: 1,
-        inline_data: Some(vec![0, 4, 0, 0]), // 1024 LE
+        inline_data: Some(vec![0, 4, 0, 0]),
         out_of_line_data: None,
     }];
     let data = make_classic_tiff_single(Endian::Little, &entries);
@@ -38,7 +38,7 @@ fn get_u64_from_long8() {
         tag: tags::IMAGE_WIDTH,
         tiff_type: 16, // LONG8
         count: 1,
-        inline_data: Some(vec![0, 0, 0, 1, 0, 0, 0, 0]), // 16777216 LE
+        inline_data: Some(vec![0, 0, 0, 1, 0, 0, 0, 0]),
         out_of_line_data: None,
     }];
     let data = make_bigtiff_single(Endian::Little, &entries);
@@ -57,19 +57,29 @@ fn get_f64_from_rational() {
     rational_bytes.extend_from_slice(&72u32.to_le_bytes());
     rational_bytes.extend_from_slice(&1u32.to_le_bytes());
 
-    let entries = vec![SyntheticEntry {
-        tag: 282,
-        tiff_type: 5, // RATIONAL
-        count: 1,
-        inline_data: None,
-        out_of_line_data: Some(rational_bytes),
-    }];
+    let entries = vec![
+        SyntheticEntry {
+            tag: 282,
+            tiff_type: 5, // RATIONAL
+            count: 1,
+            inline_data: None,
+            out_of_line_data: Some(rational_bytes),
+        },
+        SyntheticEntry {
+            tag: 500,
+            tiff_type: 10, // SRATIONAL
+            count: 1,
+            inline_data: None,
+            out_of_line_data: Some([(-3i32).to_le_bytes(), 2i32.to_le_bytes()].concat()),
+        },
+    ];
     let data = make_classic_tiff_single(Endian::Little, &entries);
     let tmp = write_tiff_tempfile(&data);
     let container = TiffContainer::open(tmp.path()).unwrap();
     let ifd_id = container.top_ifds()[0];
     let val = container.get_f64(ifd_id, 282).unwrap();
     assert!((val - 72.0).abs() < f64::EPSILON);
+    assert_eq!(container.get_f64(ifd_id, 500).unwrap(), -1.5);
 }
 
 #[test]
@@ -164,5 +174,3 @@ fn get_u32_type_mismatch() {
         TiffParseError::InvalidTag { .. }
     ));
 }
-
-// ── Typed array accessor tests ────────────────────────────
