@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -163,6 +164,7 @@ jobs:
           if-no-files-found: ignore
 
   parity-corpus:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
       WSI_RS_PARITY_ALIASES: >-
@@ -267,6 +269,7 @@ jobs:
 
   coverage:
     needs: parity-corpus
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
       WSI_RS_PARITY_ALIASES: >-

@@ -44,6 +44,9 @@ require every selected sample.
 `WSI_RS_PARITY_ALIASES` limits the run to the manifest aliases it lists, separated by commas,
 semicolons or whitespace; unset or empty selects the whole corpus.
 
+Run `cargo xtask parity-corpus-test` locally before pushing. A manual CI run also
+executes the corpus and coverage jobs. Pushes and pull requests use the local test fixtures.
+
 When Olympus VSI or Zeiss ZVI is selected, the run also compares native pixels with probes decoded
 by the independent SlideIO 2.9.0 reader. Generate them after fetching the two samples:
 
@@ -152,8 +155,10 @@ minutes. CI runs it with `--seconds 15 --timeout 5`.
 
 ## Coverage
 
-CI requires 80% line coverage across the workspace, 70% in each major component, and 80% on changed
-lines (`cargo xtask coverage-changed`).
+Before pushing, run `cargo xtask coverage` with `WSI_RS_PARITY_ALIASES` set to the
+selected slides. The minimums are 80% line coverage across the workspace and
+70% in each major component. Run `cargo xtask coverage-changed --base origin/main`
+to check the 80% minimum on changed lines.
 
 ## Release Checks
 

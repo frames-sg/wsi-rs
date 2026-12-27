@@ -77,8 +77,8 @@ decoding options, and `.svcache` lookup. Failed reads return `WsiError`.
 
 ## Why wsi-rs
 
-- Region interpolation follows OpenSlide arithmetic. CI compares pixels on
-  a public slide corpus.
+- Region interpolation follows OpenSlide arithmetic. The [parity tests](docs/testing.md#openslide-comparison)
+  compare pixels on public slides.
 - [J2K](https://frames-sg.com/j2k/rust-jpeg2000-codec/) and
   [JXR](https://frames-sg.com/rust-jpeg-xr-codec/) decode JPEG, JPEG 2000,
   and JPEG XR in Rust. Deflate and Zstd use zlib and zstd. The library
