@@ -77,10 +77,12 @@ fn public_cache_open_preserves_icc_and_rebuilt_cache_identity() {
     let shared = std::sync::Arc::new(crate::TileCache::new(1024));
     first.replace_shared_tile_cache(shared.clone());
     assert_eq!(first_region_sample(&first), 17);
+    // WHY: Windows requires the cache file to be closed before replacement.
+    let first_id = first.dataset().id;
+    drop(first);
 
     build_svcache(source.path(), &cache).unwrap();
-    let identical = open();
-    assert_eq!(first.dataset().id, identical.dataset().id);
+    assert_eq!(first_id, open().dataset().id);
 
     let replacement = aperio_rgb_tile(93, &icc_profile);
     std::fs::copy(replacement.path(), source.path()).unwrap();
@@ -88,7 +90,7 @@ fn public_cache_open_preserves_icc_and_rebuilt_cache_identity() {
     let second = open();
     second.replace_shared_tile_cache(shared);
 
-    assert_ne!(first.dataset().id, second.dataset().id);
+    assert_ne!(first_id, second.dataset().id);
     assert_eq!(first_region_sample(&second), 93);
 }
 
@@ -103,6 +105,7 @@ fn schema_five_without_color_metadata_is_stale_for_profiled_source() {
     let mut payload = tempfile::tempfile().unwrap();
     file.seek(SeekFrom::Start(payload_start)).unwrap();
     std::io::copy(&mut file, &mut payload).unwrap();
+    drop(file);
     metadata.schema_version = PLANE_SCHEMA_VERSION;
     metadata.icc_profile_blobs.clear();
     metadata.icc_profiles.clear();
