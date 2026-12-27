@@ -66,6 +66,10 @@ opening.
 Large regions stream in memory-sized batches. Formats such as NDPI can handle a region
 directly. Declined requests use the generic path.
 
+`read_regions` groups requests by scene, series, level and plane. Each batch resolves
+shared tiles once and uses each region's original tile placements for composition.
+If the encoded inputs exceed the available memory, the regions stream individually.
+
 `read_tile` and `read_tiles` skip region planning and composition. They admit,
 resolve and return one ordered result per request.
 
@@ -119,7 +123,7 @@ so one slow reader can't hold up another reader's tiles.
 
 ## GPU Decoding
 
-Reads that return tiles in CPU memory (`read_tile`, `read_tiles`, `read_region` and the OpenSlide
+Reads that return tiles in CPU memory (`read_tile`, `read_tiles`, `read_region`, `read_regions` and the OpenSlide
 shim) decode on the CPU in every build. `DecodeAcceleration::Auto` and `CpuOnly` behave the same;
 `Auto` allows a later minor release to move a codec to the GPU where measurements show a win.
 

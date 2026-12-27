@@ -19,4 +19,5 @@ pub(super) use region::{
     compose_cached_region_argb32, composite_region_from_plan, region_plan_is_cached,
 };
 pub(crate) use region::{composite_region_from_source, composite_region_from_source_in_batches};
+pub(super) use resolution::RegionTileResolver;
 pub(crate) use subtile::cairo_subtile_surface_u8;

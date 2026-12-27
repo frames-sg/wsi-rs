@@ -59,6 +59,39 @@ fn vmu_preserves_native_samples_across_columns_and_tile_rows() {
 }
 
 #[test]
+fn vmu_overlapping_regions_preserve_native_samples_under_tight_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let requests = [
+        RegionRequest::new(0, 0, 0, (5, 63), (6, 3)),
+        RegionRequest::new(0, 0, 0, (2, 62), (5, 3)),
+    ];
+    let one_tile_and_largest_output = 4 * 64 * 4 * 2 + 6 * 3 * 4;
+    for budget in [one_tile_and_largest_output, 33 * 1024, 36 * 1024, 48 * 1024] {
+        let limits = wsi_rs::SlideLimits::default()
+            .with_operation_transient_bytes(budget)
+            .unwrap();
+        let options = wsi_rs::SlideOpenOptions::deterministic()
+            .with_limits(limits)
+            .with_cache_config(wsi_rs::CacheConfig::deterministic().with_shared_tile_bytes(0));
+        let slide = Slide::open_with_options(&path, options).unwrap();
+        let expected = requests
+            .each_ref()
+            .map(|req| slide.read_region(req).unwrap());
+        let tiles = slide
+            .read_regions(&requests)
+            .unwrap_or_else(|err| panic!("batch failed with a {budget}-byte budget: {err}"));
+        assert_eq!(tiles.len(), expected.len());
+        for (tile, single) in tiles.iter().zip(&expected) {
+            assert_eq!(
+                tile.data().as_u16().unwrap(),
+                single.data().as_u16().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn vmu_rejects_invalid_ngr_geometry_and_truncated_data() {
     for (offset, value) in [
         (0, 0),

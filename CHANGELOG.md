@@ -4,30 +4,14 @@
 
 ## Unreleased
 
-### Fixed
-
-- For 8-bit tiles, coverage-preserving subpixel reads convert YCbCr to RGBA and
-  leave gaps and empty regions transparent.
-- DICOM tiles past the 32-bit frame range return an error. BigTIFF levels whose
-  summed byte counts overflow 64 bits get no quickhash.
-- Hamamatsu VMS tile offsets count against `SlideLimits::tile_index_bytes`
-  across all JPEG files. A later tile row whose optimisation offset is the scan
-  start no longer repeats the first row.
-- A merge that adds no tiles leaves a complete, fresh `.svcache` file unchanged.
-- Raw TIFF JPEG reads match the photometric interpretation of `tile_location`
-  for Adobe markers stored only in `JPEGTables` and for Adobe-marked grayscale
-  Philips tiles.
-- Raw whole-plane ZVI JPEG reads report samples, bit depth, photometric
-  interpretation and size from the JPEG header. A JPEG smaller than its plane
-  is an error. Mosaics always take their tile advance from the topmost row with
-  a column step.
-- NDPI levels generated from an image without restart markers use the whole
-  image, even if another focal plane has them.
-
-## [0.9.3] - 2026-12-24
+## [0.9.3] - 2026-12-26
 
 ### Added
 
+- `Slide::read_regions` reads several rectangles in input order and shares
+  tile decodes across overlapping regions within each batch.
+  `Slide::read_regions_controlled` accepts a `ReadControl` so callers can
+  cancel a read while waiting for another reader's tiles.
 - DICOM frames in the JPEG-LS Lossless and JPEG-LS Near-Lossless transfer
   syntaxes decode, as gray or RGB. Frames of 9 to 16 bits keep their samples
   as `Uint16`, and a raw read returns the frame's codestream.
@@ -62,6 +46,23 @@
 
 ### Fixed
 
+- For 8-bit tiles, coverage-preserving subpixel reads convert YCbCr to RGBA and
+  leave gaps and empty regions transparent.
+- DICOM tiles past the 32-bit frame range return an error. BigTIFF levels whose
+  summed byte counts overflow 64 bits get no quickhash.
+- Hamamatsu VMS tile offsets count against `SlideLimits::tile_index_bytes`
+  across all JPEG files. A later tile row whose optimisation offset is the scan
+  start no longer repeats the first row.
+- A merge that adds no tiles leaves a complete, fresh `.svcache` file unchanged.
+- Raw TIFF JPEG reads match the photometric interpretation of `tile_location`
+  for Adobe markers stored only in `JPEGTables` and for Adobe-marked grayscale
+  Philips tiles.
+- Raw whole-plane ZVI JPEG reads report samples, bit depth, photometric
+  interpretation and size from the JPEG header. A JPEG smaller than its plane
+  is an error. Mosaics always take their tile advance from the topmost row with
+  a column step.
+- NDPI levels generated from an image without restart markers use the whole
+  image, even if another focal plane has them.
 - The first region read of a DICOM level with encapsulated frames decodes its
   tiles in batches, as later reads do. Until the level's frame index was
   loaded, each tile was assumed to be as large as the encoded-unit limit, so

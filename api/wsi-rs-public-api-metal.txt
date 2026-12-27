@@ -323,6 +323,9 @@ pub fn wsi_rs::Slide::tile_is_present(&self, &wsi_rs::TileRequest) -> core::resu
 impl wsi_rs::Slide
 pub fn wsi_rs::Slide::level_tile_locations(&self, impl core::convert::Into<wsi_rs::SceneId>, impl core::convert::Into<wsi_rs::SeriesId>, impl core::convert::Into<wsi_rs::LevelIdx>, impl core::convert::Into<wsi_rs::PlaneIdx>) -> core::result::Result<wsi_rs::LevelTileLocations, wsi_rs::error::WsiError>
 pub fn wsi_rs::Slide::tile_location(&self, &wsi_rs::TileRequest) -> core::result::Result<wsi_rs::TileLocation, wsi_rs::error::WsiError>
+impl wsi_rs::Slide
+pub fn wsi_rs::Slide::read_regions(&self, &[wsi_rs::RegionRequest]) -> core::result::Result<alloc::vec::Vec<wsi_rs::CpuTile>, wsi_rs::error::WsiError>
+pub fn wsi_rs::Slide::read_regions_controlled(&self, &[wsi_rs::RegionRequest], &wsi_rs::ReadControl) -> core::result::Result<alloc::vec::Vec<wsi_rs::CpuTile>, wsi_rs::error::WsiError>
 impl core::fmt::Debug for wsi_rs::Slide
 pub fn wsi_rs::Slide::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct wsi_rs::prelude::SlideLimits
@@ -975,6 +978,9 @@ pub fn wsi_rs::Slide::tile_is_present(&self, &wsi_rs::TileRequest) -> core::resu
 impl wsi_rs::Slide
 pub fn wsi_rs::Slide::level_tile_locations(&self, impl core::convert::Into<wsi_rs::SceneId>, impl core::convert::Into<wsi_rs::SeriesId>, impl core::convert::Into<wsi_rs::LevelIdx>, impl core::convert::Into<wsi_rs::PlaneIdx>) -> core::result::Result<wsi_rs::LevelTileLocations, wsi_rs::error::WsiError>
 pub fn wsi_rs::Slide::tile_location(&self, &wsi_rs::TileRequest) -> core::result::Result<wsi_rs::TileLocation, wsi_rs::error::WsiError>
+impl wsi_rs::Slide
+pub fn wsi_rs::Slide::read_regions(&self, &[wsi_rs::RegionRequest]) -> core::result::Result<alloc::vec::Vec<wsi_rs::CpuTile>, wsi_rs::error::WsiError>
+pub fn wsi_rs::Slide::read_regions_controlled(&self, &[wsi_rs::RegionRequest], &wsi_rs::ReadControl) -> core::result::Result<alloc::vec::Vec<wsi_rs::CpuTile>, wsi_rs::error::WsiError>
 impl core::fmt::Debug for wsi_rs::Slide
 pub fn wsi_rs::Slide::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct wsi_rs::SlideLimitError

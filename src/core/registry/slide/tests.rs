@@ -270,7 +270,7 @@ impl RegionBatchSource {
             tile_width,
             tile_height,
             ..
-        } = self.dataset.scenes[0].series[0].levels[0].tile_layout
+        } = self.dataset.scenes[0].series[0].levels[req.level.get() as usize].tile_layout
         else {
             panic!("regular fixture")
         };
@@ -279,8 +279,12 @@ impl RegionBatchSource {
             tile_height,
             3,
             ColorSpace::Rgb,
-            [req.col as u8 * 40, req.row as u8 * 40, 123]
-                .repeat(tile_width as usize * tile_height as usize),
+            [
+                req.col as u8 * 40,
+                req.row as u8 * 40,
+                (123 + 2 * req.level.get() + req.plane.get().z) as u8,
+            ]
+            .repeat(tile_width as usize * tile_height as usize),
         )
     }
 }
@@ -323,7 +327,7 @@ fn region_batches_preserve_pixels_and_fit_staging_and_encoded_bounds() {
                     1024,
                 )
                 .and_then(|plan| {
-                    composition::composite_region_from_plan(&source, None, &req, plan, &[])
+                    composition::composite_region_from_plan(&source, None, &req, plan, &[], None)
                 })
             }
             .unwrap();
@@ -400,6 +404,125 @@ impl ManagedSlideReader for RegionBatchSource {
     fn associated_encoded_upper_bound(&self, _: &str) -> Result<u64, WsiError> {
         Ok(0)
     }
+}
+
+#[test]
+fn read_regions_batches_sparse_misses_once_and_preserves_request_order() {
+    let calls = Arc::default();
+    let source = RegionBatchSource::new(DatasetId::new(90), 4, 4, &calls);
+    let slide = cpu_only_slide(
+        Box::new(source),
+        CacheConfig::deterministic().with_shared_tile_bytes(0),
+        SlideLimits::default(),
+    );
+    let corner = RegionRequest::new(0, 0, 0, (12, 12), (4, 4));
+    let requests = [
+        corner.clone(),
+        RegionRequest::new(0, 0, 0, (1, 0), (6, 4)),
+        RegionRequest::new(0, 0, 0, (-1, 1), (5, 3)),
+        corner,
+    ];
+    let expected = requests
+        .each_ref()
+        .map(|req| slide.read_region(req).unwrap());
+    calls.lock().unwrap().clear();
+    let check = |tiles: Vec<CpuTile>| {
+        assert_eq!(tiles.len(), expected.len());
+        for (tile, expected) in tiles.into_iter().zip(&expected) {
+            assert_eq!(
+                (tile.width(), tile.height()),
+                (expected.width(), expected.height())
+            );
+            assert_eq!(tile.color_space(), expected.color_space());
+            assert_eq!(tile.channels(), expected.channels());
+            assert_eq!(tile.layout(), expected.layout());
+            assert_eq!(tile.as_u8().unwrap(), expected.as_u8().unwrap());
+        }
+    };
+    check(slide.read_regions(&requests).unwrap());
+    assert_eq!(batch_lengths(&calls), [3]);
+
+    slide.replace_shared_tile_cache(Arc::new(TileCache::new(4096)));
+    slide.read_region(&requests[0]).unwrap();
+    calls.lock().unwrap().clear();
+    check(
+        slide
+            .read_regions_controlled(&requests, &crate::ReadControl::default())
+            .unwrap(),
+    );
+    assert_eq!(batch_lengths(&calls), [2]);
+    calls.lock().unwrap().clear();
+    check(slide.read_regions(&requests).unwrap());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn read_regions_distinguishes_levels_planes_and_uncovered_pixels() {
+    let mut source = RegionBatchSource::new(DatasetId::new(90), 4, 4, &Arc::default());
+    let series = &mut source.dataset.scenes[0].series[0];
+    series.axes.z = 2;
+    series.levels.push(Level::new(
+        (8, 8),
+        2.0,
+        TileLayout::Regular {
+            tile_width: 4,
+            tile_height: 4,
+            tiles_across: 2,
+            tiles_down: 2,
+        },
+    ));
+    let slide = cpu_only_slide(
+        Box::new(source),
+        CacheConfig::default(),
+        SlideLimits::default(),
+    );
+    let base = RegionRequest::new(0, 0, 0, (0, 0), (1, 1));
+    let tiles = slide
+        .read_regions(&[
+            base.clone().with_plane(PlaneSelection::new(1, 0, 0)),
+            RegionRequest::new(0, 0, 0, (-1, -1), (1, 1)),
+            RegionRequest::new(0, 0, 1, (0, 0), (1, 1)),
+            base,
+        ])
+        .unwrap();
+    let samples: Vec<_> = tiles.iter().map(|tile| tile.as_u8().unwrap()[2]).collect();
+    assert_eq!(samples, [124, 0, 125, 123]);
+}
+
+#[test]
+fn read_regions_validates_before_decoding_even_across_chunks() {
+    let calls = Arc::default();
+    let source = RegionBatchSource::new(DatasetId::new(90), 4, 4, &calls);
+    let limits = SlideLimits::default()
+        .with_batch_chunk_bytes(1)
+        .unwrap()
+        .with_region_pixels(16)
+        .unwrap();
+    let slide = cpu_only_slide(Box::new(source), CacheConfig::default(), limits);
+    let requests = [12, 0, 4].map(|x| RegionRequest::new(0, 0, 0, (x, 0), (4, 4)));
+    assert!(slide.read_regions(&[]).unwrap().is_empty());
+    let control = crate::ReadControl::default();
+    control.cancellation().cancel();
+    assert!(matches!(
+        slide.read_regions_controlled(&requests, &control),
+        Err(WsiError::Cancelled)
+    ));
+    let invalid = requests[1].clone().with_plane(PlaneSelection::new(1, 0, 0));
+    assert!(matches!(
+        slide.read_regions(&[requests[0].clone(), invalid]),
+        Err(WsiError::PlaneOutOfRange { .. })
+    ));
+    let oversized = RegionRequest::new(0, 0, 0, (0, 0), (5, 4));
+    assert!(matches!(
+        slide.read_regions(&[requests[0].clone(), oversized]),
+        Err(WsiError::ResourceLimit { .. })
+    ));
+    assert!(calls.lock().unwrap().is_empty());
+
+    let tiles = slide.read_regions(&requests).unwrap();
+    let samples: Vec<_> = tiles.iter().map(|tile| tile.as_u8().unwrap()[0]).collect();
+    assert_eq!(samples, [120, 0, 40]);
+    assert_eq!(batch_lengths(&calls), [1; 3]);
 }
 
 /// Models DICOM levels, which know stored tile sizes only after loading an index.
@@ -514,8 +637,10 @@ fn a_region_already_in_the_tile_cache_loads_no_index() {
     };
     let first_prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
     let first = open(&first_prepared);
-    let expected = first.read_region(&req).unwrap();
-    assert_eq!(first_prepared.lock().unwrap().len(), 1);
+    let requests = [req.clone(), RegionRequest::new(0, 0, 0, (2, 2), (4, 4))];
+    let expected = first.read_regions(&requests).unwrap();
+    assert_eq!(batch_lengths(&first_prepared), [4]);
+    assert_eq!(batch_lengths(&calls), [4]);
 
     let second_prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
     let second = open(&second_prepared);
@@ -524,7 +649,13 @@ fn a_region_already_in_the_tile_cache_loads_no_index() {
 
     let actual = second.read_region(&req).unwrap();
 
-    assert_eq!(actual.as_u8(), expected.as_u8());
+    assert_eq!(actual.as_u8(), expected[0].as_u8());
+    let batch = second.read_regions(&requests).unwrap();
+    assert_eq!(batch.len(), requests.len());
+    for ((tile, cold), req) in batch.iter().zip(&expected).zip(&requests) {
+        assert_eq!(tile.as_u8(), cold.as_u8());
+        assert_eq!(tile.as_u8(), second.read_region(req).unwrap().as_u8());
+    }
     assert!(
         calls.lock().unwrap().is_empty(),
         "every tile came from the shared cache"
@@ -694,14 +825,14 @@ fn a_region_fastpath_does_not_require_unused_generic_tile_bounds() {
         CacheConfig::default(),
         SlideLimits::default(),
     );
-    assert_eq!(
-        slide
-            .read_region(&RegionRequest::new(0, 0, 0, (0, 0), (1, 1)))
-            .unwrap()
-            .as_u8()
-            .unwrap(),
-        &[10, 20, 30]
-    );
+    let request = RegionRequest::new(0, 0, 0, (0, 0), (1, 1));
+    let expected = slide.read_region(&request).unwrap();
+    assert_eq!(expected.as_u8().unwrap(), &[10, 20, 30]);
+    let tiles = slide.read_regions(&[request.clone(), request]).unwrap();
+    assert_eq!(tiles.len(), 2);
+    for tile in tiles {
+        assert_eq!(tile.as_u8(), expected.as_u8());
+    }
 }
 
 struct IrregularGridSource {

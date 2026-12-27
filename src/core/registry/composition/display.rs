@@ -33,7 +33,7 @@ fn read_exact_native_display_tile<T: SlideReader + ?Sized>(
         if let Some(cached) = cache.get(&key) {
             (cached.as_ref().clone(), Some(true))
         } else {
-            let tile = resolve_tile_miss(source, Some(cache), key, native)?;
+            let tile = resolve_tile_miss(source, Some(cache), key, native, None)?;
             (tile.as_ref().clone(), Some(false))
         }
     } else {

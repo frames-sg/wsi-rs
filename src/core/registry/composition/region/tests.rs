@@ -14,7 +14,7 @@ pub(super) fn composite_fractional_region_from_source<T: SlideReader + ?Sized>(
     max_region_pixels: u64,
 ) -> Result<CpuTile, WsiError> {
     let plan = RegionReadPlan::new(source.dataset(), req, Some(origin_px), max_region_pixels)?;
-    compose_resolved_region(source, cache, req, plan)
+    composite_region_from_plan(source, cache, req, plan, &[], None)
 }
 
 pub(super) fn composite_region_from_source_streaming<T: SlideReader + ?Sized>(
@@ -25,7 +25,7 @@ pub(super) fn composite_region_from_source_streaming<T: SlideReader + ?Sized>(
 ) -> Result<CpuTile, WsiError> {
     let plan = RegionReadPlan::new(source.dataset(), req, None, max_region_pixels)?;
     let batch_ends = first_then_chunked_batch_ends(plan.hits.len(), 1);
-    composite_region_from_plan(source, cache, req, plan, &batch_ends)
+    composite_region_from_plan(source, cache, req, plan, &batch_ends, None)
 }
 
 struct StreamingSource {
@@ -935,7 +935,7 @@ fn fractional_ycbcr_regions_convert_color_and_keep_gaps_transparent() {
 
     let direct = composite_fractional_region_from_source(&source, None, &req, (0.0, 0.0), 64);
     let plan = RegionReadPlan::new(source.dataset(), &req, Some((0.0, 0.0)), 64).unwrap();
-    let batched = composite_region_from_plan(&source, None, &req, plan, &[1, 2]);
+    let batched = composite_region_from_plan(&source, None, &req, plan, &[1, 2], None);
     let slide = Slide::from_source_with_cache_bytes(Box::new(source), 1 << 20);
     let public = slide.read_region_subpixel(&req, (0.0, 0.0));
 

@@ -5,22 +5,25 @@ use crate::core::registry::SlideReader;
 use crate::core::types::{CpuTile, RegionRequest, TileHit, TileRequest};
 use crate::error::WsiError;
 
-pub(super) struct RegionTileResolver<'a, T: SlideReader + ?Sized> {
+pub(in crate::core::registry) struct RegionTileResolver<'a, T: SlideReader + ?Sized> {
     source: &'a T,
     cache: Option<&'a TileCache>,
     request: &'a RegionRequest,
+    control: Option<&'a crate::ReadControl>,
 }
 
 impl<'a, T: SlideReader + ?Sized> RegionTileResolver<'a, T> {
-    pub(super) fn new(
+    pub(in crate::core::registry) fn new(
         source: &'a T,
         cache: Option<&'a TileCache>,
         request: &'a RegionRequest,
+        control: Option<&'a crate::ReadControl>,
     ) -> Self {
         Self {
             source,
             cache,
             request,
+            control,
         }
     }
 
@@ -39,10 +42,14 @@ impl<'a, T: SlideReader + ?Sized> RegionTileResolver<'a, T> {
             self.cache,
             key,
             &self.request.tile_at(col, row),
+            self.control,
         )
     }
 
-    pub(super) fn resolve(&self, hits: &[TileHit]) -> Result<Vec<Arc<CpuTile>>, WsiError> {
+    pub(in crate::core::registry) fn resolve(
+        &self,
+        hits: &[TileHit],
+    ) -> Result<Vec<Arc<CpuTile>>, WsiError> {
         match hits {
             [hit] => Ok(vec![self.resolve_one(hit.col, hit.row)?]),
             _ => self.resolve_hits(hits),
@@ -125,7 +132,7 @@ impl<'a, T: SlideReader + ?Sized> RegionTileResolver<'a, T> {
         }
 
         for (slot, req, flight) in pending {
-            tiles[slot] = Some(match flight.wait() {
+            tiles[slot] = Some(match flight.wait_with_control(self.control)? {
                 Some(tile) => tile,
                 None => self.resolve_one(req.col, req.row)?,
             });
@@ -174,13 +181,20 @@ pub(super) fn resolve_tile_miss<T: SlideReader + ?Sized>(
     cache: Option<&TileCache>,
     key: CacheKey,
     req: &TileRequest,
+    control: Option<&crate::ReadControl>,
 ) -> Result<Arc<CpuTile>, WsiError> {
     let claim = cache
         .map(|cache| cache.claim_miss(&key))
         .unwrap_or(TileClaim::Uncoalesced);
-    let claim = match claim.settle() {
-        Ok(tile) => return Ok(tile),
-        Err(claim) => claim,
+    let claim = match claim {
+        TileClaim::Ready(tile) => return Ok(tile),
+        TileClaim::Waiter(flight) => {
+            if let Some(tile) = flight.wait_with_control(control)? {
+                return Ok(tile);
+            }
+            TileClaim::Uncoalesced
+        }
+        claim => claim,
     };
     let tile = Arc::new(source.read_tile_cpu(req)?);
     if let Some(cache) = cache {

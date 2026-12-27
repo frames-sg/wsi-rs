@@ -166,6 +166,52 @@ fn overlapping_region_batches_load_each_source_tile_once() {
 }
 
 #[test]
+fn cancelling_region_waiters_leaves_the_producer_running() {
+    for count in [1, 2, 3] {
+        let source = OverlappingSource::new(true);
+        let cache = Arc::new(TileCache::new(1024));
+        let slide =
+            crate::Slide::from_source(Box::new(OverlappingSource::new(false)), cache.clone());
+        let both = RegionRequest::new(0, 0, 0, (0, 0), (2, 1));
+        let requests = [0, 1, 2].map(|x| RegionRequest::new(0, 0, 0, (x, 0), (1, 1)));
+        let control = crate::ReadControl::default();
+        std::thread::scope(|scope| {
+            let producer =
+                scope.spawn(|| composite_region_from_source(&source, Some(&cache), &both, 16));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while source.reads[0].load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let waiter =
+                scope.spawn(|| slide.read_regions_controlled(&requests[..count], &control));
+            let ready = || {
+                let stats = cache.stats();
+                stats.misses >= 2 + count as u64 && (count < 3 || stats.puts == 1)
+            };
+            while !ready() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let waiting = ready();
+            control.cancellation().cancel();
+            while !waiter.is_finished() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let cancelled = waiter.is_finished();
+            source.release();
+            assert!(
+                waiting && cancelled,
+                "waiter must stop before producer finishes"
+            );
+            assert!(matches!(waiter.join().unwrap(), Err(WsiError::Cancelled)));
+            assert_eq!(
+                producer.join().unwrap().unwrap().as_u8().unwrap(),
+                &[0, 0, 0, 1, 1, 1]
+            );
+        });
+    }
+}
+
+#[test]
 fn failed_shared_region_reads_preserve_error_types_and_can_retry() {
     for streaming in [false, true] {
         let source = OverlappingSource::new(true);

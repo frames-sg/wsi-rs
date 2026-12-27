@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::ThreadId;
+use std::time::Duration;
 
 pub(crate) struct TileFlights<K: Hash + Eq = CacheKey> {
     entries: Mutex<HashMap<K, Weak<TileFlight>>>,
@@ -70,6 +71,24 @@ impl TileFlight {
             result = self.ready.wait(result).unwrap_or_else(|e| e.into_inner());
         }
         result.1.clone()
+    }
+
+    pub(crate) fn wait_with_control(
+        &self,
+        control: Option<&crate::ReadControl>,
+    ) -> Result<Option<Arc<CpuTile>>, crate::WsiError> {
+        let Some(control) = control else {
+            return Ok(self.wait());
+        };
+        let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            control.check_cancelled()?;
+            if result.0 {
+                return Ok(result.1.clone());
+            }
+            let waited = self.ready.wait_timeout(result, Duration::from_millis(10));
+            result = waited.unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
 }
 

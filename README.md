@@ -60,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Task | API |
 | --- | --- |
 | Read a rectangle as `image::RgbaImage` | `read_region_rgba` |
+| Read several rectangles in order as `CpuTile` values | `read_regions`, `read_regions_controlled` |
 | Read native tiles or a custom display grid | `read_tile`, `read_tiles`, `read_display_tile` |
 | Read a label, macro image, or thumbnail | `read_associated` |
 | Inspect scenes, series, levels, and metadata | `slide.dataset()` |

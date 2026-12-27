@@ -388,7 +388,7 @@ impl Slide {
     pub fn read_region(&self, req: &RegionRequest) -> Result<CpuTile, WsiError> {
         let output_bytes = self.check_region_output(req)?;
         let planned = self.plan_region_read(req, None, output_bytes)?;
-        self.execute_region_plan(req, output_bytes, planned, true)
+        self.execute_region_plan(req, output_bytes, planned, true, None)
     }
 
     /// Read a region whose origin includes a fractional level-pixel offset.
@@ -420,7 +420,7 @@ impl Slide {
 
         let output_bytes = self.check_region_output(req)?;
         let planned = self.plan_region_read(req, Some(origin), output_bytes)?;
-        self.execute_region_plan(req, output_bytes, planned, false)
+        self.execute_region_plan(req, output_bytes, planned, false, None)
     }
 
     fn execute_region_plan(
@@ -429,9 +429,9 @@ impl Slide {
         output_bytes: u64,
         mut planned: region::PlannedRegionRead<'_>,
         allow_fastpath: bool,
+        control: Option<&crate::ReadControl>,
     ) -> Result<CpuTile, WsiError> {
-        let work_bytes = planned.work_bytes;
-        self.with_admission(work_bytes, None, |execution| {
+        self.with_admission(planned.work_bytes, control, |execution| {
             let cache = self.shared_tile_cache();
             if allow_fastpath {
                 let mut ctx =
@@ -454,6 +454,7 @@ impl Slide {
                 req,
                 planned.plan,
                 &batch_ends,
+                control,
             )?;
             self.validate_decoded_output(&tile, "decoded region")?;
             Ok(tile)
@@ -581,6 +582,13 @@ impl Slide {
         self.read_tiles_admitted_with(reqs, None, context, decode, |_| Ok(()))
     }
 
+    fn batch_target(&self) -> u64 {
+        self.limits
+            .batch_chunk_bytes()
+            .min(self.limits.operation_transient_bytes())
+            .min(self.limits.slide_transient_bytes())
+    }
+
     fn read_tiles_admitted_with<T>(
         &self,
         reqs: &[TileRequest],
@@ -593,11 +601,7 @@ impl Slide {
             .iter()
             .map(|req| self.estimate_tile_output_bytes(req))
             .collect::<Result<Vec<_>, _>>()?;
-        let target = self
-            .limits
-            .batch_chunk_bytes()
-            .min(self.limits.operation_transient_bytes())
-            .min(self.limits.slide_transient_bytes());
+        let target = self.batch_target();
         let mut output = Vec::with_capacity(reqs.len());
         let mut start = 0;
         while start < reqs.len() {

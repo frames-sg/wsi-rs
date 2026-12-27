@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::core::cache::{CacheKey, TileCache};
+use crate::core::read_control::check_cancelled_opt;
 use crate::core::registry::SlideReader;
 use crate::core::types::{
     ColorSpace, CpuTile, CpuTileData, CpuTileLayout, RegionRequest, SampleType, TileHit,
@@ -30,7 +31,7 @@ pub(crate) fn composite_region_from_source<T: SlideReader + ?Sized>(
     max_region_pixels: u64,
 ) -> Result<CpuTile, WsiError> {
     let plan = RegionReadPlan::new(source.dataset(), req, None, max_region_pixels)?;
-    compose_resolved_region(source, cache, req, plan)
+    composite_region_from_plan(source, cache, req, plan, &[], None)
 }
 
 fn plan_cache_keys<'a>(
@@ -70,7 +71,7 @@ pub(crate) fn composite_region_from_source_in_batches<T: SlideReader + ?Sized>(
     let cached = cache.is_some_and(|cache| region_plan_is_cached(cache, dataset_id, req, &plan));
     let compose = || {
         let batch_ends = first_then_chunked_batch_ends(plan.hits.len(), batch_size);
-        composite_region_from_plan(source, cache, req, plan, &batch_ends)
+        composite_region_from_plan(source, cache, req, plan, &batch_ends, None)
     };
     if cached {
         // A tile evicted since the check decodes on this thread.
@@ -80,26 +81,19 @@ pub(crate) fn composite_region_from_source_in_batches<T: SlideReader + ?Sized>(
     }
 }
 
-fn compose_resolved_region<T: SlideReader + ?Sized>(
-    source: &T,
-    cache: Option<&TileCache>,
-    req: &RegionRequest,
-    plan: RegionReadPlan<'_>,
-) -> Result<CpuTile, WsiError> {
-    let resolver = RegionTileResolver::new(source, cache, req);
-
-    if plan.hits.is_empty() {
-        return compose_empty_region(&resolver, req, &plan);
+impl RegionReadPlan<'_> {
+    pub(in crate::core::registry) fn compose(
+        &self,
+        tiles: &[Arc<CpuTile>],
+    ) -> Result<CpuTile, WsiError> {
+        compose_region_tiles(
+            &self.hits,
+            tiles,
+            self.output_width,
+            self.output_height,
+            self.preserve_alpha,
+        )
     }
-
-    let hit_tiles = resolver.resolve(&plan.hits)?;
-    compose_region_tiles(
-        &plan.hits,
-        &hit_tiles,
-        plan.output_width,
-        plan.output_height,
-        plan.preserve_alpha,
-    )
 }
 
 /// Returns `false` without writing when any tile is uncached or
@@ -137,26 +131,25 @@ pub(in crate::core::registry) fn composite_region_from_plan<T: SlideReader + ?Si
     req: &RegionRequest,
     plan: RegionReadPlan<'_>,
     batch_ends: &[usize],
+    control: Option<&crate::ReadControl>,
 ) -> Result<CpuTile, WsiError> {
+    let resolver = RegionTileResolver::new(source, cache, req, control);
+    if plan.hits.is_empty() {
+        return compose_empty_region(&resolver, req, &plan);
+    }
     if batch_ends.len() <= 1 {
-        return compose_resolved_region(source, cache, req, plan);
+        return plan.compose(&resolver.resolve(&plan.hits)?);
     }
     if let Some(tiles) = cache
         .and_then(|cache| cache.get_complete(plan_cache_keys(source.dataset().id, req, &plan.hits)))
     {
         // Resident tiles need no decoder staging, so use the dense compositor.
-        return compose_region_tiles(
-            &plan.hits,
-            &tiles,
-            plan.output_width,
-            plan.output_height,
-            plan.preserve_alpha,
-        );
+        return plan.compose(&tiles);
     }
-    let resolver = RegionTileResolver::new(source, cache, req);
     let mut composer = None;
     let mut start = 0;
     for &end in batch_ends {
+        check_cancelled_opt(control)?;
         let hits = &plan.hits[start..end];
         let tiles = resolver.resolve(hits)?;
         if composer.is_none() {
@@ -202,8 +195,13 @@ fn compose_empty_region<T: SlideReader + ?Sized>(
 ) -> Result<CpuTile, WsiError> {
     let (width, height) = (plan.output_width, plan.output_height);
     let level = &plan.series.levels[req.level.get() as usize];
-    let template = metadata_probe_coordinate(&level.tile_layout)
-        .and_then(|(col, row)| resolver.resolve_one(col, row).ok());
+    let template = match metadata_probe_coordinate(&level.tile_layout) {
+        Some((col, row)) => match resolver.resolve_one(col, row) {
+            Err(WsiError::Cancelled) => return Err(WsiError::Cancelled),
+            result => result.ok(),
+        },
+        None => None,
+    };
     let sample_type = template
         .as_ref()
         .map_or(plan.series.sample_type, |tile| tile.data.sample_type());

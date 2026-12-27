@@ -170,6 +170,21 @@ fn controlled_read_reports_terminal_cancellation_when_source_also_fails() {
 }
 
 #[test]
+fn read_regions_controlled_reports_cancellation_during_source_failure() {
+    let control = crate::ReadControl::default();
+    let source = FailingCancellingSource {
+        inner: MockSource::new(),
+        token: control.cancellation().clone(),
+    };
+    let slide = Slide::from_source_with_cache_bytes(Box::new(source), 0);
+    let requests = [0, 256].map(|x| RegionRequest::new(0, 0, 0, (x, 0), (8, 8)));
+    assert!(matches!(
+        slide.read_regions_controlled(&requests, &control),
+        Err(WsiError::Cancelled)
+    ));
+}
+
+#[test]
 fn default_controlled_read_preserves_batch_order_and_cardinality() {
     let tile_reads = Arc::new(AtomicUsize::new(0));
     let batch_reads = Arc::new(AtomicUsize::new(0));
