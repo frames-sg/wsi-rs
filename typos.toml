@@ -11,6 +11,7 @@ extend-exclude = [
 flate = "flate"
 OME = "OME"
 PN = "PN"
+Psot = "Psot"
 SIZ = "SIZ"
 Siz = "Siz"
 ome = "ome"
