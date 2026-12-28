@@ -7,6 +7,13 @@ extend-exclude = [
     "tests/fixtures/dicom_12bit/*.ppm",
 ]
 
+[default]
+extend-ignore-re = [
+    # WHY: Latin-1 fixtures spell é as a byte escape or replace the final X with 0xe9.
+    '\bcaf\\x[eE]9',
+    '\b(Caf|Lins)X\b',
+]
+
 [default.extend-words]
 flate = "flate"
 OME = "OME"
