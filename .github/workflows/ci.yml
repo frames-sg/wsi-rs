@@ -40,6 +40,24 @@ jobs:
       - uses: taiki-e/install-action@2ca9b94c269419b7b0c711c09d0b21c4e1d51145 # v2
         with:
           tool: cargo-nextest@0.9.136
+      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        with:
+          path: ${{ runner.temp }}/part06.xml
+          key: dicom-ps36-${{ hashFiles('wsi-rs/scripts/generate-dicom-dictionary.py') }}
+      - name: Verify DICOM dictionary against the pinned PS3.6 edition
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        working-directory: wsi-rs
+        run: |
+          source_file="$RUNNER_TEMP/part06.xml"
+          if [[ ! -f "$source_file" ]]; then
+            for edition in 2026e current; do
+              curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+                "https://dicom.nema.org/medical/dicom/$edition/source/docbook/part06/part06.xml" \
+                --output "$source_file" && break
+            done
+          fi
+          python3 scripts/generate-dicom-dictionary.py "$source_file" --check
       # rust-toolchain.toml would otherwise override the matrix compiler.
       - run: cargo xtask validate
         env:

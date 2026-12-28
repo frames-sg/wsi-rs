@@ -1,7 +1,8 @@
 use super::fixtures::*;
 use super::*;
+use wsi_dicom_core::{tags as core_tags, Dataset as DicomDataset, Tag as DicomTag, Vr as DicomVr};
 
-fn test_metadata_object() -> DefaultDicomObject {
+fn test_metadata_object() -> DicomDataset {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metadata-helpers.dcm");
     write_test_dicom(&path, TestDicomOptions::native(test_rgb_pixel_data()));
@@ -10,41 +11,41 @@ fn test_metadata_object() -> DefaultDicomObject {
         .obj
 }
 
-fn edit_test_dicom(path: &Path, edit: impl FnOnce(&mut DefaultDicomObject)) {
-    let mut object = dicom_object::open_file(path).expect("open generated DICOM");
+fn edit_test_dicom(path: &Path, edit: impl FnOnce(&mut DicomDataset)) {
+    let mut object = wsi_dicom_core::open_file(path).expect("open generated DICOM");
     edit(&mut object);
     object.write_to_file(path).expect("rewrite generated DICOM");
 }
 
-fn optical_path_with_objective_power(power: &'static str) -> DataElement<InMemDicomObject> {
-    let mut optical_path = InMemDicomObject::new_empty();
+fn optical_path_with_objective_power(power: &'static str) -> DataElement {
+    let mut optical_path = DicomDataset::new();
     optical_path.put(DataElement::new(tags::OBJECTIVE_LENS_POWER, VR::DS, power));
-    DataElement::<InMemDicomObject>::new(
+    DataElement::new(
         tags::OPTICAL_PATH_SEQUENCE,
         VR::SQ,
         DataSetSequence::from(vec![optical_path]),
     )
 }
 
-fn single_frame_position(column: u32, row: u32) -> DataElement<InMemDicomObject> {
-    let mut position = InMemDicomObject::new_empty();
+fn single_frame_position(column: u32, row: u32) -> DataElement {
+    let mut position = DicomDataset::new();
     position.put(DataElement::new(
         tags::COLUMN_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
-        VR::UL,
-        PrimitiveValue::from(column),
+        VR::SL,
+        PrimitiveValue::from(i32::try_from(column).unwrap()),
     ));
     position.put(DataElement::new(
         tags::ROW_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
-        VR::UL,
-        PrimitiveValue::from(row),
+        VR::SL,
+        PrimitiveValue::from(i32::try_from(row).unwrap()),
     ));
-    let mut frame = InMemDicomObject::new_empty();
-    frame.put(DataElement::<InMemDicomObject>::new(
+    let mut frame = DicomDataset::new();
+    frame.put(DataElement::new(
         tags::PLANE_POSITION_SLIDE_SEQUENCE,
         VR::SQ,
         DataSetSequence::from(vec![position]),
     ));
-    DataElement::<InMemDicomObject>::new(
+    DataElement::new(
         tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
         VR::SQ,
         DataSetSequence::from(vec![frame]),
@@ -90,6 +91,76 @@ fn parse_with_limits(path: &Path, limits: SlideLimits) -> Result<DicomSlide, Wsi
 }
 
 #[test]
+fn metadata_budget_counts_empty_optical_path_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty-paths.dcm");
+    write_test_dicom(&path, TestDicomOptions::native(test_rgb_pixel_data()));
+    edit_test_dicom(&path, |object| {
+        object.put(DataElement::new(
+            tags::OPTICAL_PATH_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![DicomDataset::new(); 512]),
+        ));
+    });
+    let budget = OpenBudget::new(limits_with_aggregate_metadata(4096));
+    assert!(matches!(
+        parse_metadata_object_with_budget(&path, &budget),
+        Err(WsiError::ResourceLimit {
+            resource: "aggregate metadata",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn latin1_text_is_inherited_by_items_and_budgeted_as_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("latin1.dcm");
+    let mut options = TestDicomOptions::native(test_rgb_pixel_data());
+    options.barcode_value = Some("CafX");
+    options
+        .optical_path_icc_profiles
+        .push(TestOpticalPathIccProfile {
+            optical_path_identifier: Some("LinsX"),
+            bytes: vec![1, 2],
+        });
+    write_test_dicom(&path, options);
+    edit_test_dicom(&path, |object| {
+        object.put(DataElement::new(
+            tags::SPECIFIC_CHARACTER_SET,
+            VR::CS,
+            "ISO_IR 100",
+        ));
+    });
+    let encoded = single_pass_metadata_bytes(&path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    for marker in [b"CafX".as_slice(), b"LinsX"] {
+        let offset = bytes
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap();
+        bytes[offset + marker.len() - 1] = 0xe9;
+    }
+    std::fs::write(&path, bytes).unwrap();
+    let budget = OpenBudget::new(limits_with_aggregate_metadata(encoded + 2));
+    let meta = parse_metadata_object_with_budget(&path, &budget).unwrap();
+    assert_eq!(meta.barcode_value.as_deref(), Some("Café"));
+    let item = &meta.obj[&core_tags::OPTICAL_PATH_SEQUENCE].items().unwrap()[0];
+    assert_eq!(
+        item[&core_tags::OPTICAL_PATH_IDENTIFIER].as_str().unwrap(),
+        "Linsé"
+    );
+    let budget = OpenBudget::new(limits_with_aggregate_metadata(encoded + 1));
+    assert!(matches!(
+        parse_metadata_object_with_budget(&path, &budget),
+        Err(WsiError::ResourceLimit {
+            resource: "aggregate metadata",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn sparse_open_charges_metadata_for_one_pass() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sparse-budget.dcm");
@@ -112,7 +183,7 @@ fn sparse_open_charges_metadata_for_one_pass() {
     let meta = parse_metadata_object_with_budget(&path, &budget).expect("sparse metadata");
     assert!(meta
         .obj
-        .get(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+        .get(core_tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
         .is_some());
     assert_eq!(retained_metadata_bytes(&budget), single_pass);
 
@@ -148,7 +219,7 @@ fn level0_properties_honor_raised_limits_without_a_second_charge() {
     edit_test_dicom(&path, |object| {
         object.put(optical_path_with_objective_power("40"));
         object.put(DataElement::new(
-            dicom_core::Tag(0x7777, 0x0010),
+            wsi_dicom_core::Tag(0x7777, 0x0010),
             VR::OB,
             PrimitiveValue::from(vec![0u8; oversized_len]),
         ));
@@ -182,7 +253,7 @@ fn metadata_reread_rejects_a_changed_source() {
     });
 
     for error in [
-        reread_pixel_spacing(&path, &meta.source_identity).unwrap_err(),
+        reread_pixel_spacing(&path, &meta.source_identity, SlideLimits::default()).unwrap_err(),
         meta.read_functional_groups().unwrap_err(),
     ] {
         assert!(
@@ -190,6 +261,33 @@ fn metadata_reread_rejects_a_changed_source() {
             "unexpected error: {error}"
         );
     }
+}
+
+#[test]
+fn nested_icon_pixel_data_does_not_replace_the_slide_pixel_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("icon-image.dcm");
+    let expected = test_rgb_pixel_data();
+    write_test_dicom(&path, TestDicomOptions::native(expected.clone()));
+    edit_test_dicom(&path, |object| {
+        let mut icon = DicomDataset::new();
+        icon.put(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            PrimitiveValue::from(vec![7u8; expected.len()]),
+        ));
+        object.put(DataElement::new(
+            tags::ICON_IMAGE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![icon]),
+        ));
+    });
+
+    let slide = Slide::open(&path).expect("open DICOM slide with an icon image");
+    let tile = slide
+        .read_tile(&TileRequest::new(0usize, 0usize, 0u32, 0, 0))
+        .expect("read the slide's top-level Pixel Data");
+    assert_eq!(tile.data.as_u8(), Some(expected.as_slice()));
 }
 
 #[test]
@@ -399,18 +497,18 @@ fn shared_functional_group_pixel_spacing_is_mpp_for_start_instance() {
 #[test]
 fn required_metadata_helpers_preserve_field_context() {
     let mut obj = test_metadata_object();
-    let missing_tag = dicom_core::Tag(0x7777, 0x0010);
-    let invalid_integer_tag = dicom_core::Tag(0x7777, 0x0011);
-    let invalid_string_tag = dicom_core::Tag(0x7777, 0x0012);
+    let missing_tag = DicomTag(0x7777, 0x0010);
+    let invalid_integer_tag = DicomTag(0x7777, 0x0011);
+    let invalid_string_tag = DicomTag(0x7777, 0x0012);
     obj.put(DataElement::new(
         invalid_integer_tag,
-        VR::LO,
+        DicomVr::LO,
         "not-an-integer",
     ));
-    obj.put(DataElement::<InMemDicomObject>::new(
+    obj.put(DataElement::new(
         invalid_string_tag,
-        VR::SQ,
-        DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+        DicomVr::SQ,
+        DataSetSequence::from(vec![DicomDataset::new()]),
     ));
 
     let missing_string = required_string(&obj, missing_tag, "MissingString").unwrap_err();
@@ -426,29 +524,29 @@ fn required_metadata_helpers_preserve_field_context() {
     let invalid_string = required_string(&obj, invalid_string_tag, "InvalidString").unwrap_err();
     assert!(invalid_string.to_string().contains("invalid InvalidString"));
 
-    let mut item = InMemDicomObject::new_empty();
+    let mut item = DicomDataset::new();
     item.put(DataElement::new(
         invalid_integer_tag,
-        VR::LO,
+        DicomVr::LO,
         "not-an-integer",
     ));
-    obj.put(DataElement::<InMemDicomObject>::new(
-        tags::OPTICAL_PATH_SEQUENCE,
-        VR::SQ,
+    obj.put(DataElement::new(
+        core_tags::OPTICAL_PATH_SEQUENCE,
+        DicomVr::SQ,
         DataSetSequence::from(vec![item]),
     ));
-    let missing_nested = required_u32(
+    let missing_nested = required_u32_at(
         &obj,
-        (tags::OPTICAL_PATH_SEQUENCE, 0, missing_tag),
+        &[core_tags::OPTICAL_PATH_SEQUENCE, missing_tag],
         "MissingNestedInteger",
     )
     .unwrap_err();
     assert!(missing_nested
         .to_string()
         .contains("missing MissingNestedInteger"));
-    let invalid_nested = required_u32(
+    let invalid_nested = required_u32_at(
         &obj,
-        (tags::OPTICAL_PATH_SEQUENCE, 0, invalid_integer_tag),
+        &[core_tags::OPTICAL_PATH_SEQUENCE, invalid_integer_tag],
         "InvalidNestedInteger",
     )
     .unwrap_err();
@@ -460,24 +558,28 @@ fn required_metadata_helpers_preserve_field_context() {
 #[test]
 fn optional_metadata_helpers_reject_invalid_numeric_values() {
     let mut obj = test_metadata_object();
-    let integer_tag = dicom_core::Tag(0x7777, 0x0020);
-    let float_tag = dicom_core::Tag(0x7777, 0x0021);
-    let pair_tag = dicom_core::Tag(0x7777, 0x0022);
-    let string_tag = dicom_core::Tag(0x7777, 0x0023);
-    obj.put(DataElement::new(integer_tag, VR::LO, "not-an-integer"));
-    obj.put(DataElement::new(float_tag, VR::LO, "not-a-float"));
-    obj.put(DataElement::new(pair_tag, VR::DS, "not-a-float\\2"));
-    obj.put(DataElement::new(string_tag, VR::LO, "optional-value\0"));
+    let integer_tag = DicomTag(0x7777, 0x0020);
+    let float_tag = DicomTag(0x7777, 0x0021);
+    let pair_tag = DicomTag(0x7777, 0x0022);
+    let string_tag = DicomTag(0x7777, 0x0023);
+    obj.put(DataElement::new(integer_tag, DicomVr::LO, "not-an-integer"));
+    obj.put(DataElement::new(float_tag, DicomVr::LO, "not-a-float"));
+    obj.put(DataElement::new(pair_tag, DicomVr::DS, "not-a-float\\2"));
+    obj.put(DataElement::new(
+        string_tag,
+        DicomVr::LO,
+        "optional-value\0",
+    ));
 
     assert!(optional_u32(&obj, integer_tag)
         .unwrap_err()
         .to_string()
         .contains("invalid DICOM integer"));
-    assert!(optional_f64_at(&obj, float_tag)
+    assert!(optional_f64_at(&obj, &[float_tag])
         .unwrap_err()
         .to_string()
         .contains("invalid DICOM float"));
-    assert!(optional_pair_f64_at(&obj, pair_tag)
+    assert!(optional_pair_f64_at(&obj, &[pair_tag])
         .unwrap_err()
         .to_string()
         .contains("invalid DICOM float pair"));
@@ -486,47 +588,47 @@ fn optional_metadata_helpers_reject_invalid_numeric_values() {
         Some("optional-value".into())
     );
 
-    obj.put(DataElement::new(pair_tag, VR::DS, "1\\not-a-float"));
-    assert!(optional_pair_f64_at(&obj, pair_tag)
+    obj.put(DataElement::new(pair_tag, DicomVr::DS, "1\\not-a-float"));
+    assert!(optional_pair_f64_at(&obj, &[pair_tag])
         .unwrap_err()
         .to_string()
         .contains("invalid DICOM float pair"));
 
-    obj.put(DataElement::new(float_tag, VR::DS, "NaN"));
-    assert!(optional_f64_at(&obj, float_tag)
+    obj.put(DataElement::new(float_tag, DicomVr::DS, "NaN"));
+    assert!(optional_f64_at(&obj, &[float_tag])
         .unwrap_err()
         .to_string()
         .contains("finite"));
 
     for value in ["0", "-1"] {
-        obj.put(DataElement::new(float_tag, VR::DS, value));
-        assert!(optional_f64_at(&obj, float_tag)
+        obj.put(DataElement::new(float_tag, DicomVr::DS, value));
+        assert!(optional_f64_at(&obj, &[float_tag])
             .unwrap_err()
             .to_string()
             .contains("positive"));
     }
 
     for pair in ["NaN\\2", "1e308\\2"] {
-        obj.put(DataElement::new(pair_tag, VR::DS, pair));
-        assert!(optional_pair_f64_at(&obj, pair_tag)
+        obj.put(DataElement::new(pair_tag, DicomVr::DS, pair));
+        assert!(optional_pair_f64_at(&obj, &[pair_tag])
             .unwrap_err()
             .to_string()
             .contains("finite"));
     }
     for pair in ["0\\2", "-1\\2", "1\\0", "1\\-2"] {
-        obj.put(DataElement::new(pair_tag, VR::DS, pair));
-        assert!(optional_pair_f64_at(&obj, pair_tag)
+        obj.put(DataElement::new(pair_tag, DicomVr::DS, pair));
+        assert!(optional_pair_f64_at(&obj, &[pair_tag])
             .unwrap_err()
             .to_string()
             .contains("positive"));
     }
 
-    obj.put(DataElement::<InMemDicomObject>::new(
+    obj.put(DataElement::new(
         pair_tag,
-        VR::SQ,
-        DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+        DicomVr::SQ,
+        DataSetSequence::from(vec![DicomDataset::new()]),
     ));
-    assert!(optional_pair_f64_at(&obj, pair_tag)
+    assert!(optional_pair_f64_at(&obj, &[pair_tag])
         .unwrap_err()
         .to_string()
         .contains("invalid DICOM string pair"));
@@ -541,14 +643,35 @@ fn sparse_tile_map_validates_sequence_shape_and_one_based_positions() {
         .contains("missing PerFrameFunctionalGroupsSequence"));
 
     obj.put(DataElement::new(
-        tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
-        VR::LO,
+        core_tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+        DicomVr::LO,
         "not-a-sequence",
     ));
     let wrong_kind = parse_sparse_tile_map(&obj, 2, 2).unwrap_err();
     assert!(wrong_kind.to_string().contains("is not a sequence"));
 
-    obj.put(single_frame_position(3, 1));
+    let mut position = DicomDataset::new();
+    position.put(DataElement::new(
+        core_tags::COLUMN_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
+        DicomVr::UL,
+        3u32,
+    ));
+    position.put(DataElement::new(
+        core_tags::ROW_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
+        DicomVr::UL,
+        1u32,
+    ));
+    let mut frame = DicomDataset::new();
+    frame.put(DataElement::new(
+        core_tags::PLANE_POSITION_SLIDE_SEQUENCE,
+        DicomVr::SQ,
+        DataSetSequence::from(vec![position]),
+    ));
+    obj.put(DataElement::new(
+        core_tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+        DicomVr::SQ,
+        DataSetSequence::from(vec![frame]),
+    ));
 
     let map = parse_sparse_tile_map(&obj, 2, 2).expect("valid sparse frame position");
     assert_eq!(map.get(&(1, 0)), Some(&0));
@@ -558,8 +681,8 @@ fn sparse_tile_map_validates_sequence_shape_and_one_based_positions() {
 fn optical_path_profiles_require_sequence_and_byte_values() {
     let mut obj = test_metadata_object();
     obj.put(DataElement::new(
-        tags::OPTICAL_PATH_SEQUENCE,
-        VR::LO,
+        core_tags::OPTICAL_PATH_SEQUENCE,
+        DicomVr::LO,
         "not-a-sequence",
     ));
     let wrong_sequence = optical_path_icc_profiles(&obj, "1.2.3").unwrap_err();
@@ -567,15 +690,15 @@ fn optical_path_profiles_require_sequence_and_byte_values() {
         .to_string()
         .contains("OpticalPathSequence is not a sequence"));
 
-    let mut optical_path = InMemDicomObject::new_empty();
-    optical_path.put(DataElement::<InMemDicomObject>::new(
-        tags::ICC_PROFILE,
-        VR::SQ,
-        DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+    let mut optical_path = DicomDataset::new();
+    optical_path.put(DataElement::new(
+        core_tags::ICC_PROFILE,
+        DicomVr::SQ,
+        DataSetSequence::from(vec![DicomDataset::new()]),
     ));
-    obj.put(DataElement::<InMemDicomObject>::new(
-        tags::OPTICAL_PATH_SEQUENCE,
-        VR::SQ,
+    obj.put(DataElement::new(
+        core_tags::OPTICAL_PATH_SEQUENCE,
+        DicomVr::SQ,
         DataSetSequence::from(vec![optical_path]),
     ));
     let wrong_profile = optical_path_icc_profiles(&obj, "1.2.3").unwrap_err();
@@ -583,26 +706,29 @@ fn optical_path_profiles_require_sequence_and_byte_values() {
         .to_string()
         .contains("invalid DICOM OpticalPathSequence ICCProfile"));
 
-    let mut optical_path = InMemDicomObject::new_empty();
+    let mut optical_path = DicomDataset::new();
     optical_path.put(DataElement::new(
-        tags::ICC_PROFILE,
-        VR::OB,
+        core_tags::ICC_PROFILE,
+        DicomVr::OB,
         PrimitiveValue::from(vec![1u8, 2, 3, 4]),
     ));
-    optical_path.put(DataElement::<InMemDicomObject>::new(
-        tags::OPTICAL_PATH_IDENTIFIER,
-        VR::SQ,
-        DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+    optical_path.put(DataElement::new(
+        core_tags::OPTICAL_PATH_IDENTIFIER,
+        DicomVr::SQ,
+        DataSetSequence::from(vec![DicomDataset::new()]),
     ));
-    obj.put(DataElement::<InMemDicomObject>::new(
-        tags::OPTICAL_PATH_SEQUENCE,
-        VR::SQ,
+    obj.put(DataElement::new(
+        core_tags::OPTICAL_PATH_SEQUENCE,
+        DicomVr::SQ,
         DataSetSequence::from(vec![optical_path]),
     ));
     let wrong_identifier = optical_path_icc_profiles(&obj, "1.2.3").unwrap_err();
-    assert!(wrong_identifier
-        .to_string()
-        .contains("invalid DICOM OpticalPathIdentifier"));
+    assert!(
+        wrong_identifier
+            .to_string()
+            .contains("invalid DICOM OpticalPathIdentifier"),
+        "{wrong_identifier}"
+    );
 }
 
 #[test]
@@ -615,14 +741,16 @@ fn metadata_parse_rejects_values_outside_u16_fields() {
         (tags::SAMPLES_PER_PIXEL, "SamplesPerPixel"),
         (tags::PLANAR_CONFIGURATION, "PlanarConfiguration"),
     ] {
-        let mut object = dicom_object::open_file(&source).expect("open generated DICOM");
+        let mut object = wsi_dicom_core::open_file(&source).expect("open generated DICOM");
         object.put(DataElement::new(
             tag,
             VR::UL,
             PrimitiveValue::from(u32::from(u16::MAX) + 1),
         ));
         let path = dir.path().join(format!("out-of-range-{name}.dcm"));
-        object.write_to_file(&path).expect("write hostile DICOM");
+        object
+            .write_to_file_structural(&path)
+            .expect("write hostile DICOM");
 
         let error = match parse_metadata_object_full(&path) {
             Ok(_) => panic!("out-of-range {name} should fail"),

@@ -130,7 +130,7 @@ pub(super) fn test_rgb_pixel_data() -> Vec<u8> {
 }
 
 pub(super) fn write_test_dicom(path: &Path, options: TestDicomOptions) {
-    let mut object = InMemDicomObject::new_empty();
+    let mut object = DicomDataset::new();
     object.put(DataElement::new(
         tags::SOP_CLASS_UID,
         VR::UI,
@@ -174,7 +174,7 @@ pub(super) fn write_test_dicom(path: &Path, options: TestDicomOptions) {
     object.put(DataElement::new(
         tags::NUMBER_OF_FRAMES,
         VR::IS,
-        PrimitiveValue::from(options.number_of_frames),
+        options.number_of_frames.to_string(),
     ));
     object.put(DataElement::new(
         tags::SAMPLES_PER_PIXEL,
@@ -217,15 +217,15 @@ pub(super) fn write_test_dicom(path: &Path, options: TestDicomOptions) {
         object.put(DataElement::new(tags::PIXEL_SPACING, VR::DS, pixel_spacing));
     }
     if let Some(pixel_spacing) = options.shared_pixel_spacing {
-        let mut pixel_measures = InMemDicomObject::new_empty();
+        let mut pixel_measures = DicomDataset::new();
         pixel_measures.put(DataElement::new(tags::PIXEL_SPACING, VR::DS, pixel_spacing));
-        let mut shared = InMemDicomObject::new_empty();
-        shared.put(DataElement::<InMemDicomObject>::new(
+        let mut shared = DicomDataset::new();
+        shared.put(DataElement::new(
             tags::PIXEL_MEASURES_SEQUENCE,
             VR::SQ,
             DataSetSequence::from(vec![pixel_measures]),
         ));
-        object.put(DataElement::<InMemDicomObject>::new(
+        object.put(DataElement::new(
             tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
             VR::SQ,
             DataSetSequence::from(vec![shared]),
@@ -239,7 +239,7 @@ pub(super) fn write_test_dicom(path: &Path, options: TestDicomOptions) {
             .optical_path_icc_profiles
             .into_iter()
             .map(|profile| {
-                let mut optical_path = InMemDicomObject::new_empty();
+                let mut optical_path = DicomDataset::new();
                 if let Some(identifier) = profile.optical_path_identifier {
                     optical_path.put(DataElement::new(
                         tags::OPTICAL_PATH_IDENTIFIER,
@@ -255,7 +255,7 @@ pub(super) fn write_test_dicom(path: &Path, options: TestDicomOptions) {
                 optical_path
             })
             .collect::<Vec<_>>();
-        object.put(DataElement::<InMemDicomObject>::new(
+        object.put(DataElement::new(
             tags::OPTICAL_PATH_SEQUENCE,
             VR::SQ,
             DataSetSequence::from(optical_paths),
@@ -270,8 +270,8 @@ pub(super) fn write_test_dicom(path: &Path, options: TestDicomOptions) {
             ));
         }
         TestPixelData::Encapsulated(frame) => {
-            let pixel_sequence = PixelFragmentSequence::from(vec![Fragments::new(frame, 0)]);
-            object.put(DataElement::<InMemDicomObject>::new(
+            let pixel_sequence = PixelFragmentSequence::new(Vec::new(), vec![frame]);
+            object.put(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OB,
                 Value::from(pixel_sequence),
@@ -290,19 +290,15 @@ pub(super) fn write_test_dicom(path: &Path, options: TestDicomOptions) {
                 offset_table,
                 frames.into_iter().flatten().collect::<Vec<_>>(),
             );
-            object.put(DataElement::<InMemDicomObject>::new(
+            object.put(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OB,
                 Value::from(pixel_sequence),
             ));
         }
         TestPixelData::EncapsulatedFrames(frames) => {
-            let fragments = frames
-                .into_iter()
-                .map(|frame| Fragments::new(frame, 0))
-                .collect::<Vec<_>>();
-            let pixel_sequence = PixelFragmentSequence::from(fragments);
-            object.put(DataElement::<InMemDicomObject>::new(
+            let pixel_sequence = PixelFragmentSequence::new(Vec::new(), frames);
+            object.put(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OB,
                 Value::from(pixel_sequence),

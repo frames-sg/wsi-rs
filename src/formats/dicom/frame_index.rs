@@ -134,24 +134,3 @@ fn item_tag_and_length(header: [u8; 8]) -> ([u8; 4], u32) {
     let [t0, t1, t2, t3, l0, l1, l2, l3] = header;
     ([t0, t1, t2, t3], u32::from_le_bytes([l0, l1, l2, l3]))
 }
-
-/// Whether an explicit-VR element with this VR has the long header form: two
-/// reserved bytes and a 32-bit value length (PS3.5 Section 7.1.2).
-pub(super) fn explicit_vr_uses_u32_length(vr: [u8; 2]) -> bool {
-    matches!(
-        &vr,
-        b"OB"
-            | b"OD"
-            | b"OF"
-            | b"OL"
-            | b"OV"
-            | b"OW"
-            | b"SQ"
-            | b"SV"
-            | b"UC"
-            | b"UN"
-            | b"UR"
-            | b"UT"
-            | b"UV"
-    )
-}

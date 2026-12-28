@@ -453,7 +453,7 @@ fn jpeg2000_without_offsets_locates_fragmented_frames() {
     options.number_of_frames = 2;
     options.pixel_data = TestPixelData::EncapsulatedFrames(vec![vec![0; 2]; 2]);
     write_test_dicom(&path, options);
-    let mut object = dicom_object::open_file(&path).unwrap();
+    let mut object = wsi_dicom_core::open_file(&path).unwrap();
     let mut tile = include_bytes!("../../../../tests/fixtures/jp2k/rgb_rct.j2k").to_vec();
     if tile.len() % 2 == 1 {
         tile.push(0);
@@ -464,10 +464,10 @@ fn jpeg2000_without_offsets_locates_fragmented_frames() {
         tile[16..].to_vec(),
         tile.clone(),
     ];
-    object.put(DataElement::<InMemDicomObject>::new(
+    object.put(DataElement::new(
         tags::PIXEL_DATA,
         VR::OB,
-        Value::from(PixelFragmentSequence::new_fragments(fragments)),
+        Value::from(PixelFragmentSequence::new(Vec::new(), fragments)),
     ));
     object.write_to_file(&path).unwrap();
 

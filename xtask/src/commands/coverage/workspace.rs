@@ -27,6 +27,10 @@ pub(super) const REQUIRED_COMPONENTS: &[CoverageComponent] = &[
         root: "src/formats/dicom",
     },
     CoverageComponent {
+        name: "DICOM core",
+        root: "wsi-dicom-core/src",
+    },
+    CoverageComponent {
         name: "Hamamatsu VMS",
         root: "src/formats/hamamatsu_vms",
     },

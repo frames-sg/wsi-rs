@@ -63,6 +63,10 @@ pub(super) fn clippy() -> Result<(), String> {
     run_cargo(&[
         "clippy",
         "--locked",
+        "-p",
+        "wsi-rs",
+        "-p",
+        "wsi-dicom-core",
         "--all-targets",
         "--",
         "-D",
@@ -86,6 +90,8 @@ fn run_test_matrix(runner: &[&str]) -> Result<(), String> {
         "--tests",
         "-p",
         "wsi-rs",
+        "-p",
+        "wsi-dicom-core",
         "-p",
         "wsi-rs-test-support",
     ]);
@@ -921,6 +927,8 @@ const COVERAGE_REPORT_ARGS: &[&str] = &[
     "-p",
     "wsi-rs",
     "-p",
+    "wsi-dicom-core",
+    "-p",
     "wsi-rs-openslide-shim",
     "-p",
     "xtask",
@@ -962,8 +970,23 @@ pub(super) fn package() -> Result<(), String> {
         eprintln!("GitHub-only release: verify the source build; registry publication is disabled");
         return run_cargo(&["build", "--locked", "--lib", "-p", "wsi-rs"]);
     }
-    run_cargo(&["package", "--locked"])?;
-    run_cargo(&["publish", "--dry-run", "--locked"])
+    run_cargo(&[
+        "package",
+        "--locked",
+        "-p",
+        "wsi-dicom-core",
+        "-p",
+        "wsi-rs",
+    ])?;
+    run_cargo(&[
+        "publish",
+        "--dry-run",
+        "--locked",
+        "-p",
+        "wsi-dicom-core",
+        "-p",
+        "wsi-rs",
+    ])
 }
 
 #[cfg(test)]

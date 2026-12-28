@@ -150,7 +150,8 @@ impl DicomSlide {
         if level0_pixel_spacing.is_none() && level0_image.is_full_grid() {
             let source = &level0_image.frame_store;
             level0_pixel_spacing =
-                reread_pixel_spacing(&source.path, &source.source_identity).unwrap_or(None);
+                reread_pixel_spacing(&source.path, &source.source_identity, budget.limits())
+                    .unwrap_or(None);
         }
         if let Some((mpp_x, mpp_y)) = level0_pixel_spacing {
             properties.insert("openslide.mpp-x", format!("{mpp_x}"));

@@ -1,0 +1,15 @@
+[package]
+name = "wsi-dicom-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.99.0"
+license.workspace = true
+repository.workspace = true
+description = "DICOM binary I/O for whole-slide imaging"
+
+[dependencies]
+encoding = "0.2.33"
+flate2 = "1"
+
+[lints]
+workspace = true

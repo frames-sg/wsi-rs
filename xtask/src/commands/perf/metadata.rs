@@ -237,7 +237,10 @@ fn is_codec_dependency(name: &str) -> bool {
         || name.starts_with("jxr")
         || name.starts_with("zstd")
         || name.starts_with("dicom-")
-        || matches!(name, "image" | "png" | "flate2" | "weezl")
+        || matches!(
+            name,
+            "image" | "png" | "flate2" | "weezl" | "wsi-dicom-core"
+        )
 }
 
 fn run_decode_concurrency_matches(library: Engine, run: &Value) -> bool {

@@ -1,6 +1,6 @@
 [package]
 name = "wsi-rs"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "wsi-rs whole-slide image reader"
@@ -63,7 +63,7 @@ j2k-core = "0.15.1"
 j2k-tilecodec = "0.15.1"
 zstd = "0.14.3"
 j2k = "0.15.1"
-jxr = "0.6.0"
+jxr = "0.6.1"
 j2k-metal = { version = "0.15.1", optional = true }
 j2k-metal-support = { version = "0.15.1", optional = true }
 j2k-cuda = { version = "0.15.1", optional = true, default-features = false }
@@ -83,11 +83,7 @@ objc2-metal = { version = "=0.3.2", optional = true, default-features = false, f
     "MTLResource",
     "MTLTypes",
 ] }
-dicom-core = { version = "0.9", git = "https://github.com/frames-sg/dicom-rs", branch = "frames/core-0.9.1" }
-dicom-object = { version = "0.9", git = "https://github.com/frames-sg/dicom-rs", branch = "frames/core-0.9.1" }
-dicom-dictionary-std = { version = "0.9", git = "https://github.com/frames-sg/dicom-rs", branch = "frames/core-0.9.1" }
-dicom-parser = { version = "0.9", git = "https://github.com/frames-sg/dicom-rs", branch = "frames/core-0.9.1" }
-dicom-transfer-syntax-registry = { version = "0.9", git = "https://github.com/frames-sg/dicom-rs", branch = "frames/core-0.9.1", default-features = false }
+wsi-dicom-core = { version = "0.1.0", path = "wsi-dicom-core" }
 cfb = "0.14.0"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
@@ -114,7 +110,7 @@ name = "svcache"
 path = "src/bin/svcache.rs"
 
 [workspace]
-members = [".", "perf-runner", "test-support", "xtask", "wsi-rs-openslide-shim", "wsi-rs-python"]
+members = [".", "perf-runner", "test-support", "xtask", "wsi-dicom-core", "wsi-rs-openslide-shim", "wsi-rs-python"]
 resolver = "2"
 
 [workspace.package]

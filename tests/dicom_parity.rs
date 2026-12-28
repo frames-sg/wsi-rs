@@ -4,6 +4,87 @@ use support::corpus::{load_public, resolve_present, selected_aliases};
 use support::oracles::{read_probe, top_left_probe, J2kOracle, Oracle};
 
 #[test]
+fn core_writer_matches_frozen_bytes_and_round_trips_nested_values() {
+    use std::io::{BufReader, Cursor};
+    use wsi_dicom_core::{
+        read_dataset, read_file_meta, tags, uids, write_dataset, write_file_meta, Dataset, Element,
+        Encoding, Preamble, ReadLimits, Sequence, Vr,
+    };
+
+    let instance = "2.25.1234";
+    let class = uids::VL_WHOLE_SLIDE_MICROSCOPY_IMAGE_STORAGE;
+    let mut bytes = Vec::new();
+    write_file_meta(
+        &mut bytes,
+        class,
+        instance,
+        uids::EXPLICIT_VR_LITTLE_ENDIAN,
+        "2.25.5678",
+    )
+    .unwrap();
+    let path =
+        Dataset::from_element_iter([Element::new(tags::OPTICAL_PATH_IDENTIFIER, Vr::SH, "Grün")]);
+    let dataset = Dataset::from_element_iter([
+        Element::new(tags::SPECIFIC_CHARACTER_SET, Vr::CS, "ISO_IR 192"),
+        Element::new(tags::SOP_INSTANCE_UID, Vr::UI, instance),
+        Element::new(
+            tags::OPTICAL_PATH_SEQUENCE,
+            Vr::SQ,
+            Sequence::from(vec![path]),
+        ),
+        Element::new(tags::PIXEL_DATA, Vr::OB, vec![1u8, 2, 3]),
+    ]);
+    write_dataset(&mut bytes, &dataset).unwrap();
+
+    // WHY: the readback below shares the writer's data model.
+    assert_eq!(
+        bytes.as_slice(),
+        include_bytes!("fixtures/dicom_core_writer.dcm")
+    );
+
+    let mut cursor = Cursor::new(bytes);
+    let meta = read_file_meta(&mut cursor, Preamble::Required).unwrap();
+    assert_eq!(meta.media_storage_sop_class_uid, class);
+    assert_eq!(meta.media_storage_sop_instance_uid, instance);
+    let encoding = Encoding::from_transfer_syntax(&meta.transfer_syntax_uid).unwrap();
+    let file = read_dataset(
+        BufReader::new(cursor),
+        encoding,
+        None,
+        ReadLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        file.element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        instance
+    );
+    let items = file
+        .element(tags::OPTICAL_PATH_SEQUENCE)
+        .unwrap()
+        .items()
+        .unwrap();
+    assert_eq!(
+        items[0]
+            .element(tags::OPTICAL_PATH_IDENTIFIER)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "Grün"
+    );
+    assert_eq!(
+        file.element(tags::PIXEL_DATA)
+            .unwrap()
+            .to_bytes()
+            .unwrap()
+            .as_ref(),
+        &[1, 2, 3, 0]
+    );
+}
+
+#[test]
 fn public_dicom_frames_match_independent_decoder_pixels() {
     use support::compare::{compare_rgba, tolerance_failure, Tolerance};
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/public_dicom");

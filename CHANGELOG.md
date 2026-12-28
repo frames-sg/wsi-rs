@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## [0.9.4] - 2026-12-28
+
+### Changed
+
+- DICOM reading and test fixtures now use `wsi-dicom-core` 0.1.0. Building
+  from source no longer requires the `dicom-rs` Git fork.
+- JPEG XR decoding now requires JXR 0.6.1 or later in the 0.6 series.
+
 ## [0.9.3] - 2026-12-26
 
 ### Added

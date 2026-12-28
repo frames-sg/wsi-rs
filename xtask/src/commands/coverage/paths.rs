@@ -34,6 +34,7 @@ pub(super) fn is_production_coverage_path(path: &Path) -> bool {
 fn is_workspace_coverage_path(path: &Path) -> bool {
     const WORKSPACE_SOURCE_ROOTS: &[&str] = &[
         "src",
+        "wsi-dicom-core/src",
         "wsi-rs-openslide-shim/src",
         "xtask/src",
         "perf-runner/src",

@@ -137,7 +137,7 @@ fn capture_summary_records_environment_metadata_and_raw_samples() {
     assert!(codec_versions.contains_key("jxr"));
     assert!(codec_versions.contains_key("image"));
     assert!(codec_versions.contains_key("png"));
-    assert!(codec_versions.contains_key("dicom-transfer-syntax-registry"));
+    assert!(codec_versions.contains_key("wsi-dicom-core"));
     assert!(summary["metadata"]["environment"]
         .get("WSI_RS_BENCH_PREVIOUS_LIBRARY")
         .is_some());

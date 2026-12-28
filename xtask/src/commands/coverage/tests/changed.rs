@@ -171,6 +171,7 @@ fn repository_relative_changed_files_are_read_from_the_git_root() {
 fn coverage_candidates_skip_test_harness_paths() {
     for path in [
         "src/lib.rs",
+        "wsi-dicom-core/src/lib.rs",
         "wsi-rs-openslide-shim/src/lib.rs",
         "xtask/src/commands/perf.rs",
         "perf-runner/src/main.rs",

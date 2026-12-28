@@ -34,6 +34,10 @@ struct OpenBudgetState {
 impl OpenBudgetState {
     fn retain_metadata(&mut self, limits: SlideLimits, bytes: u64) -> Result<(), WsiError> {
         check_metadata_value(limits, bytes)?;
+        self.retain_metadata_storage(limits, bytes)
+    }
+
+    fn retain_metadata_storage(&mut self, limits: SlideLimits, bytes: u64) -> Result<(), WsiError> {
         self.retained_metadata_bytes = ensure_within(
             "aggregate metadata",
             self.retained_metadata_bytes.saturating_add(bytes),
@@ -86,6 +90,11 @@ impl OpenBudget {
 
     pub(crate) fn retain_metadata(&self, bytes: u64) -> Result<(), WsiError> {
         self.state().retain_metadata(self.limits, bytes)
+    }
+
+    /// Charges container storage separately from the size limit on a single value.
+    pub(crate) fn retain_metadata_storage(&self, bytes: u64) -> Result<(), WsiError> {
+        self.state().retain_metadata_storage(self.limits, bytes)
     }
 
     pub(crate) fn retain_index(&self, bytes: u64) -> Result<(), WsiError> {

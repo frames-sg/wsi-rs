@@ -1,46 +1,29 @@
-use dicom_core::{Tag, VR};
-use dicom_object::file::ReadPreamble;
+use std::io::BufReader;
 
-use super::frame_index::explicit_vr_uses_u32_length;
-use super::transfer_syntax::{
-    JPEG_FULL_PROGRESSION_TRANSFER_SYNTAX, JPEG_SPECTRAL_SELECTION_TRANSFER_SYNTAX,
+use wsi_dicom_core::{
+    read_file_meta, read_transfer_syntax, CharacterSet, Dataset as DicomDataset, Element, Encoding,
+    Error, Event, Preamble, PrimitiveValue, Reader, Sequence as DataSequence, Tag, Value, Vr,
 };
-use super::*;
-use crate::core::registry::OpenBudget;
 
-const MAX_FILE_META_BYTES: u32 = 1024 * 1024;
-const MAX_FILE_META_ELEMENTS: usize = 128;
+use super::*;
+use crate::core::read_control::check_cancelled_opt;
+use crate::core::registry::OpenBudget;
+use crate::SlideLimits;
+
 const MAX_METADATA_TOKENS: usize = 2_000_000;
 const MAX_METADATA_SEQUENCE_DEPTH: usize = 64;
-const MAX_TRANSFER_SYNTAX_UID_BYTES: u32 = 128;
-
-pub(super) struct DicomMetadataTransferSyntaxIndex;
-
-impl TransferSyntaxIndex for DicomMetadataTransferSyntaxIndex {
-    fn get(&self, uid: &str) -> Option<&dicom_transfer_syntax_registry::TransferSyntax> {
-        let uid = uid.trim_end_matches('\0');
-        TransferSyntaxRegistry.get(uid).or_else(|| {
-            // Retired JPEG syntaxes encode metadata as Explicit VR Little Endian.
-            // Our JPEG path validates and decodes frames without the dicom-rs registry.
-            matches!(
-                uid,
-                JPEG_SPECTRAL_SELECTION_TRANSFER_SYNTAX | JPEG_FULL_PROGRESSION_TRANSFER_SYNTAX
-            )
-            .then(|| TransferSyntaxRegistry.get(uids::EXPLICIT_VR_LITTLE_ENDIAN))
-            .flatten()
-        })
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DicomPixelDataLocation {
     Native { value_offset: u64, value_len: u32 },
-    Encapsulated,
+    Encapsulated { value_offset: u64 },
     Missing,
 }
 
 pub(super) struct OpenedDicomMetadata {
-    pub(super) object: DefaultDicomObject,
+    pub(super) object: DicomDataset,
+    pub(super) transfer_syntax_uid: String,
+    pub(super) media_storage_sop_class_uid: String,
     pub(super) pixel_data: DicomPixelDataLocation,
     pub(super) source_identity: FileIdentity,
 }
@@ -51,224 +34,342 @@ pub(super) fn open_metadata_object_until_with_budget(
     budget: &OpenBudget,
 ) -> Result<OpenedDicomMetadata, WsiError> {
     let mut file = File::open(path).map_err(|source| WsiError::io_with_path(path, source))?;
-    // Rereads trust the preflight of this identity, so take it first. A change
-    // during the preflight then fails their check.
     let source_identity = FileIdentity::from_open_file(path, &file)?;
-    let pixel_data = preflight_dicom_metadata_with_budget(&mut file, path, budget)?;
-    let object = read_metadata_object_until(path, file, stop_tag)?;
+    let meta =
+        read_file_meta(&mut file, Preamble::Auto).map_err(|error| parse_error(path, error))?;
+    let mut fields = SelectedMetadata::default();
+    let pixel_data = scan_metadata(
+        &file,
+        path,
+        &meta.transfer_syntax_uid,
+        Scan::Open { budget, stop_tag },
+        &mut fields,
+    )?;
     Ok(OpenedDicomMetadata {
-        object,
+        object: fields.object,
+        transfer_syntax_uid: meta.transfer_syntax_uid,
+        media_storage_sop_class_uid: meta.media_storage_sop_class_uid,
         pixel_data,
         source_identity,
     })
 }
 
-/// `source_identity` must come from [`open_metadata_object_until_with_budget`].
-/// Its preflight validated and charged everything before Pixel Data, whatever
-/// the stop tag, so an unchanged file needs neither again.
 pub(super) fn reread_metadata_object_until(
     path: &Path,
     stop_tag: Tag,
     source_identity: &FileIdentity,
-) -> Result<DefaultDicomObject, WsiError> {
-    let file = FileIdentity::open_verified(
+    limits: SlideLimits,
+) -> Result<DicomDataset, WsiError> {
+    let mut file = FileIdentity::open_verified(
         path,
         source_identity,
         "DICOM source changed while metadata was parsed",
     )?;
-    read_metadata_object_until(path, file, stop_tag)
+    let uid = preflight_file_meta(&mut file, path)?;
+    // WHY: the first scan already charged the series budget through Pixel Data.
+    let budget = OpenBudget::new(limits);
+    let mut fields = SelectedMetadata::default();
+    scan_metadata(
+        &file,
+        path,
+        &uid,
+        Scan::Reread {
+            budget: &budget,
+            stop_tag,
+        },
+        &mut fields,
+    )?;
+    Ok(fields.object)
 }
 
-fn read_metadata_object_until(
-    path: &Path,
-    mut file: File,
-    stop_tag: Tag,
-) -> Result<DefaultDicomObject, WsiError> {
-    file.seek(SeekFrom::Start(0))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
-    OpenFileOptions::new()
-        .transfer_syntax_index(DicomMetadataTransferSyntaxIndex)
-        .read_until(stop_tag)
-        .read_preamble(ReadPreamble::Auto)
-        .from_reader(file)
-        .map_err(|source| {
-            WsiError::invalid_slide(path, format!("cannot parse DICOM metadata: {source}"))
-        })
-}
-
+#[cfg(test)]
 pub(super) fn preflight_dicom_metadata_with_budget(
     file: &mut File,
     path: &Path,
     budget: &OpenBudget,
 ) -> Result<DicomPixelDataLocation, WsiError> {
-    let transfer_syntax_uid = preflight_file_meta(file, path)?;
-    let transfer_syntax = DicomMetadataTransferSyntaxIndex
-        .get(&transfer_syntax_uid)
-        .ok_or_else(|| {
-            WsiError::invalid_slide(
-                path,
-                format!("unsupported transfer syntax {transfer_syntax_uid}"),
-            )
-        })?;
-    let pixel_data = {
-        // Buffer the parser's small header reads. Byte positions are unaffected.
-        let mut buffered = std::io::BufReader::new(&mut *file);
-        let mut reader =
-            LazyDataSetReader::new_with_ts(&mut buffered, transfer_syntax).map_err(|source| {
-                WsiError::invalid_slide(
-                    path,
-                    format!("cannot initialize DICOM metadata preflight: {source}"),
-                )
-            })?;
-        let mut token_count = 0usize;
-        let mut sequence_depth = 0usize;
-        let mut pixel_data = DicomPixelDataLocation::Missing;
-
-        while let Some(token) = reader.advance() {
-            token_count = token_count.saturating_add(1);
-            if token_count > MAX_METADATA_TOKENS {
-                return Err(WsiError::invalid_slide(
-                    path,
-                    format!("DICOM metadata exceeds the {MAX_METADATA_TOKENS}-token limit"),
-                ));
-            }
-            let token = token.map_err(|source| {
-                WsiError::invalid_slide(path, format!("cannot preflight DICOM metadata: {source}"))
-            })?;
-            match token {
-                LazyDataToken::ElementHeader(header) => {
-                    if header.len.0 != u32::MAX && header.len.0 % 2 != 0 {
-                        return Err(WsiError::invalid_slide(
-                            path,
-                            format!(
-                                "DICOM metadata element {} declares an odd {}-byte value length; encoded value lengths must be even",
-                                header.tag, header.len.0
-                            ),
-                        ));
-                    }
-                    if let Some(width) = fixed_width_vr_bytes(header.vr) {
-                        if header.len.0 == u32::MAX || header.len.0 % width != 0 {
-                            return Err(WsiError::invalid_slide(
-                                path,
-                                format!(
-                                    "DICOM metadata element {} with fixed-width VR {} declares a {}-byte value length; the length must be a multiple of {width}",
-                                    header.tag,
-                                    header.vr.to_string(),
-                                    header.len.0
-                                ),
-                            ));
-                        }
-                    }
-                    if header.tag == tags::PIXEL_DATA {
-                        let value = reader
-                            .advance()
-                            .ok_or_else(|| {
-                                WsiError::invalid_slide(path, "DICOM Pixel Data has no value")
-                            })?
-                            .map_err(|source| {
-                                WsiError::invalid_slide(
-                                    path,
-                                    format!("cannot preflight DICOM Pixel Data: {source}"),
-                                )
-                            })?;
-                        pixel_data = match value {
-                            LazyDataToken::LazyValue {
-                                header: value_header,
-                                decoder,
-                            } => DicomPixelDataLocation::Native {
-                                value_offset: decoder.position(),
-                                value_len: value_header.len.0,
-                            },
-                            LazyDataToken::PixelSequenceStart => {
-                                DicomPixelDataLocation::Encapsulated
-                            }
-                            _ => {
-                                return Err(WsiError::invalid_slide(
-                                    path,
-                                    "DICOM Pixel Data has an unsupported value encoding",
-                                ));
-                            }
-                        };
-                        break;
-                    }
-                    budget.retain_metadata(u64::from(header.len.0))?;
-                }
-                LazyDataToken::SequenceStart { tag, .. } => {
-                    if tag == tags::PIXEL_DATA {
-                        pixel_data = DicomPixelDataLocation::Encapsulated;
-                        break;
-                    }
-                    sequence_depth = sequence_depth.saturating_add(1);
-                    if sequence_depth > MAX_METADATA_SEQUENCE_DEPTH {
-                        return Err(WsiError::invalid_slide(
-                            path,
-                            format!(
-                                "DICOM metadata sequence nesting exceeds the {MAX_METADATA_SEQUENCE_DEPTH}-level limit"
-                            ),
-                        ));
-                    }
-                }
-                LazyDataToken::PixelSequenceStart => {
-                    pixel_data = DicomPixelDataLocation::Encapsulated;
-                    break;
-                }
-                LazyDataToken::SequenceEnd => {
-                    sequence_depth = sequence_depth.saturating_sub(1);
-                }
-                lazy @ (LazyDataToken::LazyValue { .. } | LazyDataToken::LazyItemValue { .. }) => {
-                    lazy.skip().map_err(|source| {
-                        WsiError::invalid_slide(
-                            path,
-                            format!("cannot skip DICOM metadata value: {source}"),
-                        )
-                    })?;
-                }
-                LazyDataToken::ItemStart { .. } | LazyDataToken::ItemEnd => {}
-                _ => {
-                    return Err(WsiError::invalid_slide(
-                        path,
-                        "DICOM metadata parser returned an unsupported token",
-                    ));
-                }
-            }
-        }
-
-        if pixel_data == DicomPixelDataLocation::Missing && sequence_depth != 0 {
-            return Err(WsiError::invalid_slide(
-                path,
-                "DICOM metadata ended inside an unterminated sequence",
-            ));
-        }
-        pixel_data
-    };
-
-    if let DicomPixelDataLocation::Native {
-        value_offset,
-        value_len,
-    } = pixel_data
-    {
-        let value_end = value_offset
-            .checked_add(u64::from(value_len))
-            .ok_or_else(|| WsiError::invalid_slide(path, "DICOM Pixel Data range overflow"))?;
-        let file_len = file
-            .seek(SeekFrom::End(0))
-            .map_err(|source| WsiError::io_with_path(path, source))?;
-        if value_end > file_len {
-            return Err(WsiError::invalid_slide(
-                path,
-                "DICOM Pixel Data extends beyond the source file",
-            ));
-        }
-    }
-    Ok(pixel_data)
+    let uid = preflight_file_meta(file, path)?;
+    scan_metadata(
+        file,
+        path,
+        &uid,
+        Scan::Open {
+            budget,
+            stop_tag: Tag(0, 0),
+        },
+        &mut SelectedMetadata::default(),
+    )
 }
 
-fn fixed_width_vr_bytes(vr: VR) -> Option<u32> {
-    match vr {
-        VR::SS | VR::US | VR::OW => Some(2),
-        VR::AT | VR::FL | VR::SL | VR::UL | VR::OF | VR::OL => Some(4),
-        VR::FD | VR::SV | VR::UV | VR::OD | VR::OV => Some(8),
-        _ => None,
+pub(super) fn locate_pixel_data(
+    file: &File,
+    path: &Path,
+    transfer_syntax: &str,
+    control: Option<&crate::ReadControl>,
+) -> Result<DicomPixelDataLocation, WsiError> {
+    scan_metadata(
+        file,
+        path,
+        transfer_syntax,
+        Scan::Locate(control),
+        &mut SelectedMetadata::default(),
+    )
+}
+
+enum Scan<'a> {
+    Open {
+        budget: &'a OpenBudget,
+        stop_tag: Tag,
+    },
+    Reread {
+        budget: &'a OpenBudget,
+        stop_tag: Tag,
+    },
+    Locate(Option<&'a crate::ReadControl>),
+}
+
+fn scan_metadata(
+    file: &File,
+    path: &Path,
+    uid: &str,
+    scan: Scan<'_>,
+    fields: &mut SelectedMetadata,
+) -> Result<DicomPixelDataLocation, WsiError> {
+    let encoding = Encoding::from_transfer_syntax(uid).ok_or_else(|| {
+        WsiError::invalid_slide(path, format!("unsupported transfer syntax {uid}"))
+    })?;
+    let mut reader = Reader::new(BufReader::new(file), encoding, MAX_METADATA_SEQUENCE_DEPTH)
+        .map_err(|error| parse_error(path, error))?;
+    let mut tokens = 0;
+    let mut collecting = !matches!(scan, Scan::Locate(_));
+    loop {
+        if let Scan::Locate(control) = scan {
+            check_cancelled_opt(control)?;
+        }
+        let at_root = reader.at_root();
+        let Some(event) = reader.advance().map_err(|error| parse_error(path, error))? else {
+            return Ok(DicomPixelDataLocation::Missing);
+        };
+        // WHY: the limit counts value payloads separately from their headers.
+        tokens += match event {
+            Event::Element { .. } | Event::Fragment { .. } => 2,
+            _ => 1,
+        };
+        if tokens > MAX_METADATA_TOKENS {
+            return Err(WsiError::invalid_slide(
+                path,
+                format!("DICOM metadata exceeds the {MAX_METADATA_TOKENS}-token limit"),
+            ));
+        }
+        if at_root && collecting {
+            if let Event::Element { tag, .. } | Event::SequenceStart { tag, .. } = event {
+                match scan {
+                    Scan::Reread { stop_tag, .. } if tag >= stop_tag => {
+                        return Ok(DicomPixelDataLocation::Missing)
+                    }
+                    Scan::Open { stop_tag, .. } if tag >= stop_tag => collecting = false,
+                    _ => {}
+                }
+            }
+        }
+        if let Event::Element {
+            tag,
+            vr,
+            len,
+            value_offset,
+        } = event
+        {
+            if len % 2 != 0 {
+                return Err(WsiError::invalid_slide(path, format!(
+                    "DICOM metadata element {tag} declares an odd {len}-byte value length; encoded value lengths must be even"
+                )));
+            }
+            if let Some(width) = vr.fixed_width() {
+                if len % width != 0 {
+                    return Err(WsiError::invalid_slide(path, format!(
+                        "DICOM metadata element {tag} with fixed-width VR {vr} declares a {len}-byte value length; the length must be a multiple of {width}"
+                    )));
+                }
+            }
+            if at_root && tag == tags::PIXEL_DATA {
+                if u64::from(len) > reader.remaining() {
+                    return Err(WsiError::invalid_slide(
+                        path,
+                        "DICOM Pixel Data extends beyond the source file",
+                    ));
+                }
+                return Ok(DicomPixelDataLocation::Native {
+                    value_offset: value_offset.0,
+                    value_len: len,
+                });
+            }
+        }
+        if let Event::PixelSequenceStart { value_offset, .. } = event {
+            if at_root {
+                return Ok(DicomPixelDataLocation::Encapsulated {
+                    value_offset: value_offset.0,
+                });
+            }
+        }
+        if let Scan::Open { budget, .. } | Scan::Reread { budget, .. } = scan {
+            // WHY: Items can have no value bytes, and sparse groups may only be
+            // materialized on a later read against this same admission budget.
+            match event {
+                Event::Element { len, .. } | Event::Fragment { len, .. } => {
+                    budget.retain_metadata(u64::from(len))?;
+                }
+                Event::ItemStart { .. } => {
+                    budget.retain_metadata_storage(size_of::<DicomDataset>() as u64)?;
+                }
+                Event::SequenceStart { .. } => {
+                    budget.retain_metadata_storage(size_of::<Value>() as u64)?;
+                }
+                _ => {}
+            }
+            if collecting {
+                fields.accept(&mut reader, event, budget, path)?;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SelectedMetadata {
+    object: DicomDataset,
+    charset: CharacterSet,
+    sequences: Vec<Sequence>,
+    skipped: usize,
+}
+
+struct Sequence {
+    tag: Tag,
+    parent: DicomDataset,
+    charset: CharacterSet,
+    items: Vec<DicomDataset>,
+}
+
+impl SelectedMetadata {
+    fn accept(
+        &mut self,
+        reader: &mut Reader<BufReader<&File>>,
+        event: Event,
+        budget: &OpenBudget,
+        path: &Path,
+    ) -> Result<(), WsiError> {
+        let invalid = |error| parse_error(path, error);
+        if self.skipped != 0 {
+            match event {
+                Event::SequenceStart { .. } | Event::PixelSequenceStart { .. } => self.skipped += 1,
+                Event::SequenceEnd => self.skipped -= 1,
+                _ => {}
+            }
+            return Ok(());
+        }
+        match event {
+            Event::SequenceStart { tag, .. } if selected(tag) => {
+                self.sequences.push(Sequence {
+                    tag,
+                    parent: std::mem::take(&mut self.object),
+                    charset: self.charset,
+                    items: Vec::new(),
+                });
+            }
+            Event::SequenceStart { .. } | Event::PixelSequenceStart { .. } => self.skipped = 1,
+            Event::ItemEnd => {
+                let sequence = self.sequences.last_mut().expect("Item in Sequence");
+                sequence.items.try_reserve(1).map_err(|_| {
+                    WsiError::invalid_slide(path, "cannot allocate DICOM sequence item")
+                })?;
+                sequence.items.push(std::mem::take(&mut self.object));
+                self.charset = sequence.charset;
+            }
+            Event::SequenceEnd => {
+                let sequence = self.sequences.pop().expect("opened Sequence");
+                self.object = sequence.parent;
+                self.object.put(Element::new(
+                    sequence.tag,
+                    Vr::SQ,
+                    DataSequence::from(sequence.items),
+                ));
+            }
+            Event::Element { tag, vr, len, .. } if selected(tag) => {
+                if u64::from(len) > reader.remaining() {
+                    return Err(WsiError::invalid_slide(
+                        path,
+                        format!("truncated DICOM value {tag}"),
+                    ));
+                }
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(len as usize).map_err(|_| {
+                    WsiError::invalid_slide(path, format!("cannot allocate DICOM value {tag}"))
+                })?;
+                bytes.resize(len as usize, 0);
+                reader.read_value(&mut bytes).map_err(invalid)?;
+                if tag == tags::SPECIFIC_CHARACTER_SET {
+                    self.charset = CharacterSet::from_bytes(&bytes).map_err(invalid)?;
+                } else if vr.uses_specific_character_set() {
+                    let text = self.charset.decode(&bytes).map_err(invalid)?;
+                    if text.len() > bytes.len() {
+                        budget.check_metadata_value(text.len() as u64)?;
+                        budget.retain_metadata_storage((text.len() - bytes.len()) as u64)?;
+                    }
+                    bytes = text.into_bytes();
+                }
+                let value =
+                    PrimitiveValue::from_bytes(vr, bytes, reader.encoding()).map_err(invalid)?;
+                self.object.put(Element::new(tag, vr, value));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn selected(tag: Tag) -> bool {
+    use tags::*;
+    matches!(
+        tag,
+        BARCODE_VALUE
+            | BITS_ALLOCATED
+            | BITS_STORED
+            | COLUMNS
+            | COLUMN_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX
+            | CONTAINER_IDENTIFIER
+            | DIMENSION_ORGANIZATION_TYPE
+            | FRAME_OF_REFERENCE_UID
+            | HIGH_BIT
+            | ICC_PROFILE
+            | IMAGE_TYPE
+            | NUMBER_OF_FRAMES
+            | OBJECTIVE_LENS_POWER
+            | OPTICAL_PATH_IDENTIFIER
+            | OPTICAL_PATH_SEQUENCE
+            | PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE
+            | PHOTOMETRIC_INTERPRETATION
+            | PIXEL_MEASURES_SEQUENCE
+            | PIXEL_REPRESENTATION
+            | PIXEL_SPACING
+            | PLANAR_CONFIGURATION
+            | PLANE_POSITION_SLIDE_SEQUENCE
+            | ROWS
+            | ROW_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX
+            | SAMPLES_PER_PIXEL
+            | SERIES_INSTANCE_UID
+            | SHARED_FUNCTIONAL_GROUPS_SEQUENCE
+            | SOP_INSTANCE_UID
+            | SPECIFIC_CHARACTER_SET
+            | SPECIMEN_IDENTIFIER
+            | STUDY_INSTANCE_UID
+            | TOTAL_PIXEL_MATRIX_COLUMNS
+            | TOTAL_PIXEL_MATRIX_FOCAL_PLANES
+            | TOTAL_PIXEL_MATRIX_ROWS
+    )
+}
+
+fn parse_error(path: &Path, error: Error) -> WsiError {
+    match error {
+        Error::Io(source) => WsiError::io_with_path(path, source),
+        other => WsiError::invalid_slide(path, other.to_string()),
     }
 }
 
@@ -276,171 +377,5 @@ pub(super) fn preflight_file_meta(
     reader: &mut (impl Read + Seek),
     path: &Path,
 ) -> Result<String, WsiError> {
-    reader
-        .seek(SeekFrom::Start(0))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
-    let mut magic = [0u8; 4];
-    read_exact(reader, path, &mut magic, "DICOM magic code")?;
-    if &magic != b"DICM" {
-        reader
-            .seek(SeekFrom::Start(128))
-            .map_err(|source| WsiError::io_with_path(path, source))?;
-        read_exact(reader, path, &mut magic, "DICOM magic code")?;
-    }
-    if &magic != b"DICM" {
-        return Err(WsiError::invalid_slide(
-            path,
-            "missing DICOM file magic code",
-        ));
-    }
-
-    let group_length_header = read_explicit_header(reader, path)?;
-    if group_length_header.tag != tags::FILE_META_INFORMATION_GROUP_LENGTH
-        || group_length_header.vr != VR::UL
-        || group_length_header.value_len != 4
-    {
-        return Err(WsiError::invalid_slide(
-            path,
-            "invalid File Meta Information Group Length element",
-        ));
-    }
-    let mut length_bytes = [0u8; 4];
-    read_exact(reader, path, &mut length_bytes, "file meta group length")?;
-    let group_length = u32::from_le_bytes(length_bytes);
-    if group_length > MAX_FILE_META_BYTES {
-        return Err(WsiError::invalid_slide(
-            path,
-            format!(
-                "DICOM file meta group is {group_length} bytes, exceeding the {MAX_FILE_META_BYTES}-byte limit"
-            ),
-        ));
-    }
-
-    let mut remaining = u64::from(group_length);
-    let mut element_count = 0usize;
-    let mut transfer_syntax_uid = None;
-    while remaining > 0 {
-        element_count = element_count.saturating_add(1);
-        if element_count > MAX_FILE_META_ELEMENTS {
-            return Err(WsiError::invalid_slide(
-                path,
-                format!("DICOM file meta group exceeds the {MAX_FILE_META_ELEMENTS}-element limit"),
-            ));
-        }
-        let header = read_explicit_header(reader, path)?;
-        let encoded_len = header
-            .header_len
-            .checked_add(u64::from(header.value_len))
-            .ok_or_else(|| {
-                WsiError::invalid_slide(path, "DICOM file meta element length overflow")
-            })?;
-        if header.tag.group() != 0x0002 || encoded_len > remaining {
-            return Err(WsiError::invalid_slide(
-                path,
-                format!(
-                    "DICOM file meta element {} exceeds the declared group boundary",
-                    header.tag
-                ),
-            ));
-        }
-        if header.tag == tags::TRANSFER_SYNTAX_UID {
-            if header.value_len == 0 || header.value_len > MAX_TRANSFER_SYNTAX_UID_BYTES {
-                return Err(WsiError::invalid_slide(
-                    path,
-                    "DICOM transfer syntax UID has an invalid declared length",
-                ));
-            }
-            let mut value = vec![0u8; header.value_len as usize];
-            read_exact(reader, path, &mut value, "DICOM transfer syntax UID")?;
-            let value = String::from_utf8(value).map_err(|_| {
-                WsiError::invalid_slide(path, "DICOM transfer syntax UID is not UTF-8")
-            })?;
-            transfer_syntax_uid = Some(
-                value
-                    .trim_end_matches(|character: char| {
-                        character.is_whitespace() || character == '\0'
-                    })
-                    .to_string(),
-            );
-        } else {
-            reader
-                .seek(SeekFrom::Current(i64::from(header.value_len)))
-                .map_err(|source| WsiError::io_with_path(path, source))?;
-        }
-        remaining -= encoded_len;
-    }
-
-    let dataset_offset = reader
-        .stream_position()
-        .map_err(|source| WsiError::io_with_path(path, source))?;
-    let file_len = reader
-        .seek(SeekFrom::End(0))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
-    if dataset_offset > file_len {
-        return Err(WsiError::invalid_slide(
-            path,
-            "DICOM file meta group extends beyond the source file",
-        ));
-    }
-    reader
-        .seek(SeekFrom::Start(dataset_offset))
-        .map_err(|source| WsiError::io_with_path(path, source))?;
-
-    transfer_syntax_uid
-        .filter(|uid| !uid.is_empty())
-        .ok_or_else(|| {
-            WsiError::invalid_slide(path, "DICOM file meta group has no transfer syntax UID")
-        })
-}
-
-struct ExplicitHeader {
-    tag: Tag,
-    vr: VR,
-    value_len: u32,
-    header_len: u64,
-}
-
-fn read_explicit_header(
-    reader: &mut (impl Read + Seek),
-    path: &Path,
-) -> Result<ExplicitHeader, WsiError> {
-    let mut base = [0u8; 8];
-    read_exact(reader, path, &mut base, "DICOM file meta element header")?;
-    let tag = Tag(
-        u16::from_le_bytes([base[0], base[1]]),
-        u16::from_le_bytes([base[2], base[3]]),
-    );
-    let vr = VR::from_binary([base[4], base[5]]).ok_or_else(|| {
-        WsiError::invalid_slide(path, format!("invalid VR in DICOM file meta element {tag}"))
-    })?;
-    let (value_len, header_len) = if explicit_vr_uses_u32_length([base[4], base[5]]) {
-        if base[6..8] != [0, 0] {
-            return Err(WsiError::invalid_slide(
-                path,
-                format!("invalid reserved bytes in DICOM file meta element {tag}"),
-            ));
-        }
-        let mut length = [0u8; 4];
-        read_exact(reader, path, &mut length, "DICOM file meta element length")?;
-        (u32::from_le_bytes(length), 12)
-    } else {
-        (u32::from(u16::from_le_bytes([base[6], base[7]])), 8)
-    };
-    Ok(ExplicitHeader {
-        tag,
-        vr,
-        value_len,
-        header_len,
-    })
-}
-
-fn read_exact(
-    reader: &mut impl Read,
-    path: &Path,
-    bytes: &mut [u8],
-    context: &str,
-) -> Result<(), WsiError> {
-    reader
-        .read_exact(bytes)
-        .map_err(|source| WsiError::invalid_slide(path, format!("cannot read {context}: {source}")))
+    read_transfer_syntax(reader, Preamble::Auto).map_err(|error| parse_error(path, error))
 }

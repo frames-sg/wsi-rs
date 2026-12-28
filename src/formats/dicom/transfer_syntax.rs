@@ -2,19 +2,18 @@
 
 use std::path::Path;
 
-use dicom_dictionary_std::uids;
+use wsi_dicom_core::uids;
 
 use super::decode::jp2k_photometric_is_ycbcr;
 use crate::core::types::{Compression, TileCodecKind};
 use crate::error::WsiError;
 
-// Retired but still decodable Huffman-coded progressive JPEG syntaxes.
-pub(super) const JPEG_SPECTRAL_SELECTION_TRANSFER_SYNTAX: &str = "1.2.840.10008.1.2.4.53";
-pub(super) const JPEG_FULL_PROGRESSION_TRANSFER_SYNTAX: &str = "1.2.840.10008.1.2.4.55";
-pub(super) const EXPLICIT_VR_BIG_ENDIAN_TRANSFER_SYNTAX: &str = "1.2.840.10008.1.2.2";
-pub(super) const HTJ2K_TRANSFER_SYNTAX: &str = "1.2.840.10008.1.2.4.203";
-pub(super) const HTJ2K_LOSSLESS_TRANSFER_SYNTAX: &str = "1.2.840.10008.1.2.4.201";
-pub(super) const HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX: &str = "1.2.840.10008.1.2.4.202";
+pub(super) use uids::EXPLICIT_VR_BIG_ENDIAN as EXPLICIT_VR_BIG_ENDIAN_TRANSFER_SYNTAX;
+pub(super) use uids::HTJ2K as HTJ2K_TRANSFER_SYNTAX;
+pub(super) use uids::HTJ2K_LOSSLESS as HTJ2K_LOSSLESS_TRANSFER_SYNTAX;
+pub(super) use uids::HTJ2K_LOSSLESS_RPCL as HTJ2K_LOSSLESS_RPCL_TRANSFER_SYNTAX;
+pub(super) use uids::JPEG_FULL_PROGRESSION_NON_HIERARCHICAL1012 as JPEG_FULL_PROGRESSION_TRANSFER_SYNTAX;
+pub(super) use uids::JPEG_SPECTRAL_SELECTION_NON_HIERARCHICAL68 as JPEG_SPECTRAL_SELECTION_TRANSFER_SYNTAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DicomTransferSyntax {

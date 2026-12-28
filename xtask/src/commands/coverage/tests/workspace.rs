@@ -148,6 +148,7 @@ fn workspace_gate_fails_when_a_required_component_is_absent() {
 
     let error = validate_workspace_coverage(&coverage, 80.0, 70.0).unwrap_err();
     assert!(error.contains("decode has no instrumented production lines"));
+    assert!(error.contains("DICOM core has no instrumented production lines"));
     assert!(error.contains("OpenSlide shim has no instrumented production functions"));
     assert!(error.contains("performance runner has no instrumented production lines"));
 }

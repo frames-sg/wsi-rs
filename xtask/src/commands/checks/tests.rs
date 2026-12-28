@@ -88,6 +88,8 @@ fn corpus_coverage_report_keeps_every_workspace_package() {
             "-p",
             "wsi-rs",
             "-p",
+            "wsi-dicom-core",
+            "-p",
             "wsi-rs-openslide-shim",
             "-p",
             "xtask",

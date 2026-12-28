@@ -27,8 +27,9 @@ pub(super) fn explicit_le_file_meta() -> Vec<u8> {
     explicit_file_meta(&[([0x02, 0x00, 0x10, 0x00], *b"UI", b"1.2.840.10008.1.2.1\0")])
 }
 
-#[derive(Clone, Copy)]
-enum SeekFailure {
+#[derive(Clone, Copy, Debug)]
+enum IoFailure {
+    Read,
     First,
     Preamble,
     SkipValue,
@@ -37,27 +38,30 @@ enum SeekFailure {
     DatasetRewind,
 }
 
-struct SelectiveSeekFailure {
+struct SelectiveIoFailure {
     inner: std::io::Cursor<Vec<u8>>,
-    failure: SeekFailure,
+    failure: IoFailure,
     start_calls: usize,
 }
 
-impl std::io::Read for SelectiveSeekFailure {
+impl std::io::Read for SelectiveIoFailure {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if matches!(self.failure, IoFailure::Read) {
+            return Err(std::io::Error::other("injected read failure"));
+        }
         self.inner.read(buffer)
     }
 }
 
-impl std::io::Seek for SelectiveSeekFailure {
+impl std::io::Seek for SelectiveIoFailure {
     fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
         let should_fail = match (self.failure, position) {
-            (SeekFailure::First, std::io::SeekFrom::Start(0)) => self.start_calls == 0,
-            (SeekFailure::Preamble, std::io::SeekFrom::Start(128)) => true,
-            (SeekFailure::SkipValue, std::io::SeekFrom::Current(value)) => value != 0,
-            (SeekFailure::StreamPosition, std::io::SeekFrom::Current(0)) => true,
-            (SeekFailure::End, std::io::SeekFrom::End(0)) => true,
-            (SeekFailure::DatasetRewind, std::io::SeekFrom::Start(_)) => self.start_calls == 1,
+            (IoFailure::First, std::io::SeekFrom::Start(0)) => self.start_calls == 0,
+            (IoFailure::Preamble, std::io::SeekFrom::Start(128)) => true,
+            (IoFailure::SkipValue, std::io::SeekFrom::Current(value)) => value != 0,
+            (IoFailure::StreamPosition, std::io::SeekFrom::Current(0)) => true,
+            (IoFailure::End, std::io::SeekFrom::End(0)) => true,
+            (IoFailure::DatasetRewind, std::io::SeekFrom::Start(_)) => self.start_calls == 1,
             _ => false,
         };
         if matches!(position, std::io::SeekFrom::Start(_)) {
@@ -71,8 +75,8 @@ impl std::io::Seek for SelectiveSeekFailure {
     }
 }
 
-fn reader_with_seek_failure(bytes: Vec<u8>, failure: SeekFailure) -> SelectiveSeekFailure {
-    SelectiveSeekFailure {
+fn reader_with_io_failure(bytes: Vec<u8>, failure: IoFailure) -> SelectiveIoFailure {
+    SelectiveIoFailure {
         inner: std::io::Cursor::new(bytes),
         failure,
         start_calls: 0,
@@ -404,23 +408,63 @@ fn file_meta_preflight_rejects_invalid_transfer_syntax_fields() {
 }
 
 #[test]
+fn file_meta_preflight_does_not_read_past_declared_group_boundary() {
+    const GROUP_VALUE_START: usize = 16;
+    let path = Path::new("truncated-file-meta-header.dcm");
+    let mut short = explicit_le_file_meta();
+    short[12..16].copy_from_slice(&7u32.to_le_bytes());
+
+    let mut long = explicit_le_file_meta();
+    long[12..16].copy_from_slice(&8u32.to_le_bytes());
+    long[GROUP_VALUE_START + 4..GROUP_VALUE_START + 6].copy_from_slice(b"OB");
+    long[GROUP_VALUE_START + 6..GROUP_VALUE_START + 8].fill(0);
+
+    for (name, bytes, group_length) in [("short", short, 7), ("long", long, 8)] {
+        let mut reader = std::io::Cursor::new(bytes);
+        let error = preflight_file_meta(&mut reader, path)
+            .expect_err("the declared group length must contain the complete element header");
+        assert!(
+            error.to_string().contains("group boundary"),
+            "unexpected {name}-header error: {error}"
+        );
+        assert!(
+            reader.position() <= GROUP_VALUE_START as u64 + group_length,
+            "the {name} header read past the declared File Meta group boundary"
+        );
+    }
+}
+
+#[test]
+fn file_meta_preflight_preserves_read_failure_context() {
+    let path = Path::new("read-failure.dcm");
+    let mut reader = reader_with_io_failure(explicit_le_file_meta(), IoFailure::Read);
+    let error = preflight_file_meta(&mut reader, path).unwrap_err();
+    assert!(matches!(error, WsiError::IoWithPath { .. }));
+    assert!(error.to_string().contains("read-failure.dcm"));
+    assert!(error.to_string().contains("injected read failure"));
+}
+
+#[test]
 fn file_meta_preflight_preserves_seek_failure_context_at_each_stage() {
     let path = Path::new("seek-failure.dcm");
     let empty_group = explicit_file_meta(&[]);
-    let non_transfer_element = explicit_file_meta(&[([0x02, 0x00, 0x12, 0x00], *b"UI", b"x\0")]);
+    let non_transfer_element = explicit_file_meta(&[([0x02, 0x00, 0x99, 0x00], *b"UI", b"x\0")]);
     let cases = [
-        (vec![0; 132], SeekFailure::First),
-        (vec![0; 132], SeekFailure::Preamble),
-        (non_transfer_element, SeekFailure::SkipValue),
-        (empty_group.clone(), SeekFailure::StreamPosition),
-        (empty_group.clone(), SeekFailure::End),
-        (empty_group, SeekFailure::DatasetRewind),
+        (vec![0; 132], IoFailure::First),
+        (vec![0; 132], IoFailure::Preamble),
+        (non_transfer_element, IoFailure::SkipValue),
+        (empty_group.clone(), IoFailure::StreamPosition),
+        (empty_group.clone(), IoFailure::End),
+        (empty_group, IoFailure::DatasetRewind),
     ];
 
     for (bytes, failure) in cases {
-        let mut reader = reader_with_seek_failure(bytes, failure);
+        let mut reader = reader_with_io_failure(bytes, failure);
         let error = preflight_file_meta(&mut reader, path).unwrap_err();
-        assert!(matches!(error, WsiError::IoWithPath { .. }));
+        assert!(
+            matches!(error, WsiError::IoWithPath { .. }),
+            "{failure:?}: {error}"
+        );
         assert!(error.to_string().contains("seek-failure.dcm"));
         assert!(error.to_string().contains("injected seek failure"));
     }

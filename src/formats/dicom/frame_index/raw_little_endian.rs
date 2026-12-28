@@ -2,6 +2,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use wsi_dicom_core::{ExplicitHeader, HeaderError};
+
 use crate::core::positioned_file;
 use crate::core::read_control::check_cancelled_opt;
 use crate::error::WsiError;
@@ -14,9 +16,9 @@ use super::offset_tables::{
     read_extended_offset_tables_with_reader,
 };
 use super::{
-    explicit_vr_uses_u32_length, item_tag_and_length, DICOM_ITEM_TAG_LE,
-    DICOM_SEQUENCE_DELIMITER_TAG_LE, EXPLICIT_VR_LONG_HEADER_LEN,
-    EXTENDED_OFFSET_TABLE_LENGTHS_TAG_LE, EXTENDED_OFFSET_TABLE_TAG_LE, PIXEL_DATA_TAG_LE,
+    item_tag_and_length, DICOM_ITEM_TAG_LE, DICOM_SEQUENCE_DELIMITER_TAG_LE,
+    EXPLICIT_VR_LONG_HEADER_LEN, EXTENDED_OFFSET_TABLE_LENGTHS_TAG_LE,
+    EXTENDED_OFFSET_TABLE_TAG_LE, PIXEL_DATA_TAG_LE,
 };
 use crate::formats::dicom::preflight::preflight_file_meta;
 
@@ -385,44 +387,26 @@ fn read_explicit_le_element_header(
         .ok_or_else(|| WsiError::invalid_slide(path, "DICOM element header offset overflow"))?;
     let mut prefix = [0u8; 8];
     reader.read_exact_at(offset, &mut prefix)?;
-    let tag: [u8; 4] = prefix[0..4]
-        .try_into()
-        .expect("DICOM tag header is four bytes");
-    let vr: [u8; 2] = prefix[4..6]
-        .try_into()
-        .expect("DICOM VR header is two bytes");
-    if !vr.iter().all(u8::is_ascii_uppercase) {
-        return Err(WsiError::invalid_slide(
-            path,
-            format!("invalid explicit-VR DICOM header at byte {offset}"),
-        ));
-    }
-    let (length, value_offset) = if explicit_vr_uses_u32_length(vr) {
-        if prefix[6..8] != [0, 0] {
-            return Err(WsiError::invalid_slide(
-                path,
-                format!("invalid reserved bytes in DICOM header at byte {offset}"),
-            ));
-        }
+    let header = ExplicitHeader::from_le_bytes(prefix).map_err(|error| {
+        let reason = match error {
+            HeaderError::ReservedBytes(_) => "invalid reserved bytes in DICOM header",
+            _ => "invalid explicit-VR DICOM header",
+        };
+        WsiError::invalid_slide(path, format!("{reason} at byte {offset}"))
+    })?;
+    let (length, value_offset) = if let Some(length) = header.short_len() {
+        (u32::from(length), header_end)
+    } else {
         let value_offset = offset
             .checked_add(EXPLICIT_VR_LONG_HEADER_LEN as u64)
             .ok_or_else(|| WsiError::invalid_slide(path, "DICOM value offset overflow"))?;
         let mut length = [0u8; 4];
         reader.read_exact_at(header_end, &mut length)?;
         (u32::from_le_bytes(length), value_offset)
-    } else {
-        (
-            u32::from(u16::from_le_bytes(
-                prefix[6..8]
-                    .try_into()
-                    .expect("DICOM short length is two bytes"),
-            )),
-            header_end,
-        )
     };
     Ok(ExplicitLeElementHeader {
-        tag,
-        vr,
+        tag: header.tag().to_le_bytes(),
+        vr: header.vr().to_bytes(),
         length,
         value_offset,
     })
@@ -551,9 +535,20 @@ pub(in super::super) fn scan_raw_encapsulated_pixel_sequence_with_reader_control
     control: Option<&crate::ReadControl>,
 ) -> Result<(Vec<DicomFragmentRef>, Vec<u32>), WsiError> {
     check_cancelled_opt(control)?;
-    let mut cursor = pixel_data_offset
+    let cursor = pixel_data_offset
         .checked_add(EXPLICIT_VR_LONG_HEADER_LEN as u64)
         .ok_or_else(|| WsiError::invalid_slide(path, "DICOM raw Pixel Data offset overflow"))?;
+    scan_pixel_items(reader, path, cursor, file_len, number_of_frames, control)
+}
+
+pub(super) fn scan_pixel_items(
+    reader: &mut (impl Read + Seek),
+    path: &Path,
+    mut cursor: u64,
+    file_len: u64,
+    number_of_frames: Option<u32>,
+    control: Option<&crate::ReadControl>,
+) -> Result<(Vec<DicomFragmentRef>, Vec<u32>), WsiError> {
     let mut offset_table = None;
     let mut fragments = Vec::new();
 

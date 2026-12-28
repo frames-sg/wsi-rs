@@ -1,10 +1,12 @@
 use super::transfer_syntax::{DicomJpegProcess, DicomTransferSyntax};
 use super::*;
 use crate::core::registry::OpenBudget;
+use wsi_dicom_core::{Dataset as DicomDataset, Element, Tag};
 
 pub(super) struct ParsedDicomMetadata {
+    limits: crate::SlideLimits,
     pub(super) path: PathBuf,
-    pub(super) obj: DefaultDicomObject,
+    pub(super) obj: DicomDataset,
     pub(super) pixel_data: DicomPixelDataLocation,
     pub(super) source_identity: FileIdentity,
     pub(super) study_instance_uid: Option<String>,
@@ -107,8 +109,12 @@ impl ParsedDicomMetadata {
 
     /// Extends `obj` through the functional groups. Every other field precedes them.
     pub(super) fn read_functional_groups(&mut self) -> Result<(), WsiError> {
-        self.obj =
-            reread_metadata_object_until(&self.path, tags::PIXEL_DATA, &self.source_identity)?;
+        self.obj = reread_metadata_object_until(
+            &self.path,
+            tags::PIXEL_DATA,
+            &self.source_identity,
+            self.limits,
+        )?;
         self.pixel_spacing = optional_pixel_spacing_mpp(&self.obj)?;
         Ok(())
     }
@@ -131,31 +137,31 @@ pub(super) fn parse_metadata_object_with_budget(
 pub(super) fn reread_pixel_spacing(
     path: &Path,
     source_identity: &FileIdentity,
+    limits: crate::SlideLimits,
 ) -> Result<Option<(f64, f64)>, WsiError> {
     let obj = reread_metadata_object_until(
         path,
         tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
         source_identity,
+        limits,
     )?;
     optional_pixel_spacing_mpp(&obj)
 }
 
 pub(super) fn optional_pixel_spacing_mpp(
-    obj: &DefaultDicomObject,
+    obj: &DicomDataset,
 ) -> Result<Option<(f64, f64)>, WsiError> {
     if let Some(spacing) = optional_pair_f64_at(
         obj,
-        (
+        &[
             tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
-            0,
             tags::PIXEL_MEASURES_SEQUENCE,
-            0,
             tags::PIXEL_SPACING,
-        ),
+        ],
     )? {
         return Ok(Some(spacing));
     }
-    optional_pair_f64_at(obj, tags::PIXEL_SPACING)
+    optional_pair_f64_at(obj, &[tags::PIXEL_SPACING])
 }
 
 /// Leaves `pixel_spacing` unset because the shared functional groups take precedence for it.
@@ -178,11 +184,11 @@ pub(super) fn parse_metadata_before_functional_groups(
         tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
         budget,
     )?;
-    let obj = opened.object;
-
-    if !is_vl_wsi(obj.meta().media_storage_sop_class_uid()) {
+    if !is_vl_wsi(&opened.media_storage_sop_class_uid) {
         return Err(WsiError::UnsupportedFormat(path.display().to_string()));
     }
+    let transfer_syntax_uid = opened.transfer_syntax_uid;
+    let obj = opened.object;
 
     let series_instance_uid =
         required_string(&obj, tags::SERIES_INSTANCE_UID, "SeriesInstanceUID")?;
@@ -230,13 +236,12 @@ pub(super) fn parse_metadata_before_functional_groups(
         .map_err(|_| WsiError::DisplayConversion("PlanarConfiguration out of range".into()))?;
     let objective_lens_power = optional_f64_at(
         &obj,
-        (tags::OPTICAL_PATH_SEQUENCE, 0, tags::OBJECTIVE_LENS_POWER),
+        &[tags::OPTICAL_PATH_SEQUENCE, tags::OBJECTIVE_LENS_POWER],
     )?;
     let source_icc_profiles = optical_path_icc_profiles(&obj, &sop_instance_uid)?;
 
-    let transfer_syntax_uid = String::from(obj.meta().transfer_syntax());
-
     Ok(ParsedDicomMetadata {
+        limits: budget.limits(),
         path: path.to_path_buf(),
         obj,
         pixel_data: opened.pixel_data,
@@ -267,8 +272,8 @@ pub(super) fn parse_metadata_before_functional_groups(
 }
 
 fn required_nonzero_u32(
-    obj: &DefaultDicomObject,
-    tag: dicom_core::Tag,
+    obj: &DicomDataset,
+    tag: Tag,
     name: &str,
     path: &Path,
 ) -> Result<u32, WsiError> {
@@ -283,8 +288,8 @@ fn required_nonzero_u32(
 }
 
 fn optional_nonzero_u32(
-    obj: &DefaultDicomObject,
-    tag: dicom_core::Tag,
+    obj: &DicomDataset,
+    tag: Tag,
     name: &str,
     path: &Path,
 ) -> Result<Option<u32>, WsiError> {
@@ -299,13 +304,13 @@ fn optional_nonzero_u32(
 }
 
 pub(super) fn optical_path_icc_profiles(
-    obj: &DefaultDicomObject,
+    obj: &DicomDataset,
     sop_instance_uid: &str,
 ) -> Result<Vec<SourceIccProfile>, WsiError> {
     let Some(sequence) = obj.get(tags::OPTICAL_PATH_SEQUENCE) else {
         return Ok(Vec::new());
     };
-    let items = sequence.value().items().ok_or_else(|| {
+    let items = sequence.items().ok_or_else(|| {
         WsiError::DisplayConversion("OpticalPathSequence is not a sequence".into())
     })?;
 
@@ -315,7 +320,7 @@ pub(super) fn optical_path_icc_profiles(
             continue;
         };
         let bytes = icc_element
-            .to_bytes()
+            .as_bytes()
             .map_err(|err| {
                 WsiError::DisplayConversion(format!(
                     "invalid DICOM OpticalPathSequence ICCProfile: {err}"
@@ -325,14 +330,11 @@ pub(super) fn optical_path_icc_profiles(
         let optical_path_identifier = item
             .get(tags::OPTICAL_PATH_IDENTIFIER)
             .map(|element| {
-                element
-                    .to_str()
-                    .map(|value| value.trim_end_matches('\0').to_string())
-                    .map_err(|err| {
-                        WsiError::DisplayConversion(format!(
-                            "invalid DICOM OpticalPathIdentifier: {err}"
-                        ))
-                    })
+                element.as_str().map(str::to_string).map_err(|err| {
+                    WsiError::DisplayConversion(format!(
+                        "invalid DICOM OpticalPathIdentifier: {err}"
+                    ))
+                })
             })
             .transpose()?;
 
@@ -584,14 +586,14 @@ fn validate_sample_bit_depth(
 }
 
 pub(super) fn parse_sparse_tile_map_with_budget(
-    obj: &DefaultDicomObject,
+    obj: &DicomDataset,
     tile_width: u32,
     tile_height: u32,
     budget: &OpenBudget,
 ) -> Result<HashMap<(u32, u32), u32>, WsiError> {
     let items = obj
-        .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
-        .map_err(|_| {
+        .get(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+        .ok_or_else(|| {
             WsiError::DisplayConversion("missing PerFrameFunctionalGroupsSequence".into())
         })?
         .items()
@@ -611,22 +613,20 @@ pub(super) fn parse_sparse_tile_map_with_budget(
     )?;
 
     for (frame_index, item) in items.iter().enumerate() {
-        let col_position = required_u32(
+        let col_position = required_u32_at(
             item,
-            (
+            &[
                 tags::PLANE_POSITION_SLIDE_SEQUENCE,
-                0,
                 tags::COLUMN_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
-            ),
+            ],
             "ColumnPositionInTotalImagePixelMatrix",
         )?;
-        let row_position = required_u32(
+        let row_position = required_u32_at(
             item,
-            (
+            &[
                 tags::PLANE_POSITION_SLIDE_SEQUENCE,
-                0,
                 tags::ROW_POSITION_IN_TOTAL_IMAGE_PIXEL_MATRIX,
-            ),
+            ],
             "RowPositionInTotalImagePixelMatrix",
         )?;
         if col_position == 0 || row_position == 0 {
@@ -662,20 +662,20 @@ pub(super) fn canonicalize_or_fallback(path: &Path) -> PathBuf {
 }
 
 pub(super) fn required_string(
-    obj: &DefaultDicomObject,
-    tag: dicom_core::Tag,
+    obj: &DicomDataset,
+    tag: Tag,
     name: &str,
 ) -> Result<String, WsiError> {
-    obj.element(tag)
-        .map_err(|_| WsiError::DisplayConversion(format!("missing {name}")))?
+    obj.get(tag)
+        .ok_or_else(|| WsiError::DisplayConversion(format!("missing {name}")))?
         .to_str()
-        .map(|value| value.trim_end_matches('\0').to_string())
+        .map(|text| text.into_owned())
         .map_err(|err| WsiError::DisplayConversion(format!("invalid {name}: {err}")))
 }
 
 pub(super) fn required_multi_string(
-    obj: &DefaultDicomObject,
-    tag: dicom_core::Tag,
+    obj: &DicomDataset,
+    tag: Tag,
     name: &str,
 ) -> Result<Vec<String>, WsiError> {
     let raw = required_string(obj, tag, name)?;
@@ -695,39 +695,35 @@ pub(super) fn required_multi_string(
     }
 }
 
-pub(super) fn optional_string(
-    obj: &DefaultDicomObject,
-    tag: dicom_core::Tag,
-) -> Result<Option<String>, WsiError> {
+pub(super) fn optional_string(obj: &DicomDataset, tag: Tag) -> Result<Option<String>, WsiError> {
     obj.get(tag)
         .map(|elem| {
-            elem.to_str()
-                .map(|value| value.trim_end_matches('\0').to_string())
-                .map_err(|err| {
-                    WsiError::DisplayConversion(format!("invalid DICOM string tag {tag:?}: {err}"))
-                })
+            elem.as_str().map(str::to_string).map_err(|err| {
+                WsiError::DisplayConversion(format!("invalid DICOM string tag {tag:?}: {err}"))
+            })
         })
         .transpose()
 }
 
-pub(super) fn required_u32(
-    obj: &dicom_object::InMemDicomObject,
-    selector: impl Into<dicom_core::ops::AttributeSelector>,
+pub(super) fn required_u32(obj: &DicomDataset, tag: Tag, name: &str) -> Result<u32, WsiError> {
+    required_u32_at(obj, &[tag], name)
+}
+
+pub(super) fn required_u32_at(
+    obj: &DicomDataset,
+    path: &[Tag],
     name: &str,
 ) -> Result<u32, WsiError> {
-    obj.entry_at(selector)
-        .map_err(|_| WsiError::DisplayConversion(format!("missing {name}")))?
-        .to_int::<u32>()
+    value_at(obj, path)
+        .ok_or_else(|| WsiError::DisplayConversion(format!("missing {name}")))?
+        .to_u32()
         .map_err(|err| WsiError::DisplayConversion(format!("invalid {name}: {err}")))
 }
 
-pub(super) fn optional_u32(
-    obj: &DefaultDicomObject,
-    tag: dicom_core::Tag,
-) -> Result<Option<u32>, WsiError> {
+pub(super) fn optional_u32(obj: &DicomDataset, tag: Tag) -> Result<Option<u32>, WsiError> {
     obj.get(tag)
         .map(|elem| {
-            elem.to_int::<u32>().map_err(|err| {
+            elem.to_u32().map_err(|err| {
                 WsiError::DisplayConversion(format!("invalid DICOM integer tag {tag:?}: {err}"))
             })
         })
@@ -735,8 +731,8 @@ pub(super) fn optional_u32(
 }
 
 pub(super) fn verify_required_int(
-    obj: &DefaultDicomObject,
-    tag: dicom_core::Tag,
+    obj: &DicomDataset,
+    tag: Tag,
     expected: u32,
     name: &str,
     path: &Path,
@@ -753,8 +749,8 @@ pub(super) fn verify_required_int(
 }
 
 pub(super) fn verify_optional_int(
-    obj: &DefaultDicomObject,
-    tag: dicom_core::Tag,
+    obj: &DicomDataset,
+    tag: Tag,
     expected: u32,
     name: &str,
     path: &Path,
@@ -768,13 +764,10 @@ pub(super) fn verify_optional_int(
     }
 }
 
-pub(super) fn optional_f64_at(
-    obj: &DefaultDicomObject,
-    selector: impl Into<dicom_core::ops::AttributeSelector>,
-) -> Result<Option<f64>, WsiError> {
-    match obj.entry_at(selector) {
-        Ok(entry) => {
-            let value = entry.to_float64().map_err(|err| {
+pub(super) fn optional_f64_at(obj: &DicomDataset, path: &[Tag]) -> Result<Option<f64>, WsiError> {
+    match value_at(obj, path) {
+        Some(value) => {
+            let value = value.to_f64().map_err(|err| {
                 WsiError::DisplayConversion(format!("invalid DICOM float: {err}"))
             })?;
             if !value.is_finite() {
@@ -789,17 +782,17 @@ pub(super) fn optional_f64_at(
                 Ok(Some(value))
             }
         }
-        Err(_) => Ok(None),
+        None => Ok(None),
     }
 }
 
 pub(super) fn optional_pair_f64_at(
-    obj: &DefaultDicomObject,
-    selector: impl Into<dicom_core::ops::AttributeSelector>,
+    obj: &DicomDataset,
+    path: &[Tag],
 ) -> Result<Option<(f64, f64)>, WsiError> {
-    let entry = match obj.entry_at(selector) {
-        Ok(entry) => entry,
-        Err(_) => return Ok(None),
+    let entry = match value_at(obj, path) {
+        Some(entry) => entry,
+        None => return Ok(None),
     };
     let value = entry
         .to_str()
@@ -828,4 +821,13 @@ pub(super) fn optional_pair_f64_at(
     } else {
         Ok(Some(scaled))
     }
+}
+
+fn value_at<'a>(obj: &'a DicomDataset, path: &[Tag]) -> Option<&'a Element> {
+    let (tag, sequences) = path.split_last()?;
+    let mut current = obj;
+    for sequence in sequences {
+        current = current.get(sequence)?.items()?.first()?;
+    }
+    current.get(tag)
 }

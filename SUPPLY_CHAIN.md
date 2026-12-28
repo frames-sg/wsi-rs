@@ -26,27 +26,14 @@ hardware and software paths agree. Building on macOS needs the system C toolchai
 
 J2K ([frames-sg/j2k](https://github.com/frames-sg/j2k)) and JXR
 ([frames-sg/jxr](https://github.com/frames-sg/jxr)) are first-party. wsi-rs depends on their
-crates.io releases, starting at J2K 0.15.1 and JXR 0.6.0. Both codecs use the same
+crates.io releases, starting at J2K 0.15.1 and JXR 0.6.1. Both codecs use the same
 `j2k-core` types. CI builds with `--locked` from the committed lockfiles.
 
-cargo-vet exempts the locked J2K and JXR versions in `supply-chain/config.toml`; they are reviewed
-in their own repositories.
-
-## Git Dependencies
-
-The DICOM crates are the only Git dependency. They come from
-[frames-sg/dicom-rs](https://github.com/frames-sg/dicom-rs), branch `frames/core-0.9.1`: dicom-rs
-0.9 with its date and time types moved from Chrono, which is unmaintained, to Jiff. wsi-rs uses no
-DICOM date or time API, so it builds against the fork and the crates.io release alike. The
-published crate resolves the crates.io release, which still depends on Chrono. cargo-vet checks the
-fork's packages as crates.io packages, exempted at the locked commit.
-
-To identify the Git revision in a released C library, use its accompanying SBOM. SPDX records the
-revision in the package's `downloadLocation`, and CycloneDX records it in the package URL's
-`vcs_url`.
+cargo-vet exempts the locked J2K and JXR versions in `supply-chain/config.toml`. They are reviewed
+in their own repositories. The DICOM reader uses the `wsi-dicom-core` workspace member.
 
 ## Exceptions With an Expiry Date
 
 | Dependency        | Why it is allowed                                                                                                                                                                                                        | Owner              | Review by                                                      |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ | -------------------------------------------------------------- |
-| `encoding 0.2.33` | Unmaintained, pulled in by `dicom-encoding 0.9.1`. The DICOM parsers bound all text they decode, and cargo-deny still rejects any known RustSec vulnerability. dicom-rs 0.10.1 still depends on it (checked 2026-11-20). | wsi-rs maintainers | 2027-01-01 or the next dicom-rs release, whichever comes first |
+| `encoding 0.2.33` | Unmaintained. `wsi-dicom-core` uses it for DICOM character sets. The slide reader bounds encoded values before decoding, and cargo-deny still rejects known RustSec vulnerabilities. | wsi-rs maintainers | 2027-01-01 or replacement of `encoding`, whichever comes first |

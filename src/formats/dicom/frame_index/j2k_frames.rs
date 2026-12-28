@@ -1,7 +1,7 @@
 //! Index fragmented JPEG 2000 Part 1 frames when the Basic Offset Table is empty.
 use std::{fs::File, ops::Range, path::Path};
 
-use dicom_dictionary_std::uids;
+use wsi_dicom_core::uids;
 
 use super::{model::DicomFragmentRef, raw_little_endian::HeaderWindowReader};
 use crate::{ReadControl, WsiError};

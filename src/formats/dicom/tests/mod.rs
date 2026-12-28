@@ -19,14 +19,15 @@ use super::transfer_syntax::*;
 use crate::core::cache::{CacheConfig, PrivateCache};
 use crate::core::registry::OpenBudget;
 use crate::SlideLimits;
+use std::io::SeekFrom;
 use std::sync::Mutex;
 
 use crate::core::registry::Slide;
-use dicom_core::value::fragments::Fragments;
-use dicom_core::value::DataSetSequence;
-use dicom_core::value::{PixelFragmentSequence, Value};
-use dicom_core::{DataElement, PrimitiveValue, VR};
-use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+use wsi_dicom_core::{
+    tags, uids, Dataset as DicomDataset, Element as DataElement,
+    FileMetaBuilder as FileMetaTableBuilder, PixelSequence as PixelFragmentSequence,
+    PrimitiveValue, Sequence as DataSetSequence, Value, Vr as VR,
+};
 
 mod batch;
 mod cache;
@@ -66,7 +67,7 @@ fn scan_encapsulated_frames_raw_little_endian(
 
 pub(super) fn open_metadata_object_until(
     path: &Path,
-    stop_tag: dicom_core::Tag,
+    stop_tag: wsi_dicom_core::Tag,
 ) -> Result<OpenedDicomMetadata, WsiError> {
     let budget = OpenBudget::new(SlideLimits::default());
     open_metadata_object_until_with_budget(path, stop_tag, budget.as_ref())
@@ -80,7 +81,7 @@ pub(super) fn parse_metadata_object_full(path: &Path) -> Result<ParsedDicomMetad
 }
 
 pub(super) fn parse_sparse_tile_map(
-    obj: &DefaultDicomObject,
+    obj: &DicomDataset,
     tile_width: u32,
     tile_height: u32,
 ) -> Result<HashMap<(u32, u32), u32>, WsiError> {

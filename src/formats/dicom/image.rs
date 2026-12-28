@@ -131,7 +131,7 @@ impl DicomImage {
         let encapsulated_frame_cache = PrivateCache::new(private_cache_budget.allocate_share());
         let decoded_frame_cache = PrivateCache::new(private_cache_budget.allocate_share());
         let native_pixel_data = if transfer_syntax.is_encapsulated() {
-            if meta.pixel_data != DicomPixelDataLocation::Encapsulated {
+            if !matches!(meta.pixel_data, DicomPixelDataLocation::Encapsulated { .. }) {
                 return Err(WsiError::invalid_slide(
                     &meta.path,
                     "encapsulated transfer syntax does not have encapsulated Pixel Data",
