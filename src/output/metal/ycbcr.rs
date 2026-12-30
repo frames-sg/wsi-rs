@@ -113,11 +113,8 @@ impl YcbcrToRgb8Converter {
         let address_plan =
             YcbcrAddressPlan::new(tile.width, tile.height, tile.pitch_bytes, image.byte_len())?;
         let row_bytes = address_plan.dst_pitch as usize;
-        let dst_len = address_plan.dst_len;
-        let dst_buffer = j2k_metal_support::checked_shared_buffer_for_len::<u8>(&device, dst_len)
-            .map_err(|source| {
-            interop::support_error("metal-ycbcr-output-allocation", source)
-        })?;
+        let dst_buffer = interop::allocate_rgb8_output(&device, address_plan.dst_len)
+            .map_err(|source| interop::support_error("metal-ycbcr-output-allocation", source))?;
         let output_layout = j2k_metal_support::MetalImageLayout::new(
             0,
             (tile.width, tile.height),

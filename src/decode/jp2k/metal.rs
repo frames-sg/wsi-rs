@@ -5,6 +5,7 @@ use j2k_metal::{J2kDecoder as J2kMetalJp2kDecoder, MetalDecodeRequest};
 use super::prepare::PreparedJp2kJob;
 use super::{codec_error, Jp2kColorSpace};
 use crate::error::WsiError;
+use crate::output::metal::Rgb8Group;
 
 pub(super) fn decode_prepared_jp2k_metal(
     job: &PreparedJp2kJob<'_>,
@@ -20,7 +21,7 @@ pub(super) fn decode_prepared_jp2k_metal(
         .map_err(|err| WsiError::Jp2k(format!("strict JP2K Metal decode failed: {err}")))?;
     #[cfg(feature = "route-telemetry")]
     crate::core::execution_telemetry::record_metal_pools(sessions);
-    let mut tile = cropped_metal_jp2k_tile(surface, job)?;
+    let mut tile = cropped_metal_jp2k_tile(surface, job, sessions, &mut Rgb8Group::default())?;
     if job.output_colorspace == Jp2kColorSpace::YCbCr {
         let converter = sessions.ycbcr_to_rgb8_converter()?;
         tile = tile.ycbcr8_to_rgb8(&converter)?;
@@ -49,10 +50,17 @@ fn metal_request(request: DecodeRequest) -> Result<MetalDecodeRequest, WsiError>
 pub(super) fn cropped_metal_jp2k_tile(
     surface: j2k_metal::Surface,
     job: &PreparedJp2kJob<'_>,
+    sessions: &crate::output::metal::MetalBackendSessions,
+    group: &mut Rgb8Group,
 ) -> Result<crate::output::metal::MetalDeviceTile, WsiError> {
-    crate::output::metal::MetalDeviceTile::from_j2k(surface)?
-        .ok_or_else(|| WsiError::Unsupported {
+    let tile = crate::output::metal::MetalDeviceTile::from_j2k(surface)?.ok_or_else(|| {
+        WsiError::Unsupported {
             reason: "strict JP2K Metal decode returned a non-resident surface".into(),
-        })?
-        .crop_top_left(job.expected_width, job.expected_height)
+        }
+    })?;
+    let tile = match job.output_colorspace {
+        Jp2kColorSpace::Rgb => group.align(tile, sessions)?,
+        Jp2kColorSpace::YCbCr => tile,
+    };
+    tile.crop_top_left(job.expected_width, job.expected_height)
 }

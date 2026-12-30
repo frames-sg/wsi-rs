@@ -184,9 +184,10 @@ fn decode_groups(
             }
             continue;
         }
+        let mut rgb = crate::output::metal::Rgb8Group::default();
         for (index, surface) in indices.into_iter().zip(surfaces) {
             let (slot, job) = &window[index];
-            output[*slot] = Some(cropped_metal_jp2k_tile(surface, job));
+            output[*slot] = Some(cropped_metal_jp2k_tile(surface, job, sessions, &mut rgb));
         }
     }
     #[cfg(feature = "route-telemetry")]

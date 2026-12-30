@@ -277,16 +277,29 @@ impl TiffPixelReader {
         let mut composed = Vec::new();
         let mut pixel_format: Option<(u16, ColorSpace)> = None;
 
-        for strip_row in window.y / rows_per_strip..=(window_bottom - 1) / rows_per_strip {
-            let strip_y = strip_row * rows_per_strip;
-            let strip_height = rows_per_strip.min(window.image_height - strip_y);
-            let strip = self.decoded_level_strip(
-                req,
-                source,
-                strip_row as usize,
-                window.image_width,
-                strip_height,
-            )?;
+        let rows = window.y / rows_per_strip..window_bottom.div_ceil(rows_per_strip);
+        let load = |index: u32| {
+            let y = index * rows_per_strip;
+            let height = rows_per_strip.min(window.image_height - y);
+            let strip =
+                self.decoded_level_strip(req, source, index as usize, window.image_width, height);
+            (index, y, height, strip)
+        };
+        let strips = if let Some(mid) = self.strip_split(source, window.image_width, rows.clone()) {
+            // WHY: Two workers bound simultaneous full-width decode buffers.
+            // Keep results in row order so the first invalid strip wins.
+            let (top, bottom) = crate::core::batch::install_codec_cpu(|| {
+                rayon::join(
+                    || (rows.start..mid).map(load).collect::<Vec<_>>(),
+                    || (mid..rows.end).map(load).collect::<Vec<_>>(),
+                )
+            });
+            rayon::iter::Either::Left(top.into_iter().chain(bottom))
+        } else {
+            rayon::iter::Either::Right(rows.map(load))
+        };
+        for (strip_row, strip_y, strip_height, strip) in strips {
+            let strip = strip?;
             let channels = usize::from(strip.channels);
             let stride = window.image_width as usize * channels;
             let samples = strip
@@ -351,6 +364,46 @@ impl TiffPixelReader {
             CpuTileLayout::Interleaved,
             CpuTileData::u8(composed),
         )
+    }
+
+    fn strip_split(
+        &self,
+        source: &StrippedLevelSource<'_>,
+        width: u32,
+        rows: std::ops::Range<u32>,
+    ) -> Option<u32> {
+        if rows.len() < 2 || !matches!(source.compression, Compression::Lzw | Compression::Deflate)
+        {
+            return None;
+        }
+        // WHY: The middle strips are shared across columns, while the outer
+        // strips may already be cached from an adjacent tile row.
+        let mid = rows.start + (rows.end - rows.start) / 2;
+        for index in [mid - 1, mid] {
+            if self
+                .full_decode_cache
+                .get(&FullDecodeKey::Strip {
+                    ifd_id: source.ifd_id,
+                    index: index as usize,
+                })
+                .is_some()
+            {
+                return None;
+            }
+        }
+        // WHY: Keep the decoded strips and both workers' inputs and scratch
+        // within the single encoded-unit reservation for this tile.
+        let counts = source
+            .strip_byte_counts
+            .get(rows.start as usize..rows.end as usize)?;
+        let rgb = (u64::from(width) * u64::from(source.rows_per_strip)).checked_mul(3)?;
+        let scratch = rgb.checked_mul(2)?.checked_add(*counts.iter().max()?)?;
+        let work = rgb
+            .checked_mul(rows.len() as u64)?
+            .checked_add(scratch.checked_mul(2)?)?;
+        (work <= self.container.limits().encoded_unit_bytes()
+            && crate::core::batch::cpu_worker_count() > 1)
+            .then_some(mid)
     }
 
     fn decoded_level_strip(

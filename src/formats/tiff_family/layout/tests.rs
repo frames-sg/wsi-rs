@@ -1,6 +1,6 @@
 use super::common::compression_from_tag;
 use super::*;
-use crate::formats::tiff_family::test_support::{build_bigtiff, SyntheticTag};
+use crate::formats::tiff_family::test_support::{build_bigtiff, build_tiff, SyntheticTag};
 
 #[test]
 fn compression_from_tag_maps_every_known_and_unknown_value() {
@@ -23,6 +23,24 @@ fn compression_from_tag_maps_every_known_and_unknown_value() {
     ] {
         assert_eq!(compression_from_tag(tag), expected, "tag {tag}");
     }
+}
+
+#[test]
+fn dataset_identity_uses_the_opened_tiff_when_its_path_is_replaced() {
+    let file = build_tiff(&[vec![
+        SyntheticTag::long(tags::TILE_WIDTH, 256),
+        SyntheticTag::blob_offsets(tags::TILE_OFFSETS, vec![vec![1; 65_537], vec![2; 3]]),
+        SyntheticTag::long_array(tags::TILE_BYTE_COUNTS, &[65_537, 3]),
+    ]]);
+    let container = TiffContainer::open(file.path()).unwrap();
+    let id = container.top_ifds()[0];
+    let original = compute_tiff_dataset_identity(&container, id, id).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::rename(file.path(), dir.path().join("original.tif")).unwrap();
+    std::fs::write(file.path(), vec![0; container.file_len() as usize]).unwrap();
+
+    let identity = compute_tiff_dataset_identity(&container, id, id).unwrap();
+    assert_eq!(identity.quickhash1.unwrap(), original.quickhash1.unwrap());
 }
 
 #[test]

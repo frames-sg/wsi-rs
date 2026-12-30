@@ -12,7 +12,7 @@ use super::{MetalDevice, YcbcrToRgb8Converter};
 pub struct MetalBackendSessions {
     pub(crate) j2k: Arc<j2k_metal::MetalBackendSession>,
     ycbcr_to_rgb8: Arc<Mutex<Option<Arc<YcbcrToRgb8Converter>>>>,
-    readback_queue: Arc<super::interop::ReadbackQueueCache>,
+    pub(super) readback_queue: Arc<super::interop::ReadbackQueueCache>,
     #[cfg(target_os = "macos")]
     cooperative_cpu_workers: Option<NonZeroUsize>,
     #[cfg(target_os = "macos")]

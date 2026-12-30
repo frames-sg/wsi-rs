@@ -238,11 +238,20 @@ fn hash_tiff_level(
         return Ok(false);
     }
 
-    for (offset, len) in ranges {
-        if len == 0 {
-            continue;
+    for (mut offset, mut len) in ranges {
+        if len > container.file_len().saturating_sub(offset) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("TIFF quickhash range at offset {offset} requires {len} bytes"),
+            )
+            .into());
         }
-        hash.hash_file_part(container.path(), offset, Some(len))?;
+        while len > 0 {
+            let chunk = len.min(64 * 1024);
+            hash.update(&container.pread(offset, chunk)?);
+            offset += chunk;
+            len -= chunk;
+        }
     }
 
     Ok(true)

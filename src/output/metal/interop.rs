@@ -33,23 +33,22 @@ pub(super) struct ReadbackQueueCache {
 }
 
 impl ReadbackQueueCache {
-    fn get(&self, device: &ProtocolObject<dyn MTLDevice>) -> Result<Arc<ReadbackQueue>, WsiError> {
+    fn get(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+    ) -> Result<(Arc<ReadbackQueue>, bool), WsiError> {
         let mut cached = self.queue.lock().unwrap_or_else(|error| error.into_inner());
         let device_id = device.registryID();
         if let Some(queue) = cached.as_ref().filter(|queue| queue.device_id == device_id) {
-            return Ok(queue.clone());
+            return Ok((queue.clone(), false));
         }
         let queue = Arc::new(ReadbackQueue {
             queue: j2k_metal_support::checked_command_queue(device)
                 .map_err(|source| support_error("metal-download-queue", source))?,
             device_id,
         });
-        crate::core::execution_telemetry::record(
-            crate::core::execution_telemetry::Event::ReadbackQueueCreations,
-            1,
-        );
         *cached = Some(queue.clone());
-        Ok(queue)
+        Ok((queue, true))
     }
 }
 
@@ -125,6 +124,90 @@ pub(super) fn bind_ycbcr_params(
     };
 }
 
+pub(super) fn allocate_rgb8_output(
+    device: &ProtocolObject<dyn MTLDevice>,
+    byte_len: usize,
+) -> Result<MetalBuffer, j2k_metal_support::MetalSupportError> {
+    // WHY: Atlas uploads bind the full allocation as u32 words, including
+    // the last partial word of a tightly packed edge tile.
+    let buffer =
+        j2k_metal_support::checked_shared_buffer_for_len::<u32>(device, byte_len.div_ceil(4))?;
+    if !byte_len.is_multiple_of(4) {
+        // SAFETY: The fresh buffer has not been shared or submitted to Metal.
+        unsafe {
+            j2k_metal_support::checked_buffer_fill_bytes(&buffer, byte_len, 4 - byte_len % 4, 0)?;
+        }
+    }
+    Ok(buffer)
+}
+
+#[derive(Default)]
+pub(crate) struct Rgb8Group {
+    padded: Option<(ResidentMetalImage, ResidentMetalImage)>,
+}
+
+impl Rgb8Group {
+    pub(crate) fn align(
+        &mut self,
+        tile: MetalDeviceTile,
+        sessions: &super::MetalBackendSessions,
+    ) -> Result<MetalDeviceTile, WsiError> {
+        let device = sessions.j2k().device();
+        let image = tile.resident_image_for_device(device)?;
+        // SAFETY: The codec submission is complete. The tile retains the
+        // immutable allocation through the synchronous copy.
+        let source = unsafe { image.raw_buffer() };
+        if source.length().is_multiple_of(4) {
+            return Ok(tile);
+        }
+        // WHY: J2K returns views into one dense allocation. Copy it once so
+        // every view keeps its original byte offset and pitch.
+        let error = |source| support_error("metal-rgb8-alignment", source);
+        if let Some((previous, group)) = &self.padded {
+            // SAFETY: Only the identity of the retained allocation is compared.
+            if std::ptr::eq(source, unsafe { previous.raw_buffer() }) {
+                return MetalDeviceTile::from_resident(group.view(image.layout()).map_err(error)?);
+            }
+        }
+        let layout = MetalImageLayout::new_batch(
+            0,
+            image.dimensions(),
+            image.pitch_bytes(),
+            image.pixel_format(),
+            source.length() / image.byte_len(),
+            image.byte_len(),
+        )
+        .map_err(error)?;
+        let buffer = allocate_rgb8_output(device, source.length()).map_err(error)?;
+        let (queue, _) = sessions.readback_queue.get(device)?;
+        let command = j2k_metal_support::checked_command_buffer(&queue.queue).map_err(error)?;
+        let blit = j2k_metal_support::checked_blit_command_encoder(&command).map_err(error)?;
+        // SAFETY: The fresh destination covers the whole completed codec
+        // allocation. Its initialized tail lies outside the copied range.
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                source,
+                0,
+                &buffer,
+                0,
+                source.length(),
+            );
+        }
+        blit.endEncoding();
+        crate::core::execution_telemetry::record(
+            crate::core::execution_telemetry::Event::MetalCompletionWaits,
+            1,
+        );
+        j2k_metal_support::commit_and_wait(&command).map_err(error)?;
+        // SAFETY: The blit has completed and no writable alias survives.
+        let group =
+            unsafe { ResidentMetalImage::from_completed_buffer(buffer, layout) }.map_err(error)?;
+        let view = group.view(image.layout()).map_err(error)?;
+        self.padded = Some((image.clone(), group));
+        MetalDeviceTile::from_resident(view)
+    }
+}
+
 pub(super) fn submit_ycbcr_images(
     device: &ProtocolObject<dyn MTLDevice>,
     command_buffer: CommandBuffer,
@@ -132,7 +215,7 @@ pub(super) fn submit_ycbcr_images(
     inputs: Vec<ResidentMetalImage>,
 ) -> Result<SubmittedMetalImages, WsiError> {
     // SAFETY: the YCbCr converter passes fresh destination allocations, its
-    // command buffer is their sole writer, and every bound resident input is
+    // command buffer is the sole writer of pixel bytes, and every resident input is
     // retained in `inputs` until completion.
     unsafe { SubmittedMetalImages::from_uncommitted(device, command_buffer, outputs, inputs) }
         .map_err(|source| support_error("metal-ycbcr", source))
@@ -224,7 +307,10 @@ fn download_staged_rows(
             .validate_device(&device)
             .map_err(|source| support_error("metal-download-device", source))?;
     }
-    let queue = queue_cache.get(&device)?;
+    let (queue, created) = queue_cache.get(&device)?;
+    if created {
+        record(Event::ReadbackQueueCreations, 1);
+    }
     let command = j2k_metal_support::checked_command_buffer(&queue.queue)
         .map_err(|source| support_error("metal-download-command", source))?;
     let buffer = j2k_metal_support::checked_shared_buffer(&device, byte_len)
@@ -478,6 +564,16 @@ pub(super) mod test_fixtures {
             )
         }
         .expect("resident test readback")
+    }
+
+    pub(in super::super) fn rgb8_buffer_bytes(image: &ResidentMetalImage) -> Vec<u8> {
+        // SAFETY: The producer has completed and the resident image retains the
+        // immutable shared allocation throughout the snapshot.
+        unsafe {
+            let buffer = image.raw_buffer();
+            j2k_metal_support::checked_buffer_read_vec(buffer, 0, buffer.length())
+        }
+        .expect("converted Metal buffer")
     }
 
     pub(in super::super) fn resident_private_test_image(

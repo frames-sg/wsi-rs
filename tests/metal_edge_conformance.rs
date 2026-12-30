@@ -4,7 +4,7 @@ use wsi_rs::{output::metal::MetalBackendSessions, Slide, TileLayout, TileRequest
 
 #[test]
 #[ignore = "requires WSI_RS_METAL_EDGE_PATHS with local WSI fixtures"]
-fn configured_wsi_edges_have_identical_cpu_and_metal_dimensions() {
+fn configured_wsi_edges_have_identical_cpu_and_metal_pixels() {
     let raw_paths = std::env::var_os("WSI_RS_METAL_EDGE_PATHS")
         .expect("WSI_RS_METAL_EDGE_PATHS is required for real Metal edge conformance");
     let paths = std::env::split_paths(&raw_paths).collect::<Vec<_>>();
@@ -46,6 +46,12 @@ fn configured_wsi_edges_have_identical_cpu_and_metal_dimensions() {
                 path.display(),
                 raw.width(),
                 raw.height(),
+            );
+            let downloaded = metal.download_cpu().expect("download Metal edge tile");
+            assert!(
+                downloaded.as_u8().expect("Metal RGB8 pixels")
+                    == cpu.as_u8().expect("CPU RGB8 pixels"),
+                "edge pixels differ at level {level_index}"
             );
             checked += 1;
             eprintln!(

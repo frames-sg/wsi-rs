@@ -135,6 +135,90 @@ fn ycbcr_to_rgb8_tiles_converts_batch_in_order() {
 }
 
 #[test]
+fn cropped_rgb8_tiles_bind_as_whole_words_and_download_tightly() {
+    let Some(device) = test_device() else {
+        return;
+    };
+    let sessions = MetalBackendSessions::new(device.clone());
+    let converter = sessions.ycbcr_to_rgb8_converter().unwrap();
+    let pixels: Vec<_> = (0..256 * 256)
+        .flat_map(|i| [(i + i / 256) as u8, 128, 128])
+        .collect();
+    let source =
+        MetalDeviceTile::from_resident(resident_test_image(&device, &pixels, (256, 256), 768))
+            .unwrap();
+    for (height, capacity) in [(62, 31_064), (61, 30_564), (63, 31_564), (64, 32_064)] {
+        let crop = source.clone().crop_top_left(167, height).unwrap();
+        let tile = crop.ycbcr8_to_rgb8(&converter).unwrap();
+        let image = tile.resident_image_for_device(&device).unwrap();
+        let mut expected: Vec<_> = (0..height)
+            .flat_map(|y| (0..167).flat_map(move |x| [(x + y) as u8; 3]))
+            .collect();
+        assert_eq!(image.dimensions(), (167, height));
+        assert_eq!(image.pitch_bytes(), 501);
+        assert_eq!(image.byte_offset(), 0);
+        assert_eq!(image.byte_len(), expected.len());
+        assert_eq!(
+            tile.download_cpu().unwrap().as_u8(),
+            Some(expected.as_slice())
+        );
+        let buffer = interop::test_fixtures::rgb8_buffer_bytes(image);
+        assert_eq!(buffer.len(), capacity);
+        expected.resize(capacity, 0);
+        assert_eq!(buffer, expected);
+    }
+}
+
+#[test]
+fn native_rgb8_single_and_group_preserve_offsets_in_word_aligned_storage() {
+    use crate::core::execution_telemetry::{test_count, Event};
+    use crate::decode::jp2k::{decode_batch_jp2k_metal, Jp2kDecodeJob};
+    let Some(device) = test_device() else {
+        return;
+    };
+    let sessions = MetalBackendSessions::new(device.clone());
+    let pixels = [0, 1, 2].map(|seed| {
+        (0..17 * 15 * 3)
+            .map(|i| (i * 7 + seed) as u8)
+            .collect::<Vec<_>>()
+    });
+    let options = j2k_native::EncodeOptions {
+        reversible: true,
+        num_decomposition_levels: 1,
+        ..Default::default()
+    };
+    let jobs = pixels.each_ref().map(|image| Jp2kDecodeJob {
+        data: j2k_native::encode(image, 17, 15, 3, 8, false, &options)
+            .unwrap()
+            .into(),
+        expected_width: 17,
+        expected_height: 15,
+        rgb_color_space: true,
+        backend: j2k_core::BackendRequest::Metal,
+    });
+    let queues = test_count(Event::ReadbackQueueCreations);
+    for count in [1, 3] {
+        let tiles = decode_batch_jp2k_metal(&jobs[..count], &sessions);
+        assert_eq!(test_count(Event::ReadbackQueueCreations), queues);
+        assert_eq!(tiles.len(), count);
+        for (index, tile) in tiles.into_iter().enumerate() {
+            let pixels = &pixels[index];
+            let tile = tile.unwrap();
+            let image = tile.resident_image_for_device(&device).unwrap();
+            assert_eq!(image.byte_offset(), index * pixels.len());
+            assert_eq!(image.byte_len(), pixels.len());
+            assert_eq!(
+                tile.download_cpu().unwrap().as_u8(),
+                Some(pixels.as_slice())
+            );
+            let buffer = interop::test_fixtures::rgb8_buffer_bytes(image);
+            assert_eq!(buffer.len(), (count * pixels.len()).next_multiple_of(4));
+            assert!(buffer[count * pixels.len()..].iter().all(|&b| b == 0));
+        }
+    }
+}
+
+#[test]
 fn ycbcr_single_tile_and_empty_batch_use_the_shared_converter() {
     let Some(device) = test_device() else {
         return;
