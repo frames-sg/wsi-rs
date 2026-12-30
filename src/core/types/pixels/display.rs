@@ -132,6 +132,15 @@ impl CpuTile {
         bytes: &[u8],
     ) -> Result<Vec<u8>, WsiError> {
         match (&self.color_space, self.channels) {
+            (ColorSpace::Rgb, 3) if INCLUDE_ALPHA && self.layout == CpuTileLayout::Interleaved => {
+                return Ok(bytes
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|&[r, g, b]| [r, g, b, 255])
+                    .collect::<Vec<_>>()
+                    .into_flattened());
+            }
             (ColorSpace::Rgba, 4)
             | (ColorSpace::Rgb | ColorSpace::YCbCr, 3)
             | (ColorSpace::Grayscale | ColorSpace::Palette(_), 1) => {}

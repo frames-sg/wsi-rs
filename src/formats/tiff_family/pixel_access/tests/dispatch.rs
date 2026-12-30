@@ -931,6 +931,50 @@ fn stripped_level_tiles_share_each_decoded_strip() {
 }
 
 #[test]
+fn stripped_level_reads_only_intersecting_strips_and_reports_the_first_bad_one() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let pixels: Vec<_> = (0..517)
+        .flat_map(|y| (0..277).flat_map(move |x| [x as u8, y as u8, (x ^ y) as u8]))
+        .collect();
+    for compression in [5, 8] {
+        let strips: Vec<_> = pixels
+            .chunks(97 * 277 * 3)
+            .enumerate()
+            .map(|(i, bytes)| {
+                if i < 2 {
+                    return vec![0];
+                }
+                if compression == 5 {
+                    weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+                        .encode(bytes)
+                        .unwrap()
+                } else {
+                    let mut encoder = ZlibEncoder::new(Vec::new(), DeflateCompression::fast());
+                    encoder.write_all(bytes).unwrap();
+                    encoder.finish().unwrap()
+                }
+            })
+            .collect();
+        let file = build_multi_stripped_tiff(277, 517, 97, &strips, compression, 3, 2);
+        let slide = crate::Slide::open(file.path()).unwrap();
+        let area = region_request(0, 0, 0, PlaneSelection::default(), 0, 256, 277, 261);
+        let actual = slide.read_region(&area).unwrap();
+        assert_eq!(actual.as_u8().unwrap(), &pixels[256 * 277 * 3..]);
+        let err = pool
+            .install(|| {
+                slide
+                    .source()
+                    .read_tile_cpu(&TileRequest::new(0, 0, 0, 1, 0))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("strip 0:"), "{err}");
+    }
+}
+
+#[test]
 fn stripped_level_reports_inconsistent_sources_as_tile_errors() {
     fn set_compression(source: &mut TileSource, value: Compression) {
         if let TileSource::StrippedLevel { compression, .. } = source {
